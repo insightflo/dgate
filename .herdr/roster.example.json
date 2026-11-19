@@ -32,10 +32,10 @@
       }
     },
     "claude-hybrid": {
-      "description": "예시 — 리드·검증을 Claude로, 탐색을 pi 저가 모델로 교체",
+      "description": "예시 — 리드·검증을 Claude로, 탐색을 pi 저가 모델로 교체. pricing.relativeCost는 θ_sharp 상대비용 가중치(선택적, 미지정 시 슬롯 기본값). (3.5+1.5)/(5.0+1.5)=0.7692 → 비싼 탐색 워커 프로필은 자동 보수 분기",
       "roles": {
-        "lead":     { "cli": "claude", "model": "claude-sonnet-4-6", "permissionMode": "auto" },
-        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "openai-codex/gpt-5.6-luna", "thinking": "high", "readonly": true },
+        "lead":     { "cli": "claude", "model": "claude-sonnet-4-6", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
+        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "openai-codex/gpt-5.6-luna", "thinking": "high", "readonly": true, "pricing": { "relativeCost": 3.5 } },
         "verifier": { "cli": "claude", "model": "claude-opus-4-8", "permissionMode": "plan", "readonly": true }
       }
     }
