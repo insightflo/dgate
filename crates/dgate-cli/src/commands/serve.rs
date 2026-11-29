@@ -4,6 +4,7 @@
 //! - `GET /` — 임베드된 실시간 Obsidian Signal 토폴로지 HTML
 //! - `GET /api/snapshot` — 현재 스냅숏 JSON
 //! - `GET /api/stream` — `text/event-stream` (SSE) 주기적 스냅숏 스트리밍
+//! - `GET /api/tasks?repo=<절대경로>` — 고정 저장소 하나의 할 일(디렉터리 + `.git` 있어야 200, 읽기전용)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -320,6 +321,11 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
         "recent_commits": recent_commits,
         "pipelines": pipelines,
         "tasks": collect_tasks_json(repo_dir),
+        "path": repo_dir
+            .canonicalize()
+            .unwrap_or_else(|_| repo_dir.to_path_buf())
+            .to_string_lossy()
+            .into_owned(),
         "fetched_at": format_hms_utc_offset(now_ms()),
     })
 }
@@ -348,6 +354,128 @@ impl LocalRepoCache {
         }
         self.data.clone()
     }
+}
+
+// ---------- 저장소별 할 일 묶음(2차) ----------
+//
+// 워커 `cwd` → git 저장소 루트 해석 결과와 할 일 JSON을 폴러 스레드 하나가 들고 있다.
+// 루트 해석은 git 호출이라 TTL 캐시 + cwd 종류 상한으로 비용을 막고, 해석된 저장소는
+// 프로세스 기동 뒤 한 번이라도 본 것을 `seen`(선택 목록 후보)으로 누적한다.
+const TASK_REPO_ROOT_TTL: Duration = Duration::from_secs(10);
+const TASK_REPO_TASKS_TTL: Duration = Duration::from_secs(5);
+const TASK_REPO_CWD_CAP: usize = 16;
+
+#[derive(Default)]
+struct TaskRepoCache {
+    roots: HashMap<PathBuf, (Instant, PathBuf)>,
+    tasks: HashMap<PathBuf, (Instant, Value)>,
+    /// repo_tag → 저장소 루트(기동 후 본 것 전부).
+    seen: BTreeMap<String, PathBuf>,
+}
+
+impl TaskRepoCache {
+    /// 워커 cwd의 git 루트. git 실패·git 아닌 디렉터리는 정규화 경로(또는 cwd 자체)로 떨어진다.
+    fn resolve_root(&mut self, cwd: &str) -> PathBuf {
+        let key = PathBuf::from(cwd);
+        if let Some((at, root)) = self.roots.get(&key) {
+            if at.elapsed() < TASK_REPO_ROOT_TTL {
+                return root.clone();
+            }
+        }
+        let root = git_output(&key, &["rev-parse", "--show-toplevel"], Duration::from_secs(2))
+            .map(PathBuf::from)
+            .or_else(|| key.canonicalize().ok())
+            .unwrap_or_else(|| key.clone());
+        if self.roots.len() >= 64 {
+            self.roots.clear();
+        }
+        self.roots.insert(key, (Instant::now(), root.clone()));
+        root
+    }
+
+    fn tasks(&mut self, root: &Path) -> Value {
+        if let Some((at, data)) = self.tasks.get(root) {
+            if at.elapsed() < TASK_REPO_TASKS_TTL {
+                return data.clone();
+            }
+        }
+        let data = collect_tasks_json(root);
+        if self.tasks.len() >= 64 {
+            self.tasks.clear();
+        }
+        self.tasks.insert(root.to_path_buf(), (Instant::now(), data.clone()));
+        data
+    }
+
+    /// 워커 목록으로 저장소별 할 일 묶음과 seen 목록을 만든다. 반환은 모두 repo_tag 오름차순.
+    /// `task_repos`에서 기준 저장소(`local_repo.tasks`가 이미 그린다)는 뺀다.
+    fn collect<'a>(
+        &mut self,
+        workers: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+        base_root: &Path,
+        base_tag: &str,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let mut cwds: BTreeMap<String, &str> = BTreeMap::new();
+        for (cwd, tag) in workers {
+            let tag = tag.trim();
+            if tag.is_empty() || tag == "unknown" {
+                continue;
+            }
+            if let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) {
+                cwds.entry(cwd.to_string()).or_insert(tag);
+            }
+        }
+        // 같은 tag에 루트가 여럿(연결 워크트리)이면 경로가 가장 짧은 쪽을 대표로 삼는다.
+        let mut roots_by_tag: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+        for (cwd, tag) in cwds.into_iter().take(TASK_REPO_CWD_CAP) {
+            roots_by_tag
+                .entry(tag.to_string())
+                .or_default()
+                .insert(self.resolve_root(&cwd));
+        }
+        roots_by_tag
+            .entry(base_tag.to_string())
+            .or_default()
+            .insert(base_root.to_path_buf());
+
+        let mut repos: Vec<Value> = Vec::new();
+        let mut seen: Vec<Value> = Vec::new();
+        for (tag, roots) in &roots_by_tag {
+            let root = roots
+                .iter()
+                .min_by_key(|p| (p.components().count(), p.as_os_str().to_string_lossy().into_owned()))
+                .expect("non-empty");
+            self.seen.insert(tag.clone(), root.clone());
+            if root == base_root {
+                continue;
+            }
+            repos.push(json!({
+                "repo": tag,
+                "path": root.to_string_lossy(),
+                "tasks": self.tasks(root),
+            }));
+        }
+        for (tag, root) in &self.seen {
+            seen.push(json!({"repo": tag, "path": root.to_string_lossy()}));
+        }
+        (repos, seen)
+    }
+}
+
+/// `GET /api/tasks?repo=` 입력 검증 — 임의 파일 읽기를 막기 위해 "git 저장소 디렉터리"만 허용한다.
+fn validate_tasks_repo(raw: &str) -> Result<PathBuf, &'static str> {
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err("repo must be an absolute path");
+    }
+    let p = p.canonicalize().map_err(|_| "repo path not found")?;
+    if !p.is_dir() {
+        return Err("repo is not a directory");
+    }
+    if !p.join(".git").exists() {
+        return Err("repo has no .git");
+    }
+    Ok(p)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -555,6 +683,7 @@ fn build_web_snapshot(
     snapshotter: &mut LiveSyncSnapshotter,
     repo_dir: &Path,
     local_repo_cache: &mut LocalRepoCache,
+    task_repo_cache: &mut TaskRepoCache,
     system_cache: &mut SystemTelemetryCache,
 ) -> Value {
     let mut merged = snapshotter.tick_now();
@@ -768,6 +897,12 @@ fn build_web_snapshot(
     let failure_pressure = outcomes.rework + outcomes.fail > 0;
     let local_repo_data = local_repo_cache.snapshot(repo_dir);
     let system_data = system_cache.snapshot();
+    let base_root = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+    let (task_repos, task_repos_seen) = task_repo_cache.collect(
+        merged.workers.iter().map(|w| (w.cwd.as_deref(), w.repo_tag.as_str())),
+        &base_root,
+        &local_repo_data["name"].as_str().unwrap_or("repo"),
+    );
     let active_gates = vec![
         json!({
             "id": "g1-hook-guard",
@@ -829,13 +964,15 @@ fn build_web_snapshot(
         "workers": ordered_workers,
         "recent_events": recent_events,
         "local_repo": local_repo_data,
+        "task_repos": task_repos,
+        "task_repos_seen": task_repos_seen,
         "system": system_data,
         "host_process_count": host_process_count,
         "mapped_count": mapped_count,
     })
 }
 
-fn read_request_target(stream: &mut TcpStream) -> Option<String> {
+fn read_request_target(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -846,7 +983,43 @@ fn read_request_target(stream: &mut TcpStream) -> Option<String> {
     }
     let target = parts.next()?;
     let mut split = target.splitn(2, '?');
-    Some(split.next()?.to_string())
+    let path = split.next()?.to_string();
+    Some((path, split.next().map(str::to_string)))
+}
+
+/// `%XX` 및 `+` 를 디코드한다(경로에 공백·한글이 들어와도 안전).
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| percent_decode(v))
+        })
 }
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: String) {
@@ -860,7 +1033,7 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: String) {
 
 fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms: u64) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let Some(path) = read_request_target(&mut stream) else {
+    let Some((path, query)) = read_request_target(&mut stream) else {
         let _ = stream.write_all(
             b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
@@ -883,6 +1056,17 @@ fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "{}".to_string());
             write_json_response(&mut stream, "200 OK", body);
+        }
+        "/api/tasks" => {
+            // 고정 저장소 하나의 할 일 — 캐시 없이 요청 시 읽기(클라이언트가 5초 간격으로 다시 부른다).
+            let (status, body) = match query_param(query.as_deref(), "repo") {
+                Some(raw) => match validate_tasks_repo(&raw) {
+                    Ok(root) => ("200 OK", json!({"repo": root, "name": repo_display_name(&root), "tasks": collect_tasks_json(&root)}).to_string()),
+                    Err(msg) => ("400 Bad Request", json!({"error": msg}).to_string()),
+                },
+                None => ("400 Bad Request", json!({"error": "repo query param required"}).to_string()),
+            };
+            write_json_response(&mut stream, status, body);
         }
         "/api/stream" => {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
@@ -942,6 +1126,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let mut snapshotter = LiveSyncSnapshotter::new(opts);
     let mut system_cache = SystemTelemetryCache::new();
     let mut local_repo_cache = LocalRepoCache::new();
+    let mut task_repo_cache = TaskRepoCache::default();
 
     let initial = build_web_snapshot(
         db_path.as_deref(),
@@ -949,6 +1134,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         &mut snapshotter,
         &repo_dir,
         &mut local_repo_cache,
+        &mut task_repo_cache,
         &mut system_cache,
     );
     let shared_json = Arc::new(Mutex::new(
@@ -968,6 +1154,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
             &mut snapshotter,
             &bg_repo_dir,
             &mut local_repo_cache,
+            &mut task_repo_cache,
             &mut system_cache,
         );
         if let Ok(text) = serde_json::to_string(&snap) {
@@ -1121,8 +1308,13 @@ mod tests {
             "id=\"tabTasks\"",
             "id=\"taskCount\"",
             "function renderTasksTab(target)",
-            "function tasksData(snap)",
+            "function visibleTaskBlocks(snap)",
             "if (activeTab === 'tasks') return renderTasksTab(target);",
+            "/api/tasks?repo=",
+            "dgate.tasks.pinned",
+            "task_repos_seen",
+            "data-task-act=\"unpin\"",
+            "target.replaceChildren(card)",
             "repeat(5, minmax(0, 1fr))",
         ] {
             assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");
@@ -1151,5 +1343,78 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp empty repo");
         assert_eq!(collect_tasks_json(dir.path()), Value::Null);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn make_git_repo_with_todo(tag_dir: &str, todo: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp git repo");
+        let root = dir.path().join(tag_dir);
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+        let _ = run_command_capture(
+            "git",
+            &["-C", root.to_str().unwrap(), "init", "-q"],
+            Duration::from_secs(5),
+        );
+        std::fs::write(root.join("TODO.md"), todo).expect("write TODO.md");
+        (dir, root)
+    }
+
+    #[test]
+    fn task_repo_cache_groups_workers_by_tag_and_keeps_seen() {
+        let (_a, alpha) = make_git_repo_with_todo("alpha", "- [x] a1\n- [ ] a2\n");
+        let (_b, beta) = make_git_repo_with_todo("beta", "- [ ] b1\n");
+        let base = tempfile::tempdir().expect("temp base");
+        let base_root = base.path().canonicalize().unwrap();
+        let sub_cwd = alpha.join("sub");
+        let mut cache = TaskRepoCache::default();
+
+        // 같은 저장소의 워커 둘(sub 디렉터리 cwd 포함) + 다른 저장소 하나. cwd 없는 워커는 무시.
+        let (repos, seen) = cache.collect(
+            vec![
+                (sub_cwd.to_str(), "alpha"),
+                (beta.to_str(), "beta"),
+                (None, "gamma"),
+            ],
+            &base_root,
+            "base",
+        );
+        assert_eq!(repos.len(), 2, "{repos:?}");
+        assert_eq!(repos[0]["repo"], "alpha");
+        assert_eq!(PathBuf::from(repos[0]["path"].as_str().unwrap()), alpha.canonicalize().unwrap());
+        assert_eq!(repos[0]["tasks"]["total"], 2);
+        assert_eq!(repos[0]["tasks"]["done"], 1);
+        assert_eq!(repos[1]["repo"], "beta");
+        let seen_names: Vec<&str> = seen.iter().map(|s| s["repo"].as_str().unwrap()).collect();
+        assert_eq!(seen_names, vec!["alpha", "base", "beta"]);
+
+        // 기준 저장소와 같은 경로의 워커는 task_repos에서 빠지고 seen에만 남는다.
+        let (repos, seen) = cache.collect(vec![(base_root.to_str(), "alpha")], &base_root, "base");
+        assert!(repos.is_empty(), "{repos:?}");
+        assert_eq!(seen.len(), 3);
+
+        // 할 일 파일은 건드리지 않는다(읽기전용).
+        assert_eq!(std::fs::read_to_string(beta.join("TODO.md")).unwrap(), "- [ ] b1\n");
+    }
+
+    #[test]
+    fn validate_tasks_repo_accepts_only_git_directories() {
+        let (_d, root) = make_git_repo_with_todo("gamma", "- [ ] g\n");
+        let root = root.canonicalize().unwrap();
+        assert_eq!(validate_tasks_repo(root.to_str().unwrap()), Ok(root.clone()));
+        // 하위 디렉터리(= git 저장소가 아님, .git 없음)는 거부 → 할 일 파일 경로 직접 읽기 차단.
+        let sub = root.join("sub");
+        assert_eq!(validate_tasks_repo(sub.to_str().unwrap()), Err("repo has no .git"));
+        assert_eq!(validate_tasks_repo("relative/path"), Err("repo must be an absolute path"));
+        assert_eq!(validate_tasks_repo("/nonexistent/zzz"), Err("repo path not found"));
+        let file = root.join("TODO.md");
+        assert_eq!(validate_tasks_repo(file.to_str().unwrap()), Err("repo is not a directory"));
+    }
+
+    #[test]
+    fn query_param_percent_decodes_path() {
+        assert_eq!(query_param(Some("repo=%2Ftmp%2Fa%20b%2F%ED%95%9C%EA%B8%80&x=1"), "repo").as_deref(), Some("/tmp/a b/한글"));
+        assert_eq!(query_param(Some("repo=/a+b"), "repo").as_deref(), Some("/a b"));
+        assert_eq!(query_param(Some("other=1"), "repo"), None);
+        assert_eq!(query_param(None, "repo"), None);
+        assert_eq!(percent_decode("100%"), "100%");
     }
 }
