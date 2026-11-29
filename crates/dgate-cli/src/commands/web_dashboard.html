@@ -646,6 +646,21 @@
   .task-item.is-done .task-mark { color: var(--teal); }
   .task-item.is-done .task-text { text-decoration: line-through; }
   .task-more { color: var(--muted); font-size: 10.5px; text-align: center; padding-top: 5px; }
+  .task-repo + .task-repo { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line); }
+  .task-repo-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+  .task-repo-name { display: block; font-size: 13px; font-weight: 850; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-repo-path { display: block; color: var(--muted); font-family: var(--mono); font-size: 9.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-repo-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+  .task-badge { font-size: 9px; font-weight: 800; letter-spacing: .6px; text-transform: uppercase; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--soft); white-space: nowrap; }
+  .task-btn { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 7px; padding: 3px 8px; font-size: 10.5px; cursor: pointer; font-family: inherit; white-space: nowrap; }
+  .task-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+  .task-btn.icon { padding: 3px 7px; font-weight: 850; }
+  .task-btn.icon:hover { border-color: var(--rose); color: var(--rose); }
+  .task-add { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 8px; }
+  .task-add-row { display: flex; gap: 6px; align-items: center; }
+  .task-add-row select, .task-add-row input { flex: 1; min-width: 0; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 7px; padding: 5px 7px; font-size: 10.5px; font-family: var(--mono); }
+  .task-add-row select { font-family: inherit; }
+  .task-error { color: var(--rose); font-size: 10.5px; flex: 1; overflow-wrap: anywhere; }
   .local-group-label { margin-top: 2px; color: var(--soft); font-size: 10px; font-weight: 850; letter-spacing: .7px; text-transform: uppercase; }
   .local-metrics { margin-bottom: 2px; }
   .local-error { border: 1px solid rgba(239,68,68,.32); background: rgba(239,68,68,.08); color: var(--rose); border-radius: 10px; padding: 8px 10px; font-size: 11px; line-height: 1.35; }
@@ -681,6 +696,11 @@
   .factory-node.trigger-pulse { box-shadow: 0 0 0 3px rgba(34,211,238,.28), 0 0 24px rgba(34,211,238,.34); border-color: var(--cyan) !important; }
   body.mode-factory .trigger-card, body.mode-factory .local-link { background: #ffffff; border-color: #dbe4ef; }
   body.mode-factory .task-item { background: #ffffff; border-color: #dbe4ef; }
+  body.mode-factory .task-repo-name { color: #0f172a; }
+  body.mode-factory .task-btn { background: #ffffff; border-color: #d5dee9; color: #475569; }
+  body.mode-factory .task-btn:hover { border-color: #2563eb; color: #2563eb; }
+  body.mode-factory .task-btn.icon:hover { border-color: #e11d48; color: #e11d48; }
+  body.mode-factory .task-add-row select, body.mode-factory .task-add-row input { background: #ffffff; border-color: #d5dee9; color: #0f172a; }
   body.mode-factory .local-error { background: #fef2f2; color: #b91c1c; }
   body.mode-factory .repo-card { background: #f0fdf4; border-color: #bbf7d0; }
 
@@ -1110,7 +1130,6 @@
   }
   function localRepoData(snap) { return snap?.local_repo || {}; }
   function localPipelineData(snap) { return localRepoData(snap).pipelines || {}; }
-  function tasksData(snap) { return localRepoData(snap).tasks || null; }
   function systemData(snap) { return snap?.system || {}; }
   function usageBarHtml(label, pct, value, color) {
     const width = Math.max(0, Math.min(100, num(pct)));
@@ -1254,6 +1273,12 @@
   $('tabConnectors').addEventListener('click', () => { activeTab = 'connectors'; syncTabs(); renderInspector(); });
   $('tabDetailLogs').addEventListener('click', () => { activeTab = 'detail'; syncTabs(); renderInspector(); });
   $('tabTasks').addEventListener('click', () => { activeTab = 'tasks'; syncTabs(); renderInspector(); });
+  // 할 일 탭의 고정/해제/추가 버튼 — 인스펙터 내용이 리렌더돼도 위임 한 번으로 받는다.
+  $('inspContent').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-task-act]');
+    if (!btn) return;
+    handleTaskAction(btn.getAttribute('data-task-act'), btn.getAttribute('data-path'));
+  });
   syncWireSwitchers();
   function syncTabs() {
     $('tabOverview').classList.toggle('active', activeTab === 'overview');
@@ -1291,9 +1316,14 @@
     renderStatusStrip(snap, oc);
     renderProviderPills(snap);
     $('logCount').textContent = (snap.recent_events || []).length;
-    const tasks = tasksData(snap);
-    $('taskCount').textContent = tasks ? `${num(tasks.done)}/${num(tasks.total)}` : '0/0';
-    $('taskCount').style.color = tasks && num(tasks.total) > 0 && num(tasks.done) === num(tasks.total) ? 'var(--teal)' : '';
+    // 탭 숫자 = 지금 보이는 저장소(범위 탭 반영)의 합계.
+    const taskSum = visibleTaskBlocks(snap).reduce((acc, b) => {
+      acc.done += num(b.tasks && b.tasks.done);
+      acc.total += num(b.tasks && b.tasks.total);
+      return acc;
+    }, { done: 0, total: 0 });
+    $('taskCount').textContent = `${taskSum.done}/${taskSum.total}`;
+    $('taskCount').style.color = taskSum.total > 0 && taskSum.done === taskSum.total ? 'var(--teal)' : '';
     $('liveCount').textContent = activeCount(allLiveNodes(snap));
     $('pulsePill').classList.toggle('idle', !snap.db_live && (snap.recent_events || []).length === 0);
 
@@ -1952,35 +1982,234 @@
     return renderDetailTab(target);
   }
 
-  // 저장소 마크다운 체크박스 할 일 — 읽기전용 표시만 한다(화면에서 체크를 바꾸지 않는다).
-  function renderTasksTab(target) {
-    const tasks = tasksData(latest);
-    if (!tasks || num(tasks.total) === 0) {
-      target.innerHTML = `<div class="detail-card local-panel">
-        <div class="section-title">할 일 (TODO)</div>
-        <div class="empty-detail">체크박스 할 일 파일이 없습니다.<br/><span class="local-link-meta">TODO.md · PLAN.md · .herdr/plan.md · todo/ · .todo-flow/ 의 <code>- [ ]</code> 줄을 읽습니다</span></div>
-      </div>`;
-      return;
+  // 저장소별 할 일 묶음(2차). 서버는 읽기전용 GET만 제공하고, "어떤 저장소를 고정해 볼지"는
+  // 브라우저 localStorage(경로 배열)에 둔다. 고정 저장소의 할 일은 GET /api/tasks로 주기적으로 가져온다.
+  const TASK_PIN_KEY = 'dgate.tasks.pinned';
+  const TASK_ITEMS_SHOWN = 50;
+  let pinnedTaskRepos = readTaskPins();
+  const extraTaskData = new Map(); // 정규화 경로 → { tasks, name, error }
+  let taskAddOpen = false;
+  let taskAddError = null;
+  let taskAddEl = null;
+  let taskPinFetchBusy = false;
+
+  function readTaskPins() {
+    try {
+      const v = JSON.parse(window.localStorage.getItem(TASK_PIN_KEY) || '[]');
+      return Array.isArray(v) ? v.filter(p => typeof p === 'string' && p) : [];
+    } catch (_) {
+      return [];
     }
-    const items = Array.isArray(tasks.items) ? tasks.items : [];
-    const total = num(tasks.total);
-    const done = num(tasks.done);
-    const pct = total > 0 ? Math.round(done * 100 / total) : 0;
-    const color = done === total ? 'var(--teal)' : 'var(--cyan)';
+  }
+  function writeTaskPins() {
+    try { window.localStorage.setItem(TASK_PIN_KEY, JSON.stringify(pinnedTaskRepos)); } catch (_) {}
+  }
+  function repoBaseName(p) {
+    return String(p || '').replace(/\/+$/, '').split('/').pop() || String(p || '');
+  }
+  function seenRepoName(path) {
+    const hit = (latest?.task_repos_seen || []).find(s => s.path === path);
+    return hit ? hit.repo : '';
+  }
+  // 화면에 그릴 저장소 블록: 기준 저장소 → 활동 저장소(워커 cwd) → 고정 저장소. 경로 기준 중복 제거.
+  function taskBlocks(snap) {
+    const local = localRepoData(snap);
+    const blocks = [];
+    const push = (b) => { if (b.path && !blocks.some(x => x.path === b.path)) blocks.push(b); };
+    push({ kind: 'base', name: local.name || repoBaseName(local.path) || 'local repo', path: local.path || '', tasks: local.tasks || null });
+    (snap?.task_repos || []).forEach(r => push({
+      kind: 'active', name: r.repo || repoBaseName(r.path), path: r.path || '', tasks: r.tasks || null,
+    }));
+    pinnedTaskRepos.forEach(p => {
+      const ex = extraTaskData.get(p);
+      push({
+        kind: 'pinned',
+        name: (ex && ex.name) || seenRepoName(p) || repoBaseName(p),
+        path: p,
+        tasks: ex ? (ex.tasks || null) : null,
+        loading: !ex,
+        error: ex ? ex.error : null,
+      });
+    });
+    return blocks;
+  }
+  function visibleTaskBlocks(snap) {
+    const all = taskBlocks(snap);
+    return repoFilter === 'all' ? all : all.filter(b => b.name === repoFilter);
+  }
+
+  async function fetchPinnedTasks() {
+    if (taskPinFetchBusy || !pinnedTaskRepos.length) return;
+    taskPinFetchBusy = true;
+    try {
+      for (const p of pinnedTaskRepos) {
+        try {
+          const r = await fetch('/api/tasks?repo=' + encodeURIComponent(p));
+          const d = await r.json();
+          if (d.error) { extraTaskData.set(p, { error: d.error }); continue; }
+          // 서버가 돌려주는 정규화 경로(대표 경로)를 고정 목록에도 쓴다 — 중복 고정을 막는다.
+          const canon = d.repo || p;
+          if (canon !== p) {
+            extraTaskData.delete(p);
+            pinnedTaskRepos = pinnedTaskRepos.map(x => (x === p ? canon : x));
+            writeTaskPins();
+          }
+          extraTaskData.set(canon, { tasks: d.tasks || null, name: d.name || '', error: null });
+        } catch (_) {
+          extraTaskData.set(p, { error: '할 일을 가져오지 못했습니다' });
+        }
+      }
+    } finally {
+      taskPinFetchBusy = false;
+    }
+    if (latest) render();
+  }
+  setInterval(fetchPinnedTasks, 5000);
+  fetchPinnedTasks();
+
+  function taskItemRows(tasks) {
+    const all = Array.isArray(tasks.items) ? tasks.items : [];
+    const items = all.slice(0, TASK_ITEMS_SHOWN);
     const rows = items.map(item => {
       const isDone = !!item.done;
       const text = String(item.text ?? '').trim() || '제목 없음';
-      return `<div class="task-item${isDone ? ' is-done' : ''}"><span class="task-mark" aria-hidden="true">${isDone ? '☑' : '☐'}</span><span class="task-text">${esc(text)}</span></div>`;
+      return `<div class="task-item${isDone ? ' is-done' : ''}" role="listitem"><span class="task-mark" aria-hidden="true">${isDone ? '☑' : '☐'}</span><span class="task-text">${esc(text)}</span></div>`;
     }).join('');
-    const hidden = total - items.length;
-    target.innerHTML = `<div class="detail-card local-panel">
-      <div class="section-title">할 일 (TODO)</div>
-      <div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span><span class="task-source" title="${esc(tasks.source_name || '')}">${esc(tasks.source_name || '')}</span></div>
+    const hidden = all.length - items.length;
+    return { rows, hidden };
+  }
+
+  function taskRepoBlockHtml(b, pinned) {
+    const t = b.tasks;
+    const total = t ? num(t.total) : 0;
+    const done = t ? num(t.done) : 0;
+    const pct = total > 0 ? Math.round(done * 100 / total) : 0;
+    const color = done === total ? 'var(--teal)' : 'var(--cyan)';
+    const badge = b.kind === 'base' ? '<span class="task-badge">기준</span>' : b.kind === 'active' ? '<span class="task-badge">활동</span>' : '<span class="task-badge">고정</span>';
+    // 기준 저장소는 항상 보인다(버튼 없음). 활동 저장소는 "고정"으로 남기고, 고정된 것은 ✕로 해제한다.
+    let action = '';
+    if (b.kind !== 'base') {
+      action = pinned
+        ? `<button class="task-btn icon" type="button" data-task-act="unpin" data-path="${esc(b.path)}" title="고정 해제 — 활동이 끝나면 목록에서 빠집니다">✕</button>`
+        : `<button class="task-btn" type="button" data-task-act="pin" data-path="${esc(b.path)}" title="활동이 끝나도 계속 표시">고정</button>`;
+    }
+    let body;
+    if (b.loading) {
+      body = '<div class="task-more">불러오는 중…</div>';
+    } else if (b.error) {
+      body = `<div class="task-more task-error">${esc(b.error)}</div>`;
+    } else if (!t || total === 0) {
+      body = '<div class="task-more">체크박스 할 일 파일이 없습니다</div>';
+    } else {
+      const { rows, hidden } = taskItemRows(t);
+      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span><span class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</span></div>
       <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
-      <div class="local-group-label">체크리스트 (${items.length})</div>
       <div class="task-list" role="list">${rows}</div>
-      ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}
+      ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}`;
+    }
+    return `<div class="task-repo">
+      <div class="task-repo-head">
+        <span style="min-width:0"><span class="task-repo-name" title="${esc(b.path)}">${esc(b.name)}</span><span class="task-repo-path">${esc(b.path)}</span></span>
+        <span class="task-repo-actions">${badge}${action}</span>
+      </div>
+      ${body}
     </div>`;
+  }
+
+  // "+ 저장소 추가" 패널은 한 번만 만들어 재사용한다 — 스냅숏 리렌더링마다 입력 중인 텍스트·포커스가 지워지지 않게.
+  function taskAddPanel() {
+    if (!taskAddEl) {
+      taskAddEl = document.createElement('div');
+      taskAddEl.className = 'task-add';
+      taskAddEl.innerHTML = `<div class="local-group-label">저장소 추가</div>
+        <div class="task-add-row"><select data-el="pick" aria-label="본 저장소 목록"><option value="">이번 세션에서 본 저장소에서 선택…</option></select></div>
+        <div class="task-add-row"><input data-el="path" type="text" placeholder="또는 git 저장소 절대 경로 (예: /Users/me/Projects/app)" spellcheck="false" aria-label="저장소 경로"/><button class="task-btn" type="button" data-el="go">추가</button></div>
+        <div class="task-add-row"><span class="task-error" data-el="err"></span><button class="task-btn" type="button" data-el="close">닫기</button></div>
+        <div class="local-link-meta">고정 목록은 이 브라우저(localStorage)에만 저장됩니다. 서버는 파일을 쓰지 않습니다.</div>`;
+      const pick = taskAddEl.querySelector('[data-el="pick"]');
+      const input = taskAddEl.querySelector('[data-el="path"]');
+      const err = taskAddEl.querySelector('[data-el="err"]');
+      const showError = (msg) => { taskAddError = msg; err.textContent = msg || ''; };
+      const pin = (path) => {
+        const clean = String(path || '').trim();
+        if (!clean) { showError('저장소 경로를 입력하세요'); return; }
+        showError('');
+        fetch('/api/tasks?repo=' + encodeURIComponent(clean))
+          .then(r => r.json())
+          .then(d => {
+            if (d.error) { showError(d.error); return; }
+            const canon = d.repo || clean;
+            extraTaskData.set(canon, { tasks: d.tasks || null, name: d.name || '', error: null });
+            if (!pinnedTaskRepos.includes(canon)) { pinnedTaskRepos.push(canon); writeTaskPins(); }
+            input.value = ''; pick.value = '';
+            render();
+          })
+          .catch(() => showError('요청에 실패했습니다'));
+      };
+      pick.addEventListener('change', () => { if (pick.value) pin(pick.value); });
+      taskAddEl.querySelector('[data-el="go"]').addEventListener('click', () => pin(input.value));
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pin(input.value); } });
+      taskAddEl.querySelector('[data-el="close"]').addEventListener('click', () => { taskAddOpen = false; taskAddError = null; render(); });
+    }
+    const pick = taskAddEl.querySelector('[data-el="pick"]');
+    const prev = pick.value;
+    const visible = new Set(taskBlocks(latest).map(b => b.path));
+    const opts = (latest?.task_repos_seen || [])
+      .filter(s => !visible.has(s.path))
+      .map(s => `<option value="${esc(s.path)}">${esc(s.repo)} · ${esc(s.path)}</option>`).join('');
+    pick.innerHTML = `<option value="">${opts ? '이번 세션에서 본 저장소에서 선택…' : '아직 다른 저장소를 보지 못했습니다 — 경로를 입력하세요'}</option>${opts}`;
+    if (opts.includes(`value="${esc(prev)}"`)) pick.value = prev;
+    taskAddEl.querySelector('[data-el="err"]').textContent = taskAddError || '';
+    return taskAddEl;
+  }
+
+  function handleTaskAction(act, path) {
+    if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
+    if (act === 'pin' && path && !pinnedTaskRepos.includes(path)) {
+      pinnedTaskRepos.push(path); writeTaskPins(); fetchPinnedTasks(); render(); return;
+    }
+    if (act === 'unpin' && path) {
+      pinnedTaskRepos = pinnedTaskRepos.filter(p => p !== path); writeTaskPins();
+      extraTaskData.delete(path); render();
+    }
+  }
+
+  // 저장소 마크다운 체크박스 할 일 — 읽기전용 표시만 한다(화면에서 체크를 바꾸지 않는다).
+  function renderTasksTab(target) {
+    const blocks = visibleTaskBlocks(latest);
+    const pinned = new Set(pinnedTaskRepos);
+    const sum = blocks.reduce((acc, b) => {
+      acc.done += num(b.tasks && b.tasks.done);
+      acc.total += num(b.tasks && b.tasks.total);
+      return acc;
+    }, { done: 0, total: 0 });
+    const hasTasks = blocks.some(b => b.tasks && num(b.tasks.total) > 0);
+    const scopeLabel = repoFilter === 'all' ? '전체 범위' : `범위: ${repoFilter}`;
+    const emptyHint = hasTasks ? '' : `<div class="empty-detail">체크박스 할 일 파일이 없습니다.<br/><span class="local-link-meta">TODO.md · PLAN.md · .herdr/plan.md · todo/ · .todo-flow/ 의 <code>- [ ]</code> 줄을 읽습니다</span></div>`;
+    const cards = blocks.map(b => taskRepoBlockHtml(b, pinned.has(b.path))).join('');
+    const template = document.createElement('template');
+    template.innerHTML = `<div class="detail-card local-panel">
+      <div class="section-title">할 일 (TODO)</div>
+      <div class="task-head"><span><span class="task-ratio">${sum.done} / ${sum.total}</span> 완료 · ${blocks.length}개 저장소${repoFilter === 'all' ? '' : ' · ' + esc(repoFilter)}</span><span class="task-source">${esc(scopeLabel)}</span></div>
+      ${emptyHint}
+      <div id="taskRepoList">${cards}</div>
+      ${taskAddOpen ? '' : '<div class="task-add"><button class="task-btn" type="button" data-task-act="add-open">+ 저장소 추가</button></div>'}
+    </div>`;
+    const card = template.content.firstElementChild;
+    // 패널을 옮기면 포커스가 풀리므로, 옮기기 전 입력 중이던 필드를 기억해 두었다가 문서에 붙인 뒤 되살린다.
+    const panel = taskAddOpen ? taskAddPanel() : null;
+    const active = panel && panel.isConnected && panel.contains(document.activeElement) ? document.activeElement : null;
+    const key = active ? active.getAttribute('data-el') : null;
+    const cursor = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
+    if (panel) card.appendChild(panel);
+    target.replaceChildren(card);
+    if (key) {
+      const next = panel.querySelector(`[data-el="${key}"]`);
+      if (next) {
+        next.focus();
+        if (cursor !== null && next.setSelectionRange) { try { next.setSelectionRange(cursor, cursor); } catch (_) {} }
+      }
+    }
   }
 
   function markerDefs(prefix = 'wire') {
