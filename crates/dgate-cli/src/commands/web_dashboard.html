@@ -595,8 +595,8 @@
   #f-node-human.clear .fn-title, #f-node-human .fn-title { color: #15803d; }
 
   /* Inspector tab refresh */
-  .insp-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 12px 13px 10px; }
-  .insp-tab { padding: 5px 4px; text-align: center; font-size: 10.2px; }
+  .insp-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding: 12px 13px 10px; }
+  .insp-tab { padding: 5px 3px; text-align: center; font-size: 10.2px; white-space: nowrap; }
   .insp-statusline {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 7px 13px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 9.8px;
@@ -634,6 +634,18 @@
 
 
   .local-panel { display: flex; flex-direction: column; gap: 12px; }
+  /* 할 일 탭 — 저장소 마크다운 체크박스 목록(읽기전용) */
+  .task-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+  .task-ratio { font-size: 15px; font-weight: 850; color: var(--teal); }
+  .task-source { color: var(--muted); font-family: var(--mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-track { margin-bottom: 12px; }
+  .task-list { display: flex; flex-direction: column; gap: 5px; }
+  .task-item { display: grid; grid-template-columns: 15px 1fr; gap: 8px; align-items: start; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font-size: 11.5px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+  .task-mark { font-weight: 850; color: var(--soft); }
+  .task-item.is-done { color: var(--muted); }
+  .task-item.is-done .task-mark { color: var(--teal); }
+  .task-item.is-done .task-text { text-decoration: line-through; }
+  .task-more { color: var(--muted); font-size: 10.5px; text-align: center; padding-top: 5px; }
   .local-group-label { margin-top: 2px; color: var(--soft); font-size: 10px; font-weight: 850; letter-spacing: .7px; text-transform: uppercase; }
   .local-metrics { margin-bottom: 2px; }
   .local-error { border: 1px solid rgba(239,68,68,.32); background: rgba(239,68,68,.08); color: var(--rose); border-radius: 10px; padding: 8px 10px; font-size: 11px; line-height: 1.35; }
@@ -668,6 +680,7 @@
   .mapping-table tr:last-child td { border-bottom: 0; }
   .factory-node.trigger-pulse { box-shadow: 0 0 0 3px rgba(34,211,238,.28), 0 0 24px rgba(34,211,238,.34); border-color: var(--cyan) !important; }
   body.mode-factory .trigger-card, body.mode-factory .local-link { background: #ffffff; border-color: #dbe4ef; }
+  body.mode-factory .task-item { background: #ffffff; border-color: #dbe4ef; }
   body.mode-factory .local-error { background: #fef2f2; color: #b91c1c; }
   body.mode-factory .repo-card { background: #f0fdf4; border-color: #bbf7d0; }
 
@@ -989,6 +1002,7 @@
         <button class="insp-tab" id="tabLive" type="button">실시간 (<span id="liveCount">0</span>)</button>
         <button class="insp-tab" id="tabConnectors" type="button">매핑 설계</button>
         <button class="insp-tab" id="tabDetailLogs" type="button">상세·로그</button>
+        <button class="insp-tab" id="tabTasks" type="button">할 일 (<span id="taskCount">0/0</span>)</button>
       </div>
       <div class="insp-statusline"><span class="pulse-pill idle" id="pulsePill"><span class="pulse-dot"></span>판단 펄스</span><span class="insp-log-count">감사 로그 (<span id="logCount">0</span>)</span></div>
       <div class="insp-body">
@@ -1096,6 +1110,7 @@
   }
   function localRepoData(snap) { return snap?.local_repo || {}; }
   function localPipelineData(snap) { return localRepoData(snap).pipelines || {}; }
+  function tasksData(snap) { return localRepoData(snap).tasks || null; }
   function systemData(snap) { return snap?.system || {}; }
   function usageBarHtml(label, pct, value, color) {
     const width = Math.max(0, Math.min(100, num(pct)));
@@ -1238,12 +1253,14 @@
   $('tabLive').addEventListener('click', () => { activeTab = 'live'; syncTabs(); renderInspector(); });
   $('tabConnectors').addEventListener('click', () => { activeTab = 'connectors'; syncTabs(); renderInspector(); });
   $('tabDetailLogs').addEventListener('click', () => { activeTab = 'detail'; syncTabs(); renderInspector(); });
+  $('tabTasks').addEventListener('click', () => { activeTab = 'tasks'; syncTabs(); renderInspector(); });
   syncWireSwitchers();
   function syncTabs() {
     $('tabOverview').classList.toggle('active', activeTab === 'overview');
     $('tabLive').classList.toggle('active', activeTab === 'live');
     $('tabConnectors').classList.toggle('active', activeTab === 'connectors');
     $('tabDetailLogs').classList.toggle('active', activeTab === 'detail');
+    $('tabTasks').classList.toggle('active', activeTab === 'tasks');
   }
   document.querySelectorAll('[data-node]').forEach(el => {
     el.addEventListener('click', (ev) => {
@@ -1274,6 +1291,9 @@
     renderStatusStrip(snap, oc);
     renderProviderPills(snap);
     $('logCount').textContent = (snap.recent_events || []).length;
+    const tasks = tasksData(snap);
+    $('taskCount').textContent = tasks ? `${num(tasks.done)}/${num(tasks.total)}` : '0/0';
+    $('taskCount').style.color = tasks && num(tasks.total) > 0 && num(tasks.done) === num(tasks.total) ? 'var(--teal)' : '';
     $('liveCount').textContent = activeCount(allLiveNodes(snap));
     $('pulsePill').classList.toggle('idle', !snap.db_live && (snap.recent_events || []).length === 0);
 
@@ -1928,7 +1948,39 @@
     if (activeTab === 'overview') return renderOverviewTab(target);
     if (activeTab === 'live') return renderLiveTab(target);
     if (activeTab === 'connectors') return renderConnectorStudio(target);
+    if (activeTab === 'tasks') return renderTasksTab(target);
     return renderDetailTab(target);
+  }
+
+  // 저장소 마크다운 체크박스 할 일 — 읽기전용 표시만 한다(화면에서 체크를 바꾸지 않는다).
+  function renderTasksTab(target) {
+    const tasks = tasksData(latest);
+    if (!tasks || num(tasks.total) === 0) {
+      target.innerHTML = `<div class="detail-card local-panel">
+        <div class="section-title">할 일 (TODO)</div>
+        <div class="empty-detail">체크박스 할 일 파일이 없습니다.<br/><span class="local-link-meta">TODO.md · PLAN.md · .herdr/plan.md · todo/ · .todo-flow/ 의 <code>- [ ]</code> 줄을 읽습니다</span></div>
+      </div>`;
+      return;
+    }
+    const items = Array.isArray(tasks.items) ? tasks.items : [];
+    const total = num(tasks.total);
+    const done = num(tasks.done);
+    const pct = total > 0 ? Math.round(done * 100 / total) : 0;
+    const color = done === total ? 'var(--teal)' : 'var(--cyan)';
+    const rows = items.map(item => {
+      const isDone = !!item.done;
+      const text = String(item.text ?? '').trim() || '제목 없음';
+      return `<div class="task-item${isDone ? ' is-done' : ''}"><span class="task-mark" aria-hidden="true">${isDone ? '☑' : '☐'}</span><span class="task-text">${esc(text)}</span></div>`;
+    }).join('');
+    const hidden = total - items.length;
+    target.innerHTML = `<div class="detail-card local-panel">
+      <div class="section-title">할 일 (TODO)</div>
+      <div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span><span class="task-source" title="${esc(tasks.source_name || '')}">${esc(tasks.source_name || '')}</span></div>
+      <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
+      <div class="local-group-label">체크리스트 (${items.length})</div>
+      <div class="task-list" role="list">${rows}</div>
+      ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}
+    </div>`;
   }
 
   function markerDefs(prefix = 'wire') {
