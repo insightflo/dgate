@@ -1938,6 +1938,7 @@ pub fn demo_snapshot() -> DashboardSnapshot {
             done: 3,
             total: 5,
             pct: 60,
+            items: Vec::new(),
         }),
     }
 }

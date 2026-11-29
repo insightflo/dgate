@@ -14,6 +14,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// 대시보드에 목록으로 보여주는 체크박스 항목 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskItem {
+    /// `]` 뒤 본문(앞뒤 공백 제거, 최대 [`MAX_ITEM_TEXT_CHARS`]).
+    pub text: String,
+    pub done: bool,
+}
+
 /// 단일 레포의 태스크 진행률 — 어느 파일에서 왔는지까지 보존.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProgress {
@@ -21,20 +29,54 @@ pub struct TaskProgress {
     pub done: usize,
     pub total: usize,
     pub pct: u8,
+    /// 파일에 나온 순서대로의 항목. 개수는 `total`까지 세지만 목록은
+    /// [`MAX_ITEMS`]까지만 담아 대시보드 페이로드를 막는다.
+    pub items: Vec<TaskItem>,
 }
 
 /// 읽기전용 파일 읽기 상한(바이트) — 대용량 마크다운의 전부를 읽지 않는다.
 const MAX_READ_BYTES: usize = 64 * 1024;
 /// 하위 디렉터리 1개당 스캔 최대 파일 수.
 const MAX_FILES_PER_DIR: usize = 32;
+/// 목록으로 보존할 최대 항목 수.
+const MAX_ITEMS: usize = 500;
+/// 항목 본문 최대 글자 수.
+const MAX_ITEM_TEXT_CHARS: usize = 160;
 
-/// 마크다운 체크박스 줄을 세서 (done, total)을 반환.
+/// 체크박스 줄 하나를 (완료 여부, `]` 뒤 본문)으로 파싱. 체크박스 줄이 아니면 None.
 ///
 /// 체크박스 줄 = 선택적 들여쓰기 + (`-`|`*`|`+`) + 공백 + `[` + (`x`|`X`|` `) + `]`.
-/// 삼중 백틱/틸드 펜스 내부 줄은 무시한다(펜스 마커 자체도 무시).
-pub fn parse_markdown_checkboxes(content: &str) -> (usize, usize) {
-    let mut done = 0;
-    let mut total = 0;
+fn parse_checkbox_line(line: &str) -> Option<(bool, &str)> {
+    let t = line.trim_start();
+    let rest = t
+        .strip_prefix('-')
+        .or_else(|| t.strip_prefix('*'))
+        .or_else(|| t.strip_prefix('+'))
+        // 불릿 뒤에는 공백이 최소 1개 필요하다("-[x]"는 체크박스가 아니다).
+        .filter(|r| r.starts_with(' ') || r.starts_with('\t'))
+        .map(str::trim_start)?;
+    let after_bracket = rest.strip_prefix('[')?;
+    let mark = after_bracket.chars().next()?;
+    if !matches!(mark, 'x' | 'X' | ' ') {
+        return None;
+    }
+    let body = after_bracket[mark.len_utf8()..].strip_prefix(']')?;
+    Some((mark != ' ', body))
+}
+
+/// 항목 본문 정규화 — 앞뒤 공백 제거 후 글자 단위로 자른다(바이트 중간 절단 방지).
+fn item_text(body: &str) -> String {
+    let trimmed = body.trim();
+    match trimmed.char_indices().nth(MAX_ITEM_TEXT_CHARS) {
+        Some((idx, _)) => trimmed[..idx].to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+/// 펜스 바깥의 체크박스 줄을 모두 모은다. 삼중 백틱/틸드 펜스 내부 줄은
+/// 무시한다(펜스 마커 자체도 무시).
+fn scan_checklist(content: &str) -> Vec<TaskItem> {
+    let mut items = Vec::new();
     let mut fence: Option<&str> = None;
     for line in content.lines() {
         let t = line.trim_start();
@@ -53,28 +95,24 @@ pub fn parse_markdown_checkboxes(content: &str) -> (usize, usize) {
             fence = Some("~~~");
             continue;
         }
-        let rest = t
-            .strip_prefix('-')
-            .or_else(|| t.strip_prefix('*'))
-            .or_else(|| t.strip_prefix('+'))
-            // 불릿 뒤에는 공백이 최소 1개 필요하다("-[x]"는 체크박스가 아니다).
-            .filter(|r| r.starts_with(' ') || r.starts_with('\t'))
-            .map(str::trim_start);
-        if let Some(rest) = rest {
-            let b = rest.as_bytes();
-            if b.len() >= 3
-                && b[0] == b'['
-                && b[2] == b']'
-                && matches!(b[1], b'x' | b'X' | b' ')
-            {
-                total += 1;
-                if b[1] != b' ' {
-                    done += 1;
-                }
-            }
+        if let Some((done, body)) = parse_checkbox_line(line) {
+            items.push(TaskItem {
+                text: item_text(body),
+                done,
+            });
         }
     }
-    (done, total)
+    items
+}
+
+/// 마크다운 체크박스 줄을 세서 (done, total)을 반환.
+///
+/// 체크박스 줄 = 선택적 들여쓰기 + (`-`|`*`|`+`) + 공백 + `[` + (`x`|`X`|` `) + `]`.
+/// 삼중 백틱/틸드 펜스 내부 줄은 무시한다(펜스 마커 자체도 무시).
+pub fn parse_markdown_checkboxes(content: &str) -> (usize, usize) {
+    let items = scan_checklist(content);
+    let done = items.iter().filter(|item| item.done).count();
+    (done, items.len())
 }
 
 /// 루트 후보 파일 — 이 순서(우선순위)대로 확인한다.
@@ -107,16 +145,20 @@ fn progress_from_file(path: &Path, source_name: &str) -> Option<TaskProgress> {
     }
     buf.truncate(n);
     let content = String::from_utf8_lossy(&buf);
-    let (done, total) = parse_markdown_checkboxes(&content);
+    let mut items = scan_checklist(&content);
+    let total = items.len();
     if total == 0 {
         return None;
     }
+    let done = items.iter().filter(|item| item.done).count();
     let pct = ((done * 100) / total).min(100) as u8;
+    items.truncate(MAX_ITEMS);
     Some(TaskProgress {
         source_name: source_name.to_string(),
         done,
         total,
         pct,
+        items,
     })
 }
 
@@ -258,9 +300,55 @@ mod tests {
                 source_name: "TODO.md".to_string(),
                 done: 1,
                 total: 3,
-                pct: 33
+                pct: 33,
+                items: vec![
+                    TaskItem { text: "one".to_string(), done: true },
+                    TaskItem { text: "two".to_string(), done: false },
+                    TaskItem { text: "three".to_string(), done: false },
+                ]
             }
         );
+    }
+
+    #[test]
+    fn items_keep_file_order_text_and_done_flag() {
+        let md = "# 제목\n- [x] 로그인 API  \n- [ ] **회원가입** 페이지\n  * [X] 중첩 항목\n+ [ ]플러스 불릿도 공백 없는 본문까지 체크박스\n-[x]공백 없음은 아님\n- [y] 알 수 없는 표시\n```md\n- [ ] 펜스 안은 무시\n```\n- [ ]마지막";
+        let tp_items = scan_checklist(md);
+        assert_eq!(
+            tp_items,
+            vec![
+                TaskItem { text: "로그인 API".to_string(), done: true },
+                TaskItem { text: "**회원가입** 페이지".to_string(), done: false },
+                TaskItem { text: "중첩 항목".to_string(), done: true },
+                TaskItem { text: "플러스 불릿도 공백 없는 본문까지 체크박스".to_string(), done: false },
+                TaskItem { text: "마지막".to_string(), done: false },
+            ]
+        );
+        assert_eq!(parse_markdown_checkboxes(md), (2, 5));
+    }
+
+    #[test]
+    fn items_are_capped_but_counts_stay_exact() {
+        let mut md = String::new();
+        for i in 0..(MAX_ITEMS + 7) {
+            md.push_str(if i % 2 == 0 { "- [x] " } else { "- [ ] " });
+            md.push_str(&i.to_string());
+            md.push('\n');
+        }
+        let repo = TempRepo::new("cap");
+        repo.write("TODO.md", &md);
+        let tp = read_repo_task_progress(&repo.0).unwrap();
+        assert_eq!(tp.total, MAX_ITEMS + 7);
+        assert_eq!(tp.done, (MAX_ITEMS + 7 + 1) / 2);
+        assert_eq!(tp.items.len(), MAX_ITEMS);
+        assert_eq!(tp.items.last().unwrap().text, (MAX_ITEMS - 1).to_string());
+    }
+
+    #[test]
+    fn item_text_truncates_on_char_boundary() {
+        let long = "가".repeat(MAX_ITEM_TEXT_CHARS + 10);
+        assert_eq!(item_text(&long).chars().count(), MAX_ITEM_TEXT_CHARS);
+        assert_eq!(item_text("  짧음  "), "짧음");
     }
 
     #[test]
@@ -284,7 +372,13 @@ mod tests {
                 source_name: "todo/sprint.md".to_string(),
                 done: 2,
                 total: 4,
-                pct: 50
+                pct: 50,
+                items: vec![
+                    TaskItem { text: "s1".to_string(), done: true },
+                    TaskItem { text: "s2".to_string(), done: true },
+                    TaskItem { text: "s3".to_string(), done: false },
+                    TaskItem { text: "s4".to_string(), done: false },
+                ]
             }
         );
     }

@@ -23,6 +23,7 @@ use dgate_core::live_sync::{
     matches_repo_scope, LiveSyncOptions, LiveSyncSnapshotter, LiveWorkerInfo, LiveWorkerSlot,
 };
 use dgate_core::stats::{fetch_fork_outcome_counts, ForkOutcomeCounts, SHARP_FLOOR};
+use dgate_core::task_progress::read_repo_task_progress;
 
 const WEB_HTML: &str = include_str!("web_dashboard.html");
 
@@ -269,6 +270,21 @@ fn collect_pipelines_json(pipelines_dir: &Path) -> Value {
     })
 }
 
+/// 로컬 저장소의 마크다운 체크박스 할 일(TUI·GPUI Lead 카드와 같은 원천, 읽기전용).
+/// 파일이 없으면 `null` — HTML은 이를 빈 상태로 그린다.
+fn collect_tasks_json(repo_dir: &Path) -> Value {
+    match read_repo_task_progress(repo_dir) {
+        Some(tp) => json!({
+            "source_name": tp.source_name,
+            "done": tp.done,
+            "total": tp.total,
+            "pct": tp.pct,
+            "items": tp.items.iter().map(|item| json!({"text": item.text, "done": item.done})).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
+}
+
 fn collect_local_repo(repo_dir: &Path) -> Value {
     let branch = git_output(
         repo_dir,
@@ -303,6 +319,7 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
         "worktree_count": worktree_count,
         "recent_commits": recent_commits,
         "pipelines": pipelines,
+        "tasks": collect_tasks_json(repo_dir),
         "fetched_at": format_hms_utc_offset(now_ms()),
     })
 }
@@ -1096,5 +1113,43 @@ mod tests {
         assert_eq!(aggregate["ready_pr"], 1);
         assert_eq!(aggregate["escalated"], 0);
         assert_eq!(aggregate["recent"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn embedded_web_html_contains_tasks_tab_contract() {
+        for needle in [
+            "id=\"tabTasks\"",
+            "id=\"taskCount\"",
+            "function renderTasksTab(target)",
+            "function tasksData(snap)",
+            "if (activeTab === 'tasks') return renderTasksTab(target);",
+            "repeat(5, minmax(0, 1fr))",
+        ] {
+            assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");
+        }
+    }
+
+    #[test]
+    fn tasks_json_lists_items_with_done_flags() {
+        let dir = tempfile::tempdir().expect("temp tasks repo");
+        std::fs::write(dir.path().join("TODO.md"), "- [x] 파서 확장\n- [ ] 웹 UI 표시\n- [ ] README 동기화\n").expect("write TODO.md");
+        let tasks = collect_tasks_json(dir.path());
+        assert_eq!(tasks["source_name"], "TODO.md");
+        assert_eq!(tasks["done"], 1);
+        assert_eq!(tasks["total"], 3);
+        assert_eq!(tasks["pct"], 33);
+        let items = tasks["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], json!({"text": "파서 확장", "done": true}));
+        assert_eq!(items[1], json!({"text": "웹 UI 표시", "done": false}));
+        // 호출 뒤에도 저장소 파일은 그대로다(읽기전용).
+        assert_eq!(std::fs::read_to_string(dir.path().join("TODO.md")).unwrap(), "- [x] 파서 확장\n- [ ] 웹 UI 표시\n- [ ] README 동기화\n");
+    }
+
+    #[test]
+    fn tasks_json_is_null_without_checklist_file() {
+        let dir = tempfile::tempdir().expect("temp empty repo");
+        assert_eq!(collect_tasks_json(dir.path()), Value::Null);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

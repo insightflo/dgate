@@ -355,7 +355,7 @@ dg <command> [flags]
 - **Sublead 클러스터 & 루트 PID 귀속** — 중첩 `hc run --bg -- dg wrap` 자식 워커도 루트 PID(`wrap_pid == terminal.pid`)까지 추적해 소유 sublead 클러스터(`↳ sublead-*` 배지)에 자동 귀속합니다.
 - **활성 코더 우선 노출 & 오버플로 스크롤** — Workers 그리드는 **활성 클러스터(코더) → 미소속 워커 → 빈 sublead** 순으로 정렬하고, `←/→` 가로 슬라이딩 창으로 `+N개 더` 오버플로 카드까지 탐색합니다.
 - **내장 서브에이전트 경고** — 리드가 내장 서브에이전트(`invoke_subagent`)를 호출하면 Lead 카드에 관측 불가 경고 배지를 띄웁니다.
-- **localhost SSE 웹 대시보드 (`dg serve`)** — `dg serve [--port 4747] [--repo <dir>]`는 외부 크레이트 0개·100% 로컬 전용(`127.0.0.1`)으로 `GET /` · `/api/snapshot` · `/api/stream`(SSE)을 제공합니다. **토폴로지(Dark)** 와 **팩토리(Light 컨트롤 타워)** 듀얼 뷰를 상단에서 즉시 전환하며, 두 뷰가 공유하는 SVG 연결선 스튜디오(`bezier`·`rounded`·`bus` + `packet`·`comet`·`particle`·`chevron` + 테마 인식 케이싱/포트 도트)와 4탭 인스펙터(**로컬 상태**·**실시간**·**매핑 설계**·**상세·로그** — 호스트 Disk/RAM, 로컬 git·워크트리·`.herdr/pipelines`, `ps`/`hc`/`herdr` 프로세스 매핑)를 내장합니다.
+- **localhost SSE 웹 대시보드 (`dg serve`)** — `dg serve [--port 4747] [--repo <dir>]`는 외부 크레이트 0개·100% 로컬 전용(`127.0.0.1`)으로 `GET /` · `/api/snapshot` · `/api/stream`(SSE)을 제공합니다. **토폴로지(Dark)** 와 **팩토리(Light 컨트롤 타워)** 듀얼 뷰를 상단에서 즉시 전환하며, 두 뷰가 공유하는 SVG 연결선 스튜디오(`bezier`·`rounded`·`bus` + `packet`·`comet`·`particle`·`chevron` + 테마 인식 케이싱/포트 도트)와 5탭 인스펙터(**로컬 상태**·**실시간**·**매핑 설계**·**상세·로그**·**할 일** — 호스트 Disk/RAM, 로컬 git·워크트리·`.herdr/pipelines`, `ps`/`hc`/`herdr` 프로세스 매핑, 저장소 마크다운 체크박스 할 일 `완료/전체`·출처 파일·항목별 진행 상태를 읽기전용 표시)를 내장합니다.
 - **시각 계층 & 임계선 마커** — TUI · Web · GPUI 공통으로 Decision Gate 바에 `θ_sharp`(0.70) 임계선 마커를 표시하고, 하단 `다시 Lead` 카드에 실측 `PASS · rework · fail · human` 요약, 활성/대기 노드 광도 분리, 중복 벤더 모델명 자동 축약을 적용했습니다.
 
 ```bash
