@@ -122,7 +122,26 @@
   .provider-pill.empty { color: var(--muted); border-color: rgba(148, 163, 184, 0.16); }
 
   /* Main canvas + persistent inspector */
-  .main { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 360px; }
+  /* 좌(할 일)/우(인스펙터) 사이드 너비 — 기본값은 넓게, 드래그(col-resizer)로 바꾸면 localStorage에 저장 */
+  :root { --todo-w: 380px; --insp-w: 440px; }
+  .main { min-height: 0; display: grid; grid-template-columns: var(--todo-w) 6px minmax(0, 1fr) 6px var(--insp-w); }
+  body.todo-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr) 6px var(--insp-w); }
+  .col-resizer { position: relative; cursor: col-resize; background: transparent; touch-action: none; z-index: 3; }
+  .col-resizer::before { content: ""; position: absolute; inset: 0 2px; background: var(--border); transition: background .16s; }
+  .col-resizer:hover::before, .col-resizer.dragging::before { background: var(--cyan); }
+  body.todo-collapsed .col-resizer#todoResizer { display: none; }
+  body.mode-factory .col-resizer::before { background: #dbe3ed; }
+  body.mode-factory .col-resizer:hover::before, body.mode-factory .col-resizer.dragging::before { background: #2563eb; }
+  /* Left todo pane — 저장소별 할 일 묶음(인스펙터 탭에서 분리, 항상 보임/상단 버튼으로 접기) */
+  .todo-pane {
+    min-height: 0; overflow: auto; padding: 12px 13px 18px;
+    border-right: 1px solid var(--border); background: rgba(11, 15, 24, 0.95);
+    box-shadow: 18px 0 42px rgba(0,0,0,.20);
+  }
+  body.todo-collapsed .todo-pane { display: none; }
+  .todo-pane .detail-card { border: 0; background: transparent; padding: 0; box-shadow: none; }
+  body.mode-factory .todo-pane { background: #ffffff; border-right-color: #dbe3ed; box-shadow: 14px 0 30px rgba(15,23,42,.045); }
+  .btn.on { border-color: var(--teal); color: var(--teal); }
   .stage-wrap {
     position: relative; min-height: 0; overflow: auto;
     display: flex; justify-content: center; align-items: stretch;
@@ -487,28 +506,25 @@
   body.mode-factory .stage-wrap { justify-content: flex-start; }
   body.mode-factory .factory-stage {
     display: block; position: relative; z-index: 1; flex: 0 0 auto; margin-inline: auto;
-    width: min(1230px, calc(100% - 42px)); min-width: 1040px;
-    min-height: calc(100vh - 96px); padding: 22px 0 28px;
+    width: min(1230px, calc(100% - 42px)); min-width: 0;
+    padding: 22px 0 28px;
   }
   svg.factory-wires { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
   .factory-stage > :not(svg) { position: relative; z-index: 2; }
   .factory-title-row { display: flex; align-items: flex-end; justify-content: space-between; margin: 0 2px 12px; }
   .factory-view-title { color: #0f172a; font-size: 19px; font-weight: 850; letter-spacing: -.25px; }
   .factory-view-sub { margin-top: 3px; color: #64748b; font-size: 11.5px; }
-  .factory-grid {
-    position: relative; z-index: 2; display: grid;
-    grid-template-columns: 176px minmax(650px, 1fr) 172px;
-    gap: 28px; align-items: stretch; min-height: 640px;
-  }
+  /* Factory flow: 입력 칩 → 파이프라인 레인 → 결과 줄. 활성 노드만 밝히고 대기 노드는 흐리게 한다. */
+  .factory-flow { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 36px; }
+  .factory-headline { color: #0f172a; font-size: 12.5px; font-weight: 800; padding-right: 2px; text-align: right; }
+  .factory-headline small { display: block; color: #64748b; font-weight: 600; font-size: 10.5px; margin-top: 2px; }
   .factory-io-col {
     border: 1px solid #d7e0ea; border-radius: 16px; background: #f1f5f9;
-    padding: 15px 13px; display: flex; flex-direction: column; box-shadow: inset 0 1px 0 rgba(255,255,255,.68);
+    padding: 12px 14px 13px; box-shadow: inset 0 1px 0 rgba(255,255,255,.68);
   }
-  .io-head { color: #334155; font-size: 10px; font-weight: 850; letter-spacing: .92px; text-transform: uppercase; margin-bottom: 12px; display: flex; align-items: center; gap: 6px; }
+  .io-head { color: #334155; font-size: 10px; font-weight: 850; letter-spacing: .92px; text-transform: uppercase; margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
   .io-head::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #64748b; box-shadow: inset 0 0 0 2px rgba(255,255,255,.42); }
-  .io-stack { display: flex; flex-direction: column; gap: 13px; }
-  .output-stack { gap: 15px; }
-  .io-bottom { margin-top: auto; }
+  .io-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
   .factory-node {
     position: relative; z-index: 2; cursor: pointer;
     border: 1px solid #cbd5e1; border-radius: 11px; background: #ffffff;
@@ -518,7 +534,15 @@
   .factory-node:hover { border-color: #94a3b8; transform: translateY(-1px); box-shadow: 0 5px 14px rgba(15,23,42,.07); }
   .factory-node.selected { box-shadow: 0 0 0 2px rgba(37,99,235,.72), 0 8px 20px rgba(37,99,235,.10); }
   .factory-node.active-live { border-color: currentColor; box-shadow: 0 0 0 1px currentColor inset, 0 5px 16px rgba(15,23,42,.065); }
-  .io-card { min-height: 58px; padding: 10px 11px; color: #475569; }
+  .factory-node.dim { opacity: .48; }
+  .factory-node.dim:hover, .factory-node.dim.selected { opacity: 1; }
+  #f-node-dispatch { color: #6366f1; }
+  #f-node-brief { color: #64748b; }
+  #f-node-rework { color: #ef4444; }
+  #f-node-osherdr { color: #10b981; }
+  #f-node-readypr { color: #16a34a; }
+  #f-node-merge, #f-node-audit { color: #475569; }
+  .io-card { min-height: 58px; padding: 10px 12px; color: #475569; }
   .fn-title-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .fn-title { color: #0f172a; font-size: 12.2px; font-weight: 820; line-height: 1.2; }
   .fn-sub { margin-top: 4px; color: #64748b; font-size: 10.2px; line-height: 1.35; overflow-wrap: anywhere; }
@@ -531,71 +555,36 @@
 
   .runtime-frame {
     border: 2px solid #3b82f6; border-radius: 16px; background: #ffffff;
-    padding: 14px 15px 15px; display: flex; flex-direction: column; min-width: 0;
+    padding: 14px 16px 16px; min-width: 0;
     box-shadow: 0 8px 24px rgba(59,130,246,.055);
   }
   .runtime-head { display: flex; align-items: center; gap: 8px; color: #2563eb; font-size: 11px; font-weight: 850; letter-spacing: .46px; margin-bottom: 12px; }
+  .runtime-head .runtime-sub { margin-left: auto; color: #b45309; font-size: 9.4px; letter-spacing: .16px; }
   .runtime-orbit { width: 14px; height: 14px; border: 2px solid #3b82f6; border-radius: 50%; position: relative; flex: 0 0 auto; }
   .runtime-orbit::after { content: ""; position: absolute; width: 4px; height: 4px; border-radius: 50%; background: #ef4444; right: -2px; top: -2px; }
-  .runtime-grid {
-    flex: 1; min-height: 410px; display: grid;
-    grid-template-columns: 140px minmax(270px, .95fr) minmax(280px, 1.05fr);
-    gap: 14px; align-items: stretch;
+  .pipeline-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+  .step-card { min-height: 98px; padding: 12px 12px 11px; color: #d97706; }
+  .step-card .fn-title { display: flex; align-items: center; gap: 7px; font-size: 12.2px; }
+  .step-card .fn-title-row { justify-content: flex-start; }
+  .step-card .step-state { margin-left: auto; font-size: 10px; padding: 3px 8px; }
+  .step-no {
+    flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%; background: #e2e8f0; color: #475569;
+    font-size: 10.5px; font-weight: 850; display: inline-flex; align-items: center; justify-content: center;
   }
-  .gate-rail { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-  .gate-card { min-height: 82px; padding: 11px 11px; color: #2563eb; }
-  .contract-note {
-    margin-top: auto; color: #64748b; font-size: 9.5px; line-height: 1.46;
-    border-left: 2px solid #cbd5e1; padding-left: 8px;
-  }
-  .pipeline-box {
-    position: relative; border: 1.5px dashed #f59e0b; border-radius: 14px; background: #fffdf5;
-    padding: 25px 14px 13px; min-width: 0;
-  }
-  .dashed-label {
-    position: absolute; top: -10px; left: 12px; z-index: 3;
-    border-radius: 999px; padding: 3px 8px; font-size: 9.4px; font-weight: 850; letter-spacing: .16px; white-space: nowrap;
-    background: #fff; pointer-events: none;
-  }
-  .amber-label { color: #b45309; border: 1px solid rgba(245,158,11,.42); background: #fffbeb; }
-  .emerald-label { color: #047857; border: 1px solid rgba(16,185,129,.38); background: #ecfdf5; }
-  .pipeline-steps { height: 100%; display: flex; flex-direction: column; justify-content: space-between; gap: 9px; }
-  .step-card { min-height: 63px; padding: 10px 12px; color: #d97706; }
-  .step-card .fn-title { font-size: 12px; }
-  .runtime-resources { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
-  .resource-card { min-height: 86px; padding: 10px 12px; color: #2563eb; }
-  .resource-pair { flex: 0 0 auto; height: 126px; display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 9px; align-items: stretch; }
-  .agent-pod {
-    border: 1.5px dashed #6366f1; background: #f5f7ff; padding: 9px 9px; color: #4f46e5;
-    display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
-  }
-  .pod-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
-  .pod-pill {
-    max-width: 100%; border: 1px solid rgba(99,102,241,.28); border-radius: 999px; background: #ffffff;
-    color: #4f46e5; padding: 3px 6px; font-size: 9px; font-weight: 780; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .pod-pill.empty { color: #94a3b8; border-color: #dbe3ed; }
-  .pod-caption { margin-top: auto; padding-top: 8px; color: #64748b; font-size: 9.3px; }
-  .model-roster { padding: 9px 9px; color: #475569; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
-  .roster-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; }
-  .roster-item, .roster-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; border-left: 2px solid #3b82f6; padding-left: 6px; color: #334155; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.5px; line-height: 1.32; overflow-wrap: anywhere; }
-  .roster-row b { color: #2563eb; font-weight: 800; flex-shrink: 0; }
-  .roster-empty { color: #94a3b8; font-size: 9.4px; }
-  .os-box {
-    position: relative; margin-top: 14px; border: 1.5px dashed #10b981; border-radius: 14px; background: #f2fdf7;
-    min-height: 126px; padding: 25px 14px 10px;
-  }
-  .os-row { display: grid; grid-template-columns: minmax(150px, .82fr) minmax(190px, 1.08fr) minmax(150px, .9fr); gap: 14px; align-items: center; }
-  .os-card { min-height: 63px; padding: 10px 11px; color: #059669; }
-  .os-note { color: #475569; font-size: 10px; line-height: 1.48; }
-  .os-caption { margin-top: 8px; color: #059669; font-size: 9.4px; font-weight: 700; text-align: center; }
+  .step-card.active-live .step-no { background: #059669; color: #ffffff; }
+  .host-cell { border: 1px dashed #cbd5e1; border-radius: 11px; background: #ffffff; padding: 10px 12px; }
+  .host-bar { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 7px; color: #64748b; font-size: 10px; font-weight: 700; }
+  .host-bar i { display: block; position: relative; height: 6px; border-radius: 3px; background: #e2e8f0; overflow: hidden; }
+  .host-bar i::after { content: ""; position: absolute; inset: 0; width: var(--w, 0%); background: #2563eb; border-radius: 3px; }
+  .host-bar.ram i::after { background: #7c3aed; }
+  .host-bar em { font-style: normal; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.6px; color: #475569; white-space: nowrap; }
   #f-node-human.waiting { border-color: #fb7185; background: #fff1f2; }
   #f-node-human.clear, #f-node-human { border-color: #bbf7d0; background: #f0fdf4; }
   #f-node-human.waiting .fn-title { color: #be123c; }
   #f-node-human.clear .fn-title, #f-node-human .fn-title { color: #15803d; }
 
   /* Inspector tab refresh */
-  .insp-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding: 12px 13px 10px; }
+  .insp-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding: 12px 13px 10px; }
   .insp-tab { padding: 5px 3px; text-align: center; font-size: 10.2px; white-space: nowrap; }
   .insp-statusline {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -661,6 +650,11 @@
   .task-add-row select, .task-add-row input { flex: 1; min-width: 0; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 7px; padding: 5px 7px; font-size: 10.5px; font-family: var(--mono); }
   .task-add-row select { font-family: inherit; }
   .task-error { color: var(--rose); font-size: 10.5px; flex: 1; overflow-wrap: anywhere; }
+  .task-repo-loc { color: var(--cyan); font-family: var(--mono); font-size: 9.5px; margin: -2px 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-btn.on { border-color: var(--cyan); color: var(--cyan); }
+  .task-loc { margin-top: 0; margin-bottom: 8px; }
+  body.mode-factory .task-btn.on { background: #eff6ff; }
+  body.mode-factory .task-repo-loc { color: #2563eb; }
   .local-group-label { margin-top: 2px; color: var(--soft); font-size: 10px; font-weight: 850; letter-spacing: .7px; text-transform: uppercase; }
   .local-metrics { margin-bottom: 2px; }
   .local-error { border: 1px solid rgba(239,68,68,.32); background: rgba(239,68,68,.08); color: var(--rose); border-radius: 10px; padding: 8px 10px; font-size: 11px; line-height: 1.35; }
@@ -705,7 +699,7 @@
   body.mode-factory .repo-card { background: #f0fdf4; border-color: #bbf7d0; }
 
   @media (max-width: 1220px) {
-    .main { grid-template-columns: minmax(0, 1fr) 326px; }
+    :root { --todo-w: 300px; --insp-w: 340px; }
     .stage { width: min(1120px, calc(100% - 34px)); column-gap: 50px; grid-template-columns: 232px minmax(0, 1fr); }
     .top-row { gap: 28px; }
     .workers-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -716,16 +710,16 @@
   }
   @media (max-width: 1220px) {
     body.mode-factory .factory-stage { width: min(1120px, calc(100% - 28px)); }
-    .factory-grid { grid-template-columns: 168px minmax(610px, 1fr) 164px; gap: 24px; }
-    .runtime-grid { grid-template-columns: 136px minmax(250px, .95fr) minmax(255px, 1.05fr); gap: 12px; }
   }
   @media (max-width: 940px) {
     .main { grid-template-columns: 1fr; }
+    .col-resizer { display: none; }
+    .todo-pane { max-height: 46vh; border-right: 0; border-bottom: 1px solid var(--border); box-shadow: none; }
     .subline { grid-template-columns: 1fr; height: auto; row-gap: 6px; padding-bottom: 10px; }
     .status-strip, .wire-switchers, .provider-pills { justify-self: center; }
     .inspector { display: none; }
     .stage { grid-template-columns: 1fr; row-gap: 26px; }
-    body.mode-factory .factory-stage { min-width: 980px; width: 980px; }
+    body.mode-factory .factory-stage { min-width: 0; width: calc(100% - 28px); }
     .top-center { flex-wrap: wrap; }
     .advisor-col { min-height: 420px; }
     .workers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -748,7 +742,7 @@
         </div>
         <nav class="scope-tabs" id="repoFilters" aria-label="scope tabs"><button class="scope-tab active" type="button">전체</button></nav>
       </div>
-      <div class="top-actions"><button class="btn" id="pauseBtn" type="button">⏸ 흐름 일시정지</button></div>
+      <div class="top-actions"><button class="btn" id="todoToggle" type="button" aria-pressed="true" title="왼쪽 할 일 패널 보이기/숨기기">☑ 할 일 (<span id="taskCount">0/0</span>)</button><button class="btn" id="pauseBtn" type="button">⏸ 흐름 일시정지</button></div>
     </div>
     <div class="subline">
       <div class="status-strip" id="statusStrip">
@@ -778,6 +772,8 @@
   </header>
 
   <div class="main">
+    <aside class="todo-pane" id="todoPane" aria-label="할 일"></aside>
+    <div class="col-resizer" id="todoResizer" role="separator" aria-orientation="vertical" title="드래그로 너비 조절 · 더블클릭으로 기본"></div>
     <div class="stage-wrap" id="stageWrap">
       <div class="stage" id="stage">
         <svg class="wires" id="wiresSvg" aria-hidden="true"></svg>
@@ -866,155 +862,106 @@
         </section>
       </div>
 
-      <div class="factory-stage" id="factoryStage" aria-label="Factory Runtime architecture diagram">
+      <div class="factory-stage" id="factoryStage" aria-label="Factory Runtime pipeline view">
         <svg class="wires factory-wires" id="factoryWiresSvg" aria-hidden="true"></svg>
         <div class="factory-title-row">
           <div>
             <div class="factory-view-title">dgate Factory</div>
-            <div class="factory-view-sub">Local Triggers → Live Runtime → Local Results</div>
+            <div class="factory-view-sub">Local Triggers → Pipeline Run → Local Results</div>
           </div>
+          <div class="factory-headline" id="fHeadline">파이프라인 대기 중<small>fork 0 · PASS 0 · fail 0</small></div>
         </div>
-        <div class="factory-grid">
-          <aside class="factory-io-col factory-inputs" id="f-inputs" aria-label="Local triggers">
-          <div class="io-head">LOCAL TRIGGERS</div>
-          <div class="io-stack">
-            <div class="factory-node io-card" data-node="f-dispatch" id="f-node-dispatch">
-              <div class="fn-title">Dispatch</div>
-              <div class="fn-sub">(fork 발급)</div>
-              <div class="fn-live" id="fDispatchLive">fork 0</div>
-            </div>
-            <div class="factory-node io-card" data-node="f-brief" id="f-node-brief">
-              <div class="fn-title">Brief Gate</div>
-              <div class="fn-sub">(Standards/Spec)</div>
-              <div class="fn-live" id="fBriefLive">gate idle</div>
-            </div>
-            <div class="factory-node io-card" data-node="f-rework" id="f-node-rework">
-              <div class="fn-title">Rework / Esc</div>
-              <div class="fn-sub">(exit 3)</div>
-              <div class="fn-live" id="fReworkLive">rework 0</div>
+        <div class="factory-flow">
+          <div class="factory-io-col factory-inputs" id="f-inputs" aria-label="Local triggers">
+            <div class="io-head">LOCAL TRIGGERS</div>
+            <div class="io-row">
+              <div class="factory-node io-card" data-node="f-dispatch" id="f-node-dispatch">
+                <div class="fn-title">Dispatch</div>
+                <div class="fn-sub">(fork 발급)</div>
+                <div class="fn-live" id="fDispatchLive">fork 0</div>
+              </div>
+              <div class="factory-node io-card" data-node="f-brief" id="f-node-brief">
+                <div class="fn-title">Brief Gate</div>
+                <div class="fn-sub">(Standards/Spec)</div>
+                <div class="fn-live" id="fBriefLive">gate idle</div>
+              </div>
+              <div class="factory-node io-card" data-node="f-rework" id="f-node-rework">
+                <div class="fn-title">Rework / Esc</div>
+                <div class="fn-sub">(exit 3)</div>
+                <div class="fn-live" id="fReworkLive">rework 0</div>
+              </div>
+              <div class="factory-node io-card" data-node="f-osherdr" id="f-node-osherdr">
+                <div class="fn-title">OS / Herdr</div>
+                <div class="fn-sub">(ps 1.5s · hc · herdr)</div>
+                <div class="fn-live" id="fOsHerdrLive">mapped 0 / host 0</div>
+              </div>
             </div>
           </div>
-          <div class="factory-node io-card io-bottom" data-node="f-osherdr" id="f-node-osherdr">
-            <div class="fn-title">OS / Herdr</div>
-            <div class="fn-sub">(ps 1.5s · hc · herdr)</div>
-            <div class="fn-live" id="fOsHerdrLive">mapped 0 / host 0</div>
-          </div>
-        </aside>
 
           <section class="runtime-frame" id="f-runtime" data-node="f-runtime">
             <div class="runtime-head">
               <span class="runtime-orbit"></span>
               <span>DGATE / LIVE RUNTIME</span>
+              <span class="runtime-sub">PIPELINE RUN · 0-TOKEN STATE MACHINE</span>
             </div>
-            <div class="runtime-grid">
-              <div class="gate-rail">
-                <div class="factory-node gate-card" id="f-node-decision" data-node="f-decision">
-                  <div class="fn-title-row"><div class="fn-title">Decision Gate</div><span class="mini-pill" id="fDecisionBadge">forks 0</span></div>
-                  <div class="fn-sub">EWMA Beta · θ_sharp 0.70</div>
-                  <div class="fn-live" id="fDecisionLive">sharp 0 · split 0</div>
-                </div>
-                <div class="factory-node gate-card" id="f-node-session" data-node="f-session">
-                  <div class="fn-title-row"><div class="fn-title">Session Policy</div><span class="mini-pill" id="fSessionMode">ephemeral</span></div>
-                  <div class="fn-sub">dg suggest-session</div>
-                  <div class="fn-live" id="fSessionLive">warm_reuse 대기</div>
-                </div>
-                <div class="contract-note">읽기 전용 가드: Edit·Write 차단<br/>strict dispatch · 시크릿 자동 마스킹</div>
+            <div class="pipeline-steps" id="f-pipeline" data-node="f-pipeline">
+              <div class="factory-node step-card" id="f-node-step-dispatch" data-node="f-step-dispatch">
+                <div class="fn-title-row"><div class="fn-title"><span class="step-no">1</span>Dispatch</div><span class="step-state" id="fStepDispatchState">idle</span></div>
+                <div class="fn-sub" id="fStepDispatchMeta">fork 발급 · 격리 브랜치</div>
               </div>
-
-              <div class="pipeline-box" id="f-pipeline" data-node="f-pipeline">
-                <div class="dashed-label amber-label">PIPELINE RUN · 0-TOKEN STATE MACHINE</div>
-                <div class="pipeline-steps">
-                  <div class="factory-node step-card" id="f-node-step-dispatch" data-node="f-step-dispatch">
-                    <div class="fn-title-row"><div class="fn-title">Dispatch &amp; Worktree</div><span class="step-state" id="fStepDispatchState">idle</span></div>
-                    <div class="fn-sub" id="fStepDispatchMeta">fork 발급 · 격리 브랜치</div>
-                  </div>
-                  <div class="factory-node step-card" id="f-node-step-coder" data-node="f-step-coder">
-                    <div class="fn-title-row"><div class="fn-title">Coder · Implement</div><span class="step-state" id="fCoderCount">0 active</span></div>
-                    <div class="fn-sub" id="fCoderMeta">primary model 대기</div>
-                  </div>
-                  <div class="factory-node step-card" id="f-node-step-verifier" data-node="f-step-verifier">
-                    <div class="fn-title-row"><div class="fn-title">Verifier · Cross-Check</div><span class="step-state" id="fVerifierCount">0 active</span></div>
-                    <div class="fn-sub" id="fVerifierMeta">model 대기</div>
-                  </div>
-                  <div class="factory-node step-card" id="f-node-step-advisor" data-node="f-step-advisor">
-                    <div class="fn-title-row"><div class="fn-title">Advisor · G3 Gate</div><span class="step-state" id="fAdvisorCount">0 active</span></div>
-                    <div class="fn-sub" id="fAdvisorMeta">0 advisor · 게이트 대기</div>
-                  </div>
-                  <div class="factory-node step-card" id="f-node-step-backprop" data-node="f-step-backprop">
-                    <div class="fn-title-row"><div class="fn-title">Backprop &amp; Summary</div><span class="step-state" id="fBackpropState">PASS 0</span></div>
-                    <div class="fn-sub" id="fBackpropMeta">PASS 0 · rework 0 · fail 0</div>
-                  </div>
-                </div>
+              <div class="factory-node step-card" id="f-node-step-coder" data-node="f-step-coder">
+                <div class="fn-title-row"><div class="fn-title"><span class="step-no">2</span>Coder</div><span class="step-state" id="fCoderCount">0 active</span></div>
+                <div class="fn-sub" id="fCoderMeta">primary model 대기</div>
               </div>
-
-              <div class="runtime-resources">
-                <div class="factory-node resource-card skills-card" id="f-node-skills" data-node="f-skills">
-                  <div class="fn-title-row"><div class="fn-title">Skills &amp; Gates</div><span class="mini-pill" id="fSkillsCount">0/5</span></div>
-                  <div class="fn-sub">dg hook · dg wrap · dg checkpoint · dg backprop</div>
-                  <div class="fn-live" id="fSkillsLive">gate probe idle</div>
-                </div>
-                <div class="resource-pair">
-                  <div class="factory-node agent-pod" id="f-node-agentpod" data-node="f-agentpod">
-                    <div class="fn-title-row"><div class="fn-title">Agent Pod</div><span class="mini-pill" id="fAgentCount">0</span></div>
-                    <div class="pod-pills" id="fAgentPodPills"><span class="pod-pill empty">worker 대기</span></div>
-                    <div class="pod-caption">read-only roles isolated</div>
-                  </div>
-                  <div class="factory-node model-roster" id="f-node-roster" data-node="f-roster">
-                    <div class="fn-title-row"><div class="fn-title">Model</div><span class="mini-pill" id="fRosterCount">0</span></div>
-                    <div class="roster-list" id="fModelRoster"><div class="roster-empty">cli · model · effort</div></div>
-                  </div>
-                </div>
+              <div class="factory-node step-card" id="f-node-step-verifier" data-node="f-step-verifier">
+                <div class="fn-title-row"><div class="fn-title"><span class="step-no">3</span>Verifier</div><span class="step-state" id="fVerifierCount">0 active</span></div>
+                <div class="fn-sub" id="fVerifierMeta">model 대기</div>
               </div>
-            </div>
-
-            <div class="os-box" id="f-osbox" data-node="f-osbox">
-              <div class="dashed-label emerald-label">OS SCANNER → LIVE MAPPER → DECISION GATE LOOP</div>
-              <div class="os-row">
-                <div class="factory-node os-card" id="f-node-scanner" data-node="f-scanner">
-                  <div class="fn-title">OS Scanner</div>
-                  <div class="fn-sub" id="fScannerMeta">ps 1.5s poll · SSE · mapped 0 / host 0</div>
-                </div>
-                <div class="factory-node os-card" id="f-node-mapper" data-node="f-mapper">
-                  <div class="fn-title">Live Mapper</div>
-                  <div class="fn-sub" id="fMapperMeta">hc ls · dg wrap · herdr · os:&lt;pid&gt;</div>
-                </div>
-                <div class="factory-node os-card" id="f-node-osdecision" data-node="f-osdecision">
-                  <div class="fn-title">Decision Gate</div>
-                  <div class="fn-sub" id="fOsDecisionMeta">loop feedback · sharp/split 재계산</div>
-                </div>
+              <div class="factory-node step-card" id="f-node-step-advisor" data-node="f-step-advisor">
+                <div class="fn-title-row"><div class="fn-title"><span class="step-no">4</span>Advisor</div><span class="step-state" id="fAdvisorCount">0 active</span></div>
+                <div class="fn-sub" id="fAdvisorMeta">0 advisor · 게이트 대기</div>
               </div>
-              <div class="os-caption">종료된 워커는 자동 정리되고, 감지 PID는 Live Mapper를 거쳐 Decision Gate 피드백 루프로 연결됩니다.</div>
+              <div class="factory-node step-card" id="f-node-step-backprop" data-node="f-step-backprop">
+                <div class="fn-title-row"><div class="fn-title"><span class="step-no">5</span>Backprop</div><span class="step-state" id="fBackpropState">PASS 0</span></div>
+                <div class="fn-sub" id="fBackpropMeta">PASS 0 · rework 0 · fail 0</div>
+              </div>
             </div>
           </section>
 
-          <aside class="factory-io-col factory-outputs" id="f-outputs" aria-label="Local results">
-          <div class="io-head">LOCAL RESULTS</div>
-          <div class="io-stack">
-            <div class="factory-node io-card output-card" data-node="f-readypr" id="f-node-readypr">
-              <div class="fn-title">Worktree Commit</div>
-              <div class="fn-sub">(로컬 커밋)</div>
-              <div class="fn-live" id="fCommitLive">commit —</div>
-            </div>
-            <div class="factory-node io-card output-card" data-node="f-human" id="f-node-human">
-              <div class="fn-title">Verdict PASS</div>
-              <div class="fn-sub">(교차검증 통과)</div>
-              <div class="fn-live" id="fVerdictLive">PASS 0</div>
-            </div>
-            <div class="factory-node io-card output-card" data-node="f-merge" id="f-node-merge">
-              <div class="fn-title">Checkpoint / Merge</div>
-              <div class="fn-sub">(체크포인트·병합)</div>
-              <div class="fn-live" id="fMergeLive">pipeline 0</div>
-            </div>
-            <div class="factory-node io-card output-card" data-node="f-audit" id="f-node-audit">
-              <div class="fn-title">DB Telemetry</div>
-              <div class="fn-sub">(decision_events)</div>
-              <div class="fn-live" id="fAuditLive">events 0</div>
+          <div class="factory-io-col factory-outputs" id="f-outputs" aria-label="Local results">
+            <div class="io-head">LOCAL RESULTS</div>
+            <div class="io-row">
+              <div class="factory-node io-card output-card" data-node="f-readypr" id="f-node-readypr">
+                <div class="fn-title">Worktree Commit</div>
+                <div class="fn-sub">(로컬 커밋)</div>
+                <div class="fn-live" id="fCommitLive">commit —</div>
+              </div>
+              <div class="factory-node io-card output-card" data-node="f-human" id="f-node-human">
+                <div class="fn-title">Verdict PASS</div>
+                <div class="fn-sub">(교차검증 통과)</div>
+                <div class="fn-live" id="fVerdictLive">PASS 0</div>
+              </div>
+              <div class="factory-node io-card output-card" data-node="f-merge" id="f-node-merge">
+                <div class="fn-title">Checkpoint / Merge</div>
+                <div class="fn-sub">(체크포인트·병합)</div>
+                <div class="fn-live" id="fMergeLive">pipeline 0</div>
+              </div>
+              <div class="factory-node io-card output-card" data-node="f-audit" id="f-node-audit">
+                <div class="fn-title">DB Telemetry</div>
+                <div class="fn-sub">(decision_events)</div>
+                <div class="fn-live" id="fAuditLive">events 0</div>
+              </div>
+              <div class="host-cell" aria-label="Host disk and RAM">
+                <div class="fn-title">Host · Disk / RAM</div>
+                <div class="host-bar" id="fDiskBar"><span>디스크</span><i></i><em>—</em></div>
+                <div class="host-bar ram" id="fRamBar"><span>RAM</span><i></i><em>—</em></div>
+              </div>
             </div>
           </div>
-        </aside>
         </div>
       </div>
     </div>
+    <div class="col-resizer" id="inspResizer" role="separator" aria-orientation="vertical" title="드래그로 너비 조절 · 더블클릭으로 기본"></div>
 
     <aside class="inspector">
       <div class="insp-tabs" role="tablist" aria-label="인스펙터 탭">
@@ -1022,7 +969,6 @@
         <button class="insp-tab" id="tabLive" type="button">실시간 (<span id="liveCount">0</span>)</button>
         <button class="insp-tab" id="tabConnectors" type="button">매핑 설계</button>
         <button class="insp-tab" id="tabDetailLogs" type="button">상세·로그</button>
-        <button class="insp-tab" id="tabTasks" type="button">할 일 (<span id="taskCount">0/0</span>)</button>
       </div>
       <div class="insp-statusline"><span class="pulse-pill idle" id="pulsePill"><span class="pulse-dot"></span>판단 펄스</span><span class="insp-log-count">감사 로그 (<span id="logCount">0</span>)</span></div>
       <div class="insp-body">
@@ -1176,7 +1122,7 @@
     viewMode = mode;
     writeWirePref('dgate.view.mode', viewMode);
     applyModeShapeDefault();
-    if (viewMode === 'factory' && !selectedId.startsWith('f-')) selectedId = 'f-decision';
+    if (viewMode === 'factory' && !selectedId.startsWith('f-')) selectedId = 'f-pipeline';
     if (viewMode === 'factory') activeTab = 'overview';
     if (viewMode === 'topology' && selectedId.startsWith('f-')) selectedId = 'decision';
     syncViewChrome();
@@ -1272,9 +1218,62 @@
   $('tabLive').addEventListener('click', () => { activeTab = 'live'; syncTabs(); renderInspector(); });
   $('tabConnectors').addEventListener('click', () => { activeTab = 'connectors'; syncTabs(); renderInspector(); });
   $('tabDetailLogs').addEventListener('click', () => { activeTab = 'detail'; syncTabs(); renderInspector(); });
-  $('tabTasks').addEventListener('click', () => { activeTab = 'tasks'; syncTabs(); renderInspector(); });
-  // 할 일 탭의 고정/해제/추가 버튼 — 인스펙터 내용이 리렌더돼도 위임 한 번으로 받는다.
-  $('inspContent').addEventListener('click', (e) => {
+  // 할 일 패널(왼쪽) 열기/닫기 — 선택은 localStorage에 유지. 패널 안 버튼은 #todoPane 위임으로 받는다.
+  let todoPaneOpen = readWirePref('dgate.tasks.pane', 'on', ['on', 'off']) === 'on';
+  function syncTodoPane() {
+    document.body.classList.toggle('todo-collapsed', !todoPaneOpen);
+    $('todoToggle').classList.toggle('on', todoPaneOpen);
+    $('todoToggle').setAttribute('aria-pressed', todoPaneOpen ? 'true' : 'false');
+  }
+  $('todoToggle').addEventListener('click', () => {
+    todoPaneOpen = !todoPaneOpen;
+    writeWirePref('dgate.tasks.pane', todoPaneOpen ? 'on' : 'off');
+    syncTodoPane();
+    requestAnimationFrame(() => drawWires());
+  });
+  syncTodoPane();
+
+  // 사이드 패널 너비 조절 — 포인터 드래그으로 CSS 변수를 바꾸고 놓으면 localStorage에 저장, 더블클릭은 기본값.
+  function initPaneResizer(handleId, cssVar, side, storeKey, minW) {
+    const el = $(handleId);
+    if (!el) return;
+    const pane = () => (side === 'left' ? $('todoPane') : document.querySelector('.inspector'));
+    const saved = parseInt(readRawPref(storeKey), 10);
+    const clamp = (w) => Math.max(minW, Math.min(Math.round(window.innerWidth * 0.55), w));
+    if (Number.isFinite(saved)) document.documentElement.style.setProperty(cssVar, clamp(saved) + 'px');
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = pane().getBoundingClientRect().width;
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      el.classList.add('dragging');
+      const move = (ev) => {
+        const delta = side === 'left' ? startX - ev.clientX : ev.clientX - startX;
+        document.documentElement.style.setProperty(cssVar, clamp(startW + delta) + 'px');
+        requestAnimationFrame(() => drawWires());
+      };
+      const up = () => {
+        el.classList.remove('dragging');
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        writeWirePref(storeKey, String(Math.round(pane().getBoundingClientRect().width)));
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+    el.addEventListener('dblclick', () => {
+      document.documentElement.style.removeProperty(cssVar);
+      writeWirePref(storeKey, '');
+      requestAnimationFrame(() => drawWires());
+    });
+  }
+  initPaneResizer('todoResizer', '--todo-w', 'left', 'dgate.pane.todoW', 220);
+  initPaneResizer('inspResizer', '--insp-w', 'right', 'dgate.pane.inspW', 260);
+
+  // 할 일 패널의 고정/해제/추가 버튼 — 내용이 리렌더돼도 위임 한 번으로 받는다.
+  $('todoPane').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-task-act]');
     if (!btn) return;
     handleTaskAction(btn.getAttribute('data-task-act'), btn.getAttribute('data-path'));
@@ -1285,7 +1284,6 @@
     $('tabLive').classList.toggle('active', activeTab === 'live');
     $('tabConnectors').classList.toggle('active', activeTab === 'connectors');
     $('tabDetailLogs').classList.toggle('active', activeTab === 'detail');
-    $('tabTasks').classList.toggle('active', activeTab === 'tasks');
   }
   document.querySelectorAll('[data-node]').forEach(el => {
     el.addEventListener('click', (ev) => {
@@ -1335,103 +1333,89 @@
     renderWorkers(workers);
     renderReturn(snap, oc, hasMotion);
     renderNavigator(workers);
+    renderTodoPane();
     renderInspector();
     requestAnimationFrame(() => drawWires());
   }
 
+  // 팩토리 뷰: 입력 칩 → 5단계 파이프라인 → 결과 줄. 활성 노드만 active-live로 밝히고 나머지는 dim.
   function renderFactory(snap, workers, oc) {
     const local = localRepoData(snap);
     const pipelines = localPipelineData(snap);
-    const liveNodes = allLiveNodes(snap);
+    const sys = systemData(snap);
+    const disk = sys.disk || {};
+    const ram = sys.ram || {};
     const activeWorkers = activeCount(workers);
     const activeCoders = activeCount(workers.filter(w => (w.slot || 'coder') === 'coder'));
     const activeVerifiers = activeCount(snap.verifiers || []);
     const activeAdvisors = activeCount(snap.advisors || []);
-    const activeSubleads = workers.filter(w => w.slot === 'sublead' && w.active).length;
     const openForks = num(snap.open_forks);
     const totalForks = num(snap.total_forks);
-    const gates = Array.isArray(snap.active_gates) && snap.active_gates.length ? snap.active_gates : fallbackGates;
-    const activeGates = gates.filter(g => g.active).length;
     const mapped = num(snap.mapped_count);
     const host = num(snap.host_process_count);
     const trigger = factoryTrigger;
+    // Dispatch 단계는 "발급됐지만 워커에 붙지 않은 fork"가 있을 때만 산다. 실행 중인 워커 수만큼은 Coder 단계다.
+    const dispatchLive = openForks > activeWorkers;
+    const backpropLive = num(pipelines.running) > 0 || trigger === 'verify' || trigger === 'rework';
 
     setText('fDispatchLive', `fork open ${openForks} · total ${totalForks}`);
     setText('fBriefLive', snap.db_live ? 'Standards/Spec · local DB live' : 'Standards/Spec · gate idle');
     setText('fReworkLive', `rework ${num(oc.rework)} · fail ${num(oc.fail)} · exit 3`);
     setText('fOsHerdrLive', `mapped ${mapped} / host ${host}`);
 
-    setText('fDecisionBadge', `forks ${totalForks}`);
-    const sharp = (snap.routes || []).filter(r => !r.forced_split && num(r.p) >= 0.70).length;
-    const split = (snap.routes || []).filter(r => r.forced_split || num(r.p) < 0.70).length;
-    setText('fDecisionLive', `sharp ${sharp} · split ${split} · θ 0.70`);
-    setText('fSessionMode', snap.lead ? 'warm_reuse' : 'ephemeral');
-    setText('fSessionLive', snap.lead ? `${snap.lead.cli || 'lead'} · ${snap.lead.model || 'model'} · ${snap.lead.effort || 'effort'}` : 'warm_reuse 대기');
-
-    setText('fStepDispatchState', openForks > 0 ? 'live' : 'idle');
-    setText('fStepDispatchMeta', `open ${openForks} · mapped ${mapped} · isolated branches`);
+    setText('fStepDispatchState', dispatchLive ? `${openForks - activeWorkers} open` : 'idle');
+    setText('fStepDispatchMeta', `worktree · mapped ${mapped}`);
     setText('fCoderCount', `${activeCoders} active`);
     const coder = firstActive(workers.filter(w => (w.slot || 'coder') === 'coder')) || firstActive(workers);
     setText('fCoderMeta', coder ? telemetryOf(coder) : 'model 대기');
     setText('fVerifierCount', `${activeVerifiers} active`);
     const verifier = firstActive(snap.verifiers || []);
-    setText('fVerifierMeta', verifier ? telemetryOf(verifier) : 'model 대기');
+    setText('fVerifierMeta', verifier ? telemetryOf(verifier) : 'cross-check 대기');
     setText('fAdvisorCount', `${activeAdvisors} active`);
     const advisor = firstActive(snap.advisors || []);
-    setText('fAdvisorMeta', advisor ? `${activeAdvisors} advisor · gate watch` : '0 advisor · 게이트 대기');
+    setText('fAdvisorMeta', advisor ? telemetryOf(advisor) : 'G3 gate 대기');
     setText('fBackpropState', `PASS ${num(oc.pass)}`);
-    setText('fBackpropMeta', `PASS ${num(oc.pass)} · rework ${num(oc.rework)} · fail ${num(oc.fail)}`);
+    setText('fBackpropMeta', `rework ${num(oc.rework)} · fail ${num(oc.fail)} · human ${num(oc.waiting_human)}`);
 
-    setText('fSkillsCount', `${activeGates}/${gates.length}`);
-    setText('fSkillsLive', activeGates ? `${activeGates} gates active` : 'gate probe idle');
-    const podNodes = liveNodes.slice(0, 8);
-    setText('fAgentCount', `${liveNodes.length}`);
-    $('fAgentPodPills').innerHTML = podNodes.length ? podNodes.map(w => {
-      const role = w.slot || 'worker';
-      return `<span class="pod-pill ${w.active ? '' : 'idle'}">${esc(role)} · ${esc(w.cli || 'os')}</span>`;
-    }).join('') : '<span class="pod-pill empty">worker 대기</span>';
-
-    const rosterMap = new Map();
-    liveNodes.forEach(w => {
-      const key = telemetryOf(w);
-      rosterMap.set(key, (rosterMap.get(key) || 0) + 1);
-    });
-    const rosterEntries = Array.from(rosterMap.entries()).slice(0, 7);
-    setText('fRosterCount', `${rosterMap.size}`);
-    $('fModelRoster').innerHTML = rosterEntries.length ? rosterEntries.map(([tele, count]) =>
-      `<div class="roster-row"><span>${esc(tele)}</span><b>×${count}</b></div>`
-    ).join('') : '<div class="roster-empty">cli · model · effort</div>';
-
-    setText('fScannerMeta', `ps 1.5s poll · SSE · mapped ${mapped} / host ${host}`);
-    setText('fMapperMeta', `hc ls · dg wrap · herdr · os:<pid> · ${mapped}/${host}`);
-    setText('fOsDecisionMeta', `loop feedback · sharp ${sharp} / split ${split}`);
-
-    setText('fCommitLive', local.head || 'commit —');
+    // 커밋 제목 전체는 인스펙터(최근 로컬 커밋)에 있다. 여기는 sha와 브랜치만.
+    const headSha = String(local.head || '').split(/\s+/)[0] || '';
+    setText('fCommitLive', headSha ? `${headSha} · ${local.branch || 'branch —'}` : 'commit —');
     setText('fVerdictLive', `PASS ${num(oc.pass)} · human ${num(oc.waiting_human)}`);
     setText('fMergeLive', `ready_pr ${num(pipelines.ready_pr)} · running ${num(pipelines.running)}`);
     setText('fAuditLive', `decision_events ${(snap.recent_events || []).length}`);
 
+    // 헤드라인: 지금 움직이는 단계를 먼저 말하고 누적 수치는 한 줄로 뒤에 둔다.
+    const live = [
+      dispatchLive && `Dispatch ${openForks - activeWorkers} open`,
+      activeCoders > 0 && `Coder ${activeCoders} active`,
+      activeVerifiers > 0 && `Verifier ${activeVerifiers} active`,
+      activeAdvisors > 0 && `Advisor ${activeAdvisors} active`
+    ].filter(Boolean);
+    const hl = $('fHeadline');
+    if (hl) {
+      hl.innerHTML = `<b>${esc(live.length ? live.join(' · ') : '파이프라인 대기 중')}</b>` +
+        `<small>fork ${totalForks} · PASS ${num(oc.pass)} · fail ${num(oc.fail)} · worktrees ${num(local.worktree_count)}</small>`;
+    }
+    const setHostBar = (row, pct, text) => {
+      row.querySelector('i').style.setProperty('--w', `${Math.max(0, Math.min(100, num(pct)))}%`);
+      row.querySelector('em').textContent = text;
+    };
+    if ($('fDiskBar')) setHostBar($('fDiskBar'), disk.pct, `${num(disk.used_gb).toFixed(1)}/${num(disk.total_gb).toFixed(1)} GB`);
+    if ($('fRamBar')) setHostBar($('fRamBar'), ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`);
+
     setLiveClass('f-node-dispatch', openForks > 0 || trigger === 'dispatch');
-    setLiveClass('f-node-brief', totalForks > 0 || snap.db_live || trigger === 'dispatch');
+    setLiveClass('f-node-brief', snap.db_live || trigger === 'dispatch');
     setLiveClass('f-node-rework', num(oc.rework) > 0 || num(oc.fail) > 0 || trigger === 'rework');
     setLiveClass('f-node-osherdr', host > 0 || mapped > 0 || trigger === 'os');
-    setLiveClass('f-node-decision', totalForks > 0 || snap.db_live || Boolean(trigger));
-    setLiveClass('f-node-session', Boolean(snap.lead));
-    setLiveClass('f-node-step-dispatch', openForks > 0 || activeWorkers > 0 || trigger === 'dispatch');
+    setLiveClass('f-node-step-dispatch', dispatchLive || trigger === 'dispatch');
     setLiveClass('f-node-step-coder', activeCoders > 0 || trigger === 'dispatch');
     setLiveClass('f-node-step-verifier', activeVerifiers > 0 || trigger === 'verify');
     setLiveClass('f-node-step-advisor', activeAdvisors > 0 || trigger === 'verify' || trigger === 'rework');
-    setLiveClass('f-node-step-backprop', num(oc.pass) > 0 || num(oc.rework) > 0 || num(oc.fail) > 0 || trigger === 'verify' || trigger === 'rework');
-    setLiveClass('f-node-skills', activeGates > 0);
-    setLiveClass('f-node-agentpod', liveNodes.length > 0);
-    setLiveClass('f-node-roster', rosterEntries.length > 0);
-    setLiveClass('f-node-scanner', host > 0 || sseLive || trigger === 'os');
-    setLiveClass('f-node-mapper', mapped > 0 || activeSubleads > 0 || trigger === 'os');
-    setLiveClass('f-node-osdecision', totalForks > 0 || snap.db_live || trigger === 'os');
-    setLiveClass('f-node-readypr', Boolean(local.head) || num(oc.pass) > 0 || trigger === 'verify');
-    setLiveClass('f-node-human', num(oc.waiting_human) > 0 || num(oc.pass) > 0 || trigger === 'verify');
-    setLiveClass('f-node-merge', num(pipelines.ready_pr) > 0 || num(oc.pass) > 0 || trigger === 'verify');
-    setLiveClass('f-node-audit', totalForks > 0 || (snap.recent_events || []).length > 0 || trigger === 'rework');
+    setLiveClass('f-node-step-backprop', backpropLive);
+    setLiveClass('f-node-readypr', Boolean(local.head) || trigger === 'verify');
+    setLiveClass('f-node-human', num(oc.pass) > 0 || num(oc.waiting_human) > 0 || trigger === 'verify');
+    setLiveClass('f-node-merge', num(pipelines.ready_pr) > 0 || num(pipelines.running) > 0 || trigger === 'verify');
+    setLiveClass('f-node-audit', (snap.recent_events || []).length > 0 || trigger === 'rework');
 
     const human = $('f-node-human');
     if (human) {
@@ -1440,7 +1424,7 @@
     }
     const triggerNodes = {
       dispatch: ['f-node-dispatch', 'f-node-step-dispatch'],
-      os: ['f-node-osherdr', 'f-node-scanner', 'f-node-mapper', 'f-node-osdecision'],
+      os: ['f-node-osherdr', 'f-node-step-dispatch'],
       verify: ['f-node-step-verifier', 'f-node-readypr', 'f-node-human'],
       rework: ['f-node-rework', 'f-node-step-advisor', 'f-node-step-backprop', 'f-node-merge']
     };
@@ -1453,7 +1437,9 @@
       if (el) el.classList.add('trigger-pulse');
     });
     document.querySelectorAll('.factory-node[data-node]').forEach(el => {
-      el.classList.toggle('selected', selectedId === el.getAttribute('data-node'));
+      const selected = selectedId === el.getAttribute('data-node');
+      el.classList.toggle('selected', selected);
+      el.classList.toggle('dim', !selected && !el.classList.contains('active-live') && !el.classList.contains('trigger-pulse'));
     });
   }
 
@@ -1628,15 +1614,12 @@
         { id: 'f-brief', label: 'Brief Gate' },
         { id: 'f-rework', label: 'Rework / Esc' },
         { id: 'f-osherdr', label: 'OS / Herdr' },
-        { id: 'f-decision', label: 'Decision Gate' },
-        { id: 'f-session', label: 'Session Policy' },
+        { id: 'f-pipeline', label: 'Pipeline' },
+        { id: 'f-step-dispatch', label: 'Dispatch' },
         { id: 'f-step-coder', label: 'Coder' },
         { id: 'f-step-verifier', label: 'Verifier' },
+        { id: 'f-step-advisor', label: 'Advisor' },
         { id: 'f-step-backprop', label: 'Backprop' },
-        { id: 'f-agentpod', label: 'Agent Pod' },
-        { id: 'f-roster', label: 'Model' },
-        { id: 'f-scanner', label: 'OS Scanner' },
-        { id: 'f-osdecision', label: 'Decision Loop' },
         { id: 'f-readypr', label: 'Worktree Commit' },
         { id: 'f-human', label: 'Verdict PASS' },
         { id: 'f-merge', label: 'Checkpoint / Merge' },
@@ -1670,11 +1653,10 @@
     if (selectedId === 'lead') return latest.lead || null;
     if (selectedId === 'verifier') return (latest.verifiers || [])[0] || null;
     if (selectedId === 'advisor') return (latest.advisors || [])[0] || null;
-    if (selectedId === 'f-session') return latest.lead || null;
+    if (selectedId === 'f-step-dispatch') return firstActive(latest.workers || []) || null;
     if (selectedId === 'f-step-coder') return firstActive((latest.workers || []).filter(w => (w.slot || 'coder') === 'coder')) || firstActive(latest.workers || []);
     if (selectedId === 'f-step-verifier') return firstActive(latest.verifiers || []);
     if (selectedId === 'f-step-advisor') return firstActive(latest.advisors || []);
-    if (selectedId === 'f-agentpod' || selectedId === 'f-roster' || selectedId === 'f-scanner' || selectedId === 'f-mapper') return firstActive(latest.workers || []) || latest.lead || null;
     return null;
   }
 
@@ -1689,10 +1671,6 @@
       Repo: data?.repo_tag || latest?.scope || '—',
       CWD: data?.cwd || '—'
     };
-    if (id === 'decision' || id === 'f-decision') {
-      base.Telemetry = `forks ${latest.total_forks || 0} · open ${latest.open_forks || 0} · effort ${latest.effort_level || 'unknown'}`;
-      base.Repo = latest.scope || 'all';
-    }
     if (id === 'back' || id === 'f-step-backprop') {
       base.Telemetry = `PASS ${oc.pass || 0} · rework ${oc.rework || 0} · fail ${oc.fail || 0} · human ${oc.waiting_human || 0}`;
     }
@@ -1702,8 +1680,6 @@
     if (id === 'f-brief') base.Telemetry = `Standards/Spec gate · local DB ${latest.db_live ? 'live' : 'idle'}`;
     if (id === 'f-rework') base.Telemetry = `rework ${oc.rework || 0} · fail ${oc.fail || 0} · escalated pipelines ${num(pipelines.escalated)}`;
     if (id === 'f-osherdr') base.Telemetry = `mapped ${latest.mapped_count || 0} · host ${latest.host_process_count || 0}`;
-    if (id === 'f-scanner') base.Telemetry = `mapped ${(latest.workers || []).length} · live ${activeCount(latest.workers || [])} · SSE ${sseLive ? 'live' : 'reconnect'}`;
-    if (id === 'f-osdecision') base.Telemetry = `feedback loop · sharp/split routes ${(latest.routes || []).length}`;
     if (id === 'f-readypr') base.Telemetry = `${local.name || 'repo'} · ${local.branch || 'branch —'} · ${local.head || 'commit —'}`;
     if (id === 'f-human') base.Telemetry = `PASS ${oc.pass || 0} · waiting_human ${oc.waiting_human || 0}`;
     if (id === 'f-merge') base.Telemetry = `pipelines total ${num(pipelines.total)} · running ${num(pipelines.running)} · ready_pr ${num(pipelines.ready_pr)}`;
@@ -1722,22 +1698,13 @@
     'f-brief': 'Standards와 Spec을 확인하는 로컬 브리프 게이트입니다.',
     'f-rework': 'verdict rework와 exit 3 에스컬레이션 입력입니다. 로컬 파이프라인의 escalated 수와 함께 표시됩니다.',
     'f-osherdr': 'ps 1.5초 폴링, hc, herdr에서 수집한 OS 수준 입력입니다. 하단 OS Scanner로 연결됩니다.',
-    'f-runtime': 'DGATE 라이브 런타임 프레임입니다. 결정 게이트, 세션 정책, 파이프라인, 에이전트 리소스, OS 감지 루프를 한 묶음으로 표시합니다.',
-    'f-decision': 'EWMA Beta 사후확률 라우팅 게이트입니다. sharp/split 비율과 θ_sharp 0.70 기준을 실시간 decision.db 값으로 표시합니다.',
-    'f-session': 'dg suggest-session 정책 카드입니다. 리드가 감지되면 warm_reuse, 없으면 ephemeral 대기 상태로 읽습니다.',
-    'f-pipeline': '0-token 상태 기계 파이프라인입니다. dispatch부터 backprop까지 다섯 단계의 활성 상태를 실제 프로세스와 결과 카운터로 표시합니다.',
+    'f-runtime': 'DGATE 라이브 런타임 프레임입니다. 입력 트리거에서 받은 fork를 5단계 파이프라인으로 통과시켜 로컬 결과로 내보냅니다.',
+    'f-pipeline': '0-token 상태 기계 파이프라인입니다. dispatch부터 backprop까지 다섯 단계 중 지금 활성인 단계만 밝게, 나머지는 흐리게 표시합니다.',
     'f-step-dispatch': 'fork 발급과 격리 브랜치/워크트리 준비 단계입니다.',
     'f-step-coder': '실제 코드를 구현하는 coder 단계입니다. 활성 coder 수와 primary cli · model · effort를 표시합니다.',
     'f-step-verifier': '읽기 전용 cross-check verifier 단계입니다. 활성 verifier 수와 모델을 표시합니다.',
     'f-step-advisor': 'G3 완료 관문 advisor 단계입니다. 활성 advisor 수와 로컬 게이트 상태를 표시합니다.',
     'f-step-backprop': '결과를 역전파하고 READY_PR로 수렴하는 단계입니다. PASS · rework · fail 카운트를 표시합니다.',
-    'f-skills': 'dg hook --guard, dg wrap, dg checkpoint, dg backprop 등 스킬/게이트 리소스입니다.',
-    'f-agentpod': '활성 CLI, sublead, worker pill을 보여주는 격리된 에이전트 포드입니다. 읽기 전용 역할은 분리되어 표시됩니다.',
-    'f-roster': '라이브 프로세스에서 검출된 cli · model · effort 조합의 실시간 Model 카드입니다.',
-    'f-osbox': 'OS Scanner → Live Mapper → Decision Gate로 이어지는 로컬 피드백 루프 영역입니다.',
-    'f-scanner': '1.5초 ps 폴링과 SSE 스트림으로 live OS 프로세스를 감지하는 스캐너입니다.',
-    'f-mapper': 'hc ls, dg wrap, herdr, os:<pid> 규칙으로 감지 PID를 런타임 노드에 매핑합니다.',
-    'f-osdecision': 'Live Mapper의 PID 매핑을 다시 Decision Gate sharp/split 계산으로 되돌리는 로컬 피드백 루프입니다.',
     'f-readypr': '로컬 워크트리 커밋 앵커입니다. 현재 브랜치와 최신 로컬 커밋을 표시합니다.',
     'f-human': '교차검증을 통과한 Verdict PASS 결과와 사람 검토 대기 신호입니다.',
     'f-merge': '로컬 체크포인트와 병합 준비 단계입니다. 파이프라인 running · ready_pr 상태를 표시합니다.',
@@ -1756,21 +1723,13 @@
     'f-rework': 'Rework / Esc · exit 3',
     'f-osherdr': 'OS / Herdr · ps 1.5s · hc · herdr',
     'f-runtime': 'DGATE / LIVE RUNTIME',
-    'f-decision': 'Decision Gate · EWMA Beta',
-    'f-session': 'Session Policy · dg suggest-session',
+    'f-pipeline': 'PIPELINE RUN · 0-token state machine',
     'f-pipeline': 'PIPELINE RUN · 0-token state machine',
     'f-step-dispatch': 'Dispatch & Worktree',
     'f-step-coder': 'Coder · Implement',
     'f-step-verifier': 'Verifier · Cross-Check',
     'f-step-advisor': 'Advisor · G3 Gate',
     'f-step-backprop': 'Backprop & Summary',
-    'f-skills': 'Skills & Gates',
-    'f-agentpod': 'Agent Pod',
-    'f-roster': 'Model',
-    'f-osbox': 'Scheduled OS Detector',
-    'f-scanner': 'OS Scanner',
-    'f-mapper': 'Live Mapper',
-    'f-osdecision': 'Decision Gate Loop',
     'f-readypr': 'Worktree Commit · 로컬 커밋',
     'f-human': 'Verdict PASS · 교차검증 통과',
     'f-merge': 'Checkpoint / Merge · 체크포인트·병합',
@@ -1779,9 +1738,7 @@
   const nodeColors = {
     advisor: 'var(--violet)', lead: 'var(--amber)', verifier: 'var(--gold)', decision: 'var(--teal)', back: 'var(--amber)', worker: 'var(--cyan)',
     'f-dispatch': '#6366f1', 'f-brief': '#64748b', 'f-rework': '#ef4444', 'f-osherdr': '#10b981', 'f-runtime': '#3b82f6',
-    'f-decision': '#3b82f6', 'f-session': '#3b82f6', 'f-pipeline': '#f59e0b', 'f-step-dispatch': '#f59e0b', 'f-step-coder': '#f59e0b',
-    'f-step-verifier': '#f59e0b', 'f-step-advisor': '#f59e0b', 'f-step-backprop': '#f59e0b', 'f-skills': '#3b82f6',
-    'f-agentpod': '#6366f1', 'f-roster': '#475569', 'f-osbox': '#10b981', 'f-scanner': '#10b981', 'f-mapper': '#10b981', 'f-osdecision': '#10b981',
+    'f-pipeline': '#f59e0b', 'f-step-dispatch': '#f59e0b', 'f-step-coder': '#f59e0b', 'f-step-verifier': '#f59e0b', 'f-step-advisor': '#f59e0b', 'f-step-backprop': '#f59e0b',
     'f-readypr': '#16a34a', 'f-human': '#16a34a', 'f-merge': '#475569', 'f-audit': '#475569'
   };
 
@@ -1845,8 +1802,8 @@
       <div class="repo-card"><b>${esc(local.name || 'local repo')}</b><br/>branch ${esc(local.branch || '—')} · worktrees ${num(local.worktree_count)}<div class="repo-anchor">anchor ${esc(local.head || 'commit —')}</div></div>
       <div class="local-group-label">로컬 흐름 시뮬레이션</div>
       <div class="trigger-grid">
-        <button class="trigger-card" type="button" data-local-trigger="dispatch"><b>Dispatch 실행</b><span>fork 발급 → Decision Gate</span></button>
-        <button class="trigger-card" type="button" data-local-trigger="os"><b>OS 프로세스 감지</b><span>OS Scanner → Live Mapper</span></button>
+        <button class="trigger-card" type="button" data-local-trigger="dispatch"><b>Dispatch 실행</b><span>fork 발급 → Dispatch 단계</span></button>
+        <button class="trigger-card" type="button" data-local-trigger="os"><b>OS 프로세스 감지</b><span>OS 입력 → 워커 매핑</span></button>
         <button class="trigger-card" type="button" data-local-trigger="verify"><b>Verifier 교차검증</b><span>cross-check → Verdict PASS</span></button>
         <button class="trigger-card" type="button" data-local-trigger="rework"><b>Rework / 에스컬레이션</b><span>exit 3 → advisor · backprop</span></button>
       </div>
@@ -1943,10 +1900,10 @@
     if (key === 'worker' && data) titles.worker = data.name;
     const meta = nodeMeta(key, data);
     let extra = '';
-    if (key === 'decision' || key === 'f-decision') {
+    if (key === 'decision') {
       extra = `<div class="signal-list"><div class="section-title">신호 분해 · θ_sharp 70%</div>${routeBarsHtml(latest.routes || [])}</div>`;
     }
-    if (key === 'advisor' || key === 'f-skills' || key === 'f-step-advisor') {
+    if (key === 'advisor' || key === 'f-step-advisor') {
       const gates = Array.isArray(latest.active_gates) && latest.active_gates.length ? latest.active_gates : fallbackGates;
       extra = `<div class="signal-list"><div class="section-title">활성 게이트 · 프로브</div>${gates.map(g =>
         `<div class="log-line"><b style="color:${g.active ? 'var(--violet)' : 'var(--soft)'};">${esc(g.gate || '')} · ${esc(g.label)}</b><br/>${esc(g.detail || '')} — ${g.active ? 'active' : 'idle'}</div>`
@@ -1978,7 +1935,6 @@
     if (activeTab === 'overview') return renderOverviewTab(target);
     if (activeTab === 'live') return renderLiveTab(target);
     if (activeTab === 'connectors') return renderConnectorStudio(target);
-    if (activeTab === 'tasks') return renderTasksTab(target);
     return renderDetailTab(target);
   }
 
@@ -1987,8 +1943,12 @@
   const TASK_PIN_KEY = 'dgate.tasks.pinned';
   const TASK_ITEMS_SHOWN = 50;
   let pinnedTaskRepos = readTaskPins();
+  // 저장소별 "할 일 파일 위치"은 서버가 `<저장소>/.herdr/todo-path`에 들고 있다(브라우저가 바뀌어도 같다).
+  // 화면은 스냅숏·GET 응답의 `todo_location`으로 알고, "적용"은 POST /api/tasks/location로 파일에 쓴다.
   const extraTaskData = new Map(); // 정규화 경로 → { tasks, name, error }
   let taskAddOpen = false;
+  let taskLocOpenFor = null;
+  let taskLocEl = null;
   let taskAddError = null;
   let taskAddEl = null;
   let taskPinFetchBusy = false;
@@ -2016,22 +1976,30 @@
     const local = localRepoData(snap);
     const blocks = [];
     const push = (b) => { if (b.path && !blocks.some(x => x.path === b.path)) blocks.push(b); };
-    push({ kind: 'base', name: local.name || repoBaseName(local.path) || 'local repo', path: local.path || '', tasks: local.tasks || null });
-    (snap?.task_repos || []).forEach(r => push({
-      kind: 'active', name: r.repo || repoBaseName(r.path), path: r.path || '', tasks: r.tasks || null,
-    }));
+    push(withLocation({ kind: 'base', name: local.name || repoBaseName(local.path) || 'local repo', path: local.path || '', tasks: local.tasks || null, todo_location: local.todo_location || null }));
+    (snap?.task_repos || []).forEach(r => push(withLocation({
+      kind: 'active', name: r.repo || repoBaseName(r.path), path: r.path || '', tasks: r.tasks || null, todo_location: r.todo_location || null,
+    })));
     pinnedTaskRepos.forEach(p => {
       const ex = extraTaskData.get(p);
-      push({
+      push(withLocation({
         kind: 'pinned',
         name: (ex && ex.name) || seenRepoName(p) || repoBaseName(p),
         path: p,
         tasks: ex ? (ex.tasks || null) : null,
+        todo_location: ex ? (ex.todo_location || null) : null,
         loading: !ex,
         error: ex ? ex.error : null,
-      });
+      }));
     });
     return blocks;
+  }
+  // 사용자가 위치를 바꾼 저장소는 스냅숏의 기본 할 일 대신 GET /api/tasks(todo=) 결과를 쓴다.
+  function withLocation(b) {
+    const ex = extraTaskData.get(b.path);
+    const spec = b.todo_location || (ex && ex.todo_location) || null;
+    if (!spec) return b;
+    return { ...b, loc: spec, tasks: ex && ex.tasks !== undefined ? (ex.tasks || null) : (b.tasks || null), loading: !ex && b.loading, error: ex ? ex.error : (b.error || null) };
   }
   function visibleTaskBlocks(snap) {
     const all = taskBlocks(snap);
@@ -2039,22 +2007,23 @@
   }
 
   async function fetchPinnedTasks() {
-    if (taskPinFetchBusy || !pinnedTaskRepos.length) return;
+    const targets = Array.from(new Set([...pinnedTaskRepos, ...taskBlocks(latest).filter(b => b.loc).map(b => b.path)]));
+    if (taskPinFetchBusy || !targets.length) return;
     taskPinFetchBusy = true;
     try {
-      for (const p of pinnedTaskRepos) {
+      for (const p of targets) {
         try {
           const r = await fetch('/api/tasks?repo=' + encodeURIComponent(p));
           const d = await r.json();
           if (d.error) { extraTaskData.set(p, { error: d.error }); continue; }
-          // 서버가 돌려주는 정규화 경로(대표 경로)를 고정 목록에도 쓴다 — 중복 고정을 막는다.
+          // 서버가 돌려주는 정규화 경로(대표 경로)를 고정 키에도 쓴다 — 중복을 막는다.
           const canon = d.repo || p;
           if (canon !== p) {
             extraTaskData.delete(p);
             pinnedTaskRepos = pinnedTaskRepos.map(x => (x === p ? canon : x));
             writeTaskPins();
           }
-          extraTaskData.set(canon, { tasks: d.tasks || null, name: d.name || '', error: null });
+          extraTaskData.set(canon, { tasks: d.tasks || null, name: d.name || '', todo_location: d.todo_location || null, error: null });
         } catch (_) {
           extraTaskData.set(p, { error: '할 일을 가져오지 못했습니다' });
         }
@@ -2087,12 +2056,13 @@
     const color = done === total ? 'var(--teal)' : 'var(--cyan)';
     const badge = b.kind === 'base' ? '<span class="task-badge">기준</span>' : b.kind === 'active' ? '<span class="task-badge">활동</span>' : '<span class="task-badge">고정</span>';
     // 기준 저장소는 항상 보인다(버튼 없음). 활동 저장소는 "고정"으로 남기고, 고정된 것은 ✕로 해제한다.
-    let action = '';
+    let action = `<button class="task-btn${b.loc ? ' on' : ''}" type="button" data-task-act="loc-open" data-path="${esc(b.path)}" title="할 일 파일 위치 변경">위치</button>`;
     if (b.kind !== 'base') {
-      action = pinned
+      action += pinned
         ? `<button class="task-btn icon" type="button" data-task-act="unpin" data-path="${esc(b.path)}" title="고정 해제 — 활동이 끝나면 목록에서 빠집니다">✕</button>`
         : `<button class="task-btn" type="button" data-task-act="pin" data-path="${esc(b.path)}" title="활동이 끝나도 계속 표시">고정</button>`;
     }
+    const locLine = b.loc ? `<div class="task-repo-loc" title="${esc(b.loc)}">위치: ${esc(b.loc)}</div>` : '';
     let body;
     if (b.loading) {
       body = '<div class="task-more">불러오는 중…</div>';
@@ -2107,13 +2077,77 @@
       <div class="task-list" role="list">${rows}</div>
       ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}`;
     }
-    return `<div class="task-repo">
+    return `<div class="task-repo" data-repo-path="${esc(b.path)}">
       <div class="task-repo-head">
         <span style="min-width:0"><span class="task-repo-name" title="${esc(b.path)}">${esc(b.name)}</span><span class="task-repo-path">${esc(b.path)}</span></span>
         <span class="task-repo-actions">${badge}${action}</span>
       </div>
+      ${locLine}
       ${body}
     </div>`;
+  }
+
+  // "위치" 패널(저장소별 할 일 파일 위치) — 한 번만 만들어 재사용, 입력 중 리렌더에도 보존된다.
+  function taskLocPanel() {
+    if (!taskLocEl) {
+      taskLocEl = document.createElement('div');
+      taskLocEl.className = 'task-add task-loc';
+      taskLocEl.innerHTML = `<div class="local-group-label">할 일 파일 위치 (저장소 루트 기준 또는 절대 경로)</div>
+        <div class="task-add-row"><input data-el="spec" type="text" placeholder="루트 기준: docs/todo.md · artifacts/**/*.md  또는 절대 경로: /Users/.../plans/*todo.md" spellcheck="false" aria-label="할 일 파일 위치"/></div>
+        <div class="task-add-row"><button class="task-btn" type="button" data-el="apply">적용</button><button class="task-btn" type="button" data-el="reset">기본 탐색</button><button class="task-btn" type="button" data-el="close">닫기</button></div>
+        <div class="task-add-row"><span class="task-error" data-el="err"></span></div>
+        <div class="local-link-meta">파일 · 폴더 · 글롭(**) · 절대 경로(저장소 밖 할 일 파일을 이 블록에 붙임). 여러 파일이 걸리면 수정시각이 최신인 하나를 보여 줍니다. 적용하면 <code>&lt;저장소&gt;/.herdr/todo-path</code> 파일에 한 줄로 저장되어 어느 브라우저·에이전트든 같이 읽습니다.</div>`;
+      const input = taskLocEl.querySelector('[data-el="spec"]');
+      const err = taskLocEl.querySelector('[data-el="err"]');
+      let errText = '';
+      const showError = (msg) => { errText = msg || ''; err.textContent = errText; };
+      // 서버가 `<저장소>/.herdr/todo-path`에 저장한다(빈 값이면 파일 삭제 = 기본 탐색).
+      const save = (spec) => {
+        const p = taskLocOpenFor;
+        if (!p) return Promise.resolve(null);
+        return fetch('/api/tasks/location', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo: p, todo: String(spec || '').trim() }),
+        }).then(r => r.json());
+      };
+      const apply = (spec) => {
+        const clean = String(spec || '').trim();
+        if (!clean) { showError('위치를 입력하세요'); return; }
+        showError('');
+        save(clean)
+          .then(d => {
+            if (!d || d.error) { showError((d && d.error) || '요청에 실패했습니다'); return; }
+            extraTaskData.set(d.repo || taskLocOpenFor, { tasks: d.tasks || null, todo_location: d.todo_location || null, error: null });
+            taskLocOpenFor = null;
+            render();
+          })
+          .catch(() => showError('요청에 실패했습니다'));
+      };
+      taskLocEl.querySelector('[data-el="apply"]').addEventListener('click', () => apply(input.value));
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); apply(input.value); } });
+      taskLocEl.querySelector('[data-el="reset"]').addEventListener('click', () => {
+        showError('');
+        save('')
+          .then(d => {
+            if (!d || d.error) { showError((d && d.error) || '요청에 실패했습니다'); return; }
+            extraTaskData.set(d.repo || taskLocOpenFor, { tasks: d.tasks || null, todo_location: null, error: null });
+            taskLocOpenFor = null; render();
+          })
+          .catch(() => showError('요청에 실패했습니다'));
+      });
+      taskLocEl.querySelector('[data-el="close"]').addEventListener('click', () => { taskLocOpenFor = null; showError(''); render(); });
+      taskLocEl.showError = showError;
+      taskLocEl.inputEl = input;
+    }
+    const input = taskLocEl.inputEl;
+    if (input.dataset.for !== taskLocOpenFor) {
+      input.dataset.for = taskLocOpenFor;
+      const blk = taskBlocks(latest).find(b => b.path === taskLocOpenFor);
+      input.value = (blk && blk.loc) || '';
+      taskLocEl.showError('');
+    }
+    return taskLocEl;
   }
 
   // "+ 저장소 추가" 패널은 한 번만 만들어 재사용한다 — 스냅숏 리렌더링마다 입력 중인 텍스트·포커스가 지워지지 않게.
@@ -2123,7 +2157,7 @@
       taskAddEl.className = 'task-add';
       taskAddEl.innerHTML = `<div class="local-group-label">저장소 추가</div>
         <div class="task-add-row"><select data-el="pick" aria-label="본 저장소 목록"><option value="">이번 세션에서 본 저장소에서 선택…</option></select></div>
-        <div class="task-add-row"><input data-el="path" type="text" placeholder="또는 git 저장소 절대 경로 (예: /Users/me/Projects/app)" spellcheck="false" aria-label="저장소 경로"/><button class="task-btn" type="button" data-el="go">추가</button></div>
+        <div class="task-add-row"><input data-el="path" type="text" placeholder="또는 저장소·할 일 폴더의 절대 경로 (예: /Users/me/Projects/app)" spellcheck="false" aria-label="저장소 경로"/><button class="task-btn" type="button" data-el="go">추가</button></div>
         <div class="task-add-row"><span class="task-error" data-el="err"></span><button class="task-btn" type="button" data-el="close">닫기</button></div>
         <div class="local-link-meta">고정 목록은 이 브라우저(localStorage)에만 저장됩니다. 서버는 파일을 쓰지 않습니다.</div>`;
       const pick = taskAddEl.querySelector('[data-el="pick"]');
@@ -2165,17 +2199,20 @@
 
   function handleTaskAction(act, path) {
     if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
+    if (act === 'loc-open') { taskLocOpenFor = taskLocOpenFor === path ? null : path; render(); return; }
     if (act === 'pin' && path && !pinnedTaskRepos.includes(path)) {
       pinnedTaskRepos.push(path); writeTaskPins(); fetchPinnedTasks(); render(); return;
     }
     if (act === 'unpin' && path) {
       pinnedTaskRepos = pinnedTaskRepos.filter(p => p !== path); writeTaskPins();
-      extraTaskData.delete(path); render();
+      if (!(extraTaskData.get(path) || {}).todo_location) extraTaskData.delete(path);
+      render();
     }
   }
 
-  // 저장소 마크다운 체크박스 할 일 — 읽기전용 표시만 한다(화면에서 체크를 바꾸지 않는다).
-  function renderTasksTab(target) {
+  // 저장소별 할 일 묶음 — 왼쪽 독립 패널에 그린다. 읽기전용 표시만 한다(화면에서 체크를 바꾸지 않는다).
+  function renderTodoPane() {
+    const target = $('todoPane');
     const blocks = visibleTaskBlocks(latest);
     const pinned = new Set(pinnedTaskRepos);
     const sum = blocks.reduce((acc, b) => {
@@ -2196,15 +2233,25 @@
       ${taskAddOpen ? '' : '<div class="task-add"><button class="task-btn" type="button" data-task-act="add-open">+ 저장소 추가</button></div>'}
     </div>`;
     const card = template.content.firstElementChild;
-    // 패널을 옮기면 포커스가 풀리므로, 옮기기 전 입력 중이던 필드를 기억해 두었다가 문서에 붙인 뒤 되살린다.
-    const panel = taskAddOpen ? taskAddPanel() : null;
-    const active = panel && panel.isConnected && panel.contains(document.activeElement) ? document.activeElement : null;
+    // 패널(추가·위치)을 옮기면 포커스가 풀리므로, 옮기기 전 입력 중이던 필드를 기억해 두었다가 문서에 붙인 뒤 되살린다.
+    const panels = [];
+    const addPanel = taskAddOpen ? taskAddPanel() : null;
+    const locPanel = taskLocOpenFor && blocks.some(b => b.path === taskLocOpenFor) ? taskLocPanel() : null;
+    if (addPanel) panels.push(addPanel);
+    if (locPanel) panels.push(locPanel);
+    // 이 시점의 패널은 아직 옛 카드에 붙어 있어 포커스가 살아 있다 — 옮기기 전에 기억한다.
+    const activePanel = panels.find(p => p.isConnected && p.contains(document.activeElement));
+    const active = activePanel ? document.activeElement : null;
     const key = active ? active.getAttribute('data-el') : null;
     const cursor = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
-    if (panel) card.appendChild(panel);
+    if (locPanel) {
+      const host = card.querySelector(`.task-repo[data-repo-path="${CSS.escape(taskLocOpenFor)}"]`);
+      (host || card).appendChild(locPanel);
+    }
+    if (addPanel) card.appendChild(addPanel);
     target.replaceChildren(card);
-    if (key) {
-      const next = panel.querySelector(`[data-el="${key}"]`);
+    if (key && activePanel) {
+      const next = activePanel.querySelector(`[data-el="${key}"]`);
       if (next) {
         next.focus();
         if (cursor !== null && next.setSelectionRange) { try { next.setSelectionRange(cursor, cursor); } catch (_) {} }
@@ -2599,234 +2646,32 @@
     ctx.finish();
   }
 
+  // 팩토리 연결선은 두 개만: 입력 → 런타임, 런타임 → 결과. 단계 사이 순서는 번호 배지가 대신한다.
   function drawFactoryWires() {
     const svg = $('factoryWiresSvg');
     const stage = $('factoryStage');
     if (!latest) return;
     const ctx = createWireContext(svg, stage);
     if (!ctx) return;
-    const { box, addWire, addBusJunction } = ctx;
-
+    const { box, addWire } = ctx;
     const inputs = box('f-inputs');
     const runtime = box('f-runtime');
     const outputs = box('f-outputs');
-    const dispatch = box('f-node-dispatch');
-    const brief = box('f-node-brief');
-    const rework = box('f-node-rework');
-    const osherdr = box('f-node-osherdr');
-    const dec = box('f-node-decision');
-    const session = box('f-node-session');
-    const stepDispatch = box('f-node-step-dispatch');
-    const stepCoder = box('f-node-step-coder');
-    const stepVerifier = box('f-node-step-verifier');
-    const stepAdvisor = box('f-node-step-advisor');
-    const stepBackprop = box('f-node-step-backprop');
-    const skills = box('f-node-skills');
-    const pod = box('f-node-agentpod');
-    const roster = box('f-node-roster');
-    const osbox = box('f-osbox');
-    const scanner = box('f-node-scanner');
-    const mapper = box('f-node-mapper');
-    const osDecision = box('f-node-osdecision');
-    const ready = box('f-node-readypr');
-    const human = box('f-node-human');
-    const merge = box('f-node-merge');
-    const audit = box('f-node-audit');
-    const boxes = [inputs, runtime, outputs, dispatch, brief, rework, osherdr, dec, session, stepDispatch, stepCoder, stepVerifier, stepAdvisor, stepBackprop, skills, pod, roster, osbox, scanner, mapper, osDecision, ready, human, merge, audit];
-    if (boxes.some(b => !b)) return;
+    if (!inputs || !runtime || !outputs) return;
 
     const oc = outcomeCounts(latest);
-    const workers = filteredWorkers(latest);
-    const activeWorkers = activeCount(workers);
-    const openActive = (latest.open_forks || 0) > 0;
-    const reworkActive = (oc.rework || 0) > 0;
-    const decisionActive = (latest.total_forks || 0) > 0 || latest.db_live;
-    const leadActive = Boolean(latest.lead);
-    const coderActive = activeCount(workers.filter(w => (w.slot || 'coder') === 'coder')) > 0;
-    const verifierActive = activeCount(latest.verifiers || []) > 0;
-    const advisorActive = activeCount(latest.advisors || []) > 0;
-    const passActive = (oc.pass || 0) > 0;
-    const humanActive = (oc.waiting_human || 0) > 0;
-    const triggerActive = Boolean(factoryTrigger);
-    const osActive = activeWorkers > 0 || num(latest.host_process_count) > 0;
+    const pipelines = localPipelineData(latest);
+    const inputActive = (latest.open_forks || 0) > 0 || activeCount(filteredWorkers(latest)) > 0;
+    const resultActive = (oc.pass || 0) > 0 || (oc.rework || 0) > 0 || (oc.fail || 0) > 0 || num(pipelines.running) > 0;
 
-    // INPUT → Decision Gate: semantic local trigger elbows with separated target ports.
-    const inputSources = [
-      { b: dispatch, color: C.indigo, active: openActive || factoryTrigger === 'dispatch', label: 'fork 발급', dy: -18, ty: dec.t + dec.h * 0.18, w: 70 },
-      { b: brief, color: C.cyan, active: decisionActive || factoryTrigger === 'dispatch', label: 'Standards/Spec', dy: 0, ty: dec.t + dec.h * 0.39, w: 92 },
-      { b: rework, color: C.violet, active: reworkActive || factoryTrigger === 'rework', label: 'exit 3 · rework', dy: 18, ty: dec.t + dec.h * 0.61, w: 98 },
-      { b: osherdr, color: C.emerald, active: osActive || factoryTrigger === 'os', label: 'ps · hc · herdr', dy: 24, ty: dec.t + dec.h * 0.82, w: 92 }
-    ];
-    const inputBusX = inputs.r + (runtime.l - inputs.r) * 0.54;
-    inputSources.forEach((src, i) => {
-      const sx = src.b.r + 3;
-      const sy = src.b.cy + (src.dy * 0.18);
-      const ex = dec.l - 5;
-      const ey = src.ty;
-      const midX = wireShape === 'bus' ? inputBusX : sx + (ex - sx) * (0.46 + i * 0.035);
-      if (wireShape === 'bus') {
-        addBusJunction(midX, sy, src.color);
-        addBusJunction(midX, ey, src.color);
-      }
-      addWire({
-        d: routeHorizontal(sx, sy, ex, ey, { midX, radius: wireShape === 'bus' ? 8 : 10 }),
-        color: src.color,
-        active: src.active,
-        label: src.label,
-        labelX: sx + (ex - sx) * 0.47,
-        labelY: sy + (i - 1) * 7,
-        labelW: src.w
-      });
-    });
-
-    // Decision Gate ↔ Session Policy → first pipeline step.
     addWire({
-      d: routeVertical(dec.cx, dec.b + 3, session.cx, session.t - 4, { landing: 10 }),
-      color: C.blue, active: decisionActive, startArrow: true,
-      label: 'route policy', labelX: dec.cx + 61, labelY: (dec.b + session.t) / 2, labelW: 76
+      d: routeVertical(inputs.cx, inputs.b + 3, runtime.cx, runtime.t - 5, { landing: 10 }),
+      color: C.blue, active: inputActive
     });
     addWire({
-      d: routeHorizontal(session.r + 3, session.cy, stepDispatch.l - 5, stepDispatch.cy),
-      color: C.blue, active: leadActive || openActive,
-      label: 'session seat', labelX: (session.r + stepDispatch.l) / 2, labelY: session.cy - 2, labelW: 82
+      d: routeVertical(runtime.cx, runtime.b + 3, outputs.cx, outputs.t - 5, { landing: 10 }),
+      color: C.green, active: resultActive
     });
-
-    // Five-step pipeline state machine vertical chain.
-    const chain = [
-      [stepDispatch, stepCoder, openActive || activeWorkers > 0],
-      [stepCoder, stepVerifier, coderActive],
-      [stepVerifier, stepAdvisor, verifierActive],
-      [stepAdvisor, stepBackprop, advisorActive || passActive || reworkActive]
-    ];
-    chain.forEach(([a, b, active], chainIndex) => {
-      const pulseForStep =
-        (factoryTrigger === 'dispatch' && chainIndex === 0) ||
-        (factoryTrigger === 'verify' && chainIndex >= 1) ||
-        (factoryTrigger === 'rework' && chainIndex >= 2);
-      addWire({
-        d: routeVertical(a.cx, a.b + 3, b.cx, b.t - 4, { landing: 8 }),
-        color: C.amber,
-        active: active || pulseForStep
-      });
-    });
-
-    // Skills & Gates → Coder; Agent Pod ↔ Model Roster; Agent Pod → Verifier.
-    addWire({
-      d: routeHorizontal(skills.l - 3, skills.cy, stepCoder.r + 5, stepCoder.cy - 5, { midX: (skills.l + stepCoder.r) / 2 }),
-      color: C.blue, active: coderActive,
-      label: 'skills & gates', labelX: pod.cx - 28, labelY: skills.b + Math.max(10, (pod.t - skills.b) / 2), labelW: 80
-    });
-    addWire({
-      d: routeHorizontal(pod.r + 2, pod.cy, roster.l - 2, roster.cy),
-      color: C.indigo, active: activeWorkers > 0, startArrow: true,
-      label: 'prompt / effort', labelX: (pod.r + roster.l) / 2, labelY: pod.t - 10, labelW: 94
-    });
-    addWire({
-      d: routeHorizontal(pod.l - 3, pod.cy + 8, stepVerifier.r + 5, stepVerifier.cy + 4, { midX: (pod.l + stepVerifier.r) / 2 }),
-      color: C.indigo, active: verifierActive,
-      label: 'skills & gates', labelX: pod.cx - 28, labelY: pod.b + 17, labelW: 80
-    });
-
-    // Pipeline outputs → right results column. Drop into the open lane below the resource cards,
-    // then use one shared riser in the runtime/output gap so result wires never cut through cards.
-    const outputBusX = runtime.r + (outputs.l - runtime.r) * 0.52;
-    const resourceClearY = Math.min(osbox.t - 24, pod.b + 34);
-    function addOutputWire(step, target, opts) {
-      const sx = step.r + 4;
-      const sy = step.cy + (opts.syOffset || 0);
-      const ex = target.l - 5;
-      const ey = target.cy + (opts.eyOffset || 0);
-      const laneY = resourceClearY + (opts.laneOffset || 0);
-      const innerRiserX = Math.min(step.r + 22, pod.l - 10);
-      const points = [
-        { x: sx, y: sy },
-        { x: innerRiserX, y: sy },
-        { x: innerRiserX, y: laneY },
-        { x: outputBusX, y: laneY },
-        { x: outputBusX, y: ey },
-        { x: ex, y: ey }
-      ];
-      if (wireShape === 'bus') {
-        addBusJunction(outputBusX, laneY, opts.color);
-        addBusJunction(outputBusX, ey, opts.color);
-      }
-      addWire({
-        d: roundedPath(points, wireShape === 'bus' ? 8 : (wireShape === 'bezier' ? 18 : 12)),
-        color: opts.color,
-        active: opts.active,
-        label: opts.label,
-        labelX: innerRiserX + (outputBusX - innerRiserX) * 0.52,
-        labelY: laneY - 13,
-        labelW: opts.labelW || 108
-      });
-    }
-    addOutputWire(stepVerifier, ready, {
-      color: C.green, active: verifierActive || passActive || factoryTrigger === 'verify', label: '로컬 커밋', labelW: 76, syOffset: -3, laneOffset: 0
-    });
-    addOutputWire(stepBackprop, human, {
-      color: C.green, active: passActive || humanActive || factoryTrigger === 'verify', label: 'Verdict PASS', labelW: 88, syOffset: -8, laneOffset: 28
-    });
-    addOutputWire(stepBackprop, audit, {
-      color: C.slate, active: (latest.total_forks || 0) > 0 || factoryTrigger === 'rework', label: 'decision_events', labelW: 104, syOffset: 9, laneOffset: 56
-    });
-
-    // Output column result chain (small, quiet slate rails).
-    addWire({
-      d: routeVertical(ready.cx, ready.b + 3, human.cx, human.t - 4, { landing: 8 }),
-      color: C.green, active: passActive || humanActive, arrow: true
-    });
-    addWire({
-      d: routeVertical(human.cx, human.b + 3, merge.cx, merge.t - 4, { landing: 8 }),
-      color: C.slate, active: passActive, arrow: true
-    });
-
-    // Scanner → mapper is internal to Live Runtime; the local OS/Herdr card feeds Decision Gate above.
-    addWire({
-      d: routeHorizontal(scanner.r + 3, scanner.cy, mapper.l - 5, mapper.cy),
-      color: C.emerald, active: activeWorkers > 0 || factoryTrigger === 'os',
-      label: 'detected pids', labelX: (scanner.r + mapper.l) / 2, labelY: scanner.t - 10, labelW: 88
-    });
-
-    // Bottom Decision Gate loop card sweeping emerald return bus cleanly around the outer runtime frame
-    // and down into the top of the upper Decision Gate card (clear of bottom loop text & runtime header).
-    const returnX = runtime.r - 6;
-    const returnTopY = runtime.t - 10;
-    const returnPoints = [
-      { x: osDecision.r + 4, y: osDecision.cy },
-      { x: returnX, y: osDecision.cy },
-      { x: returnX, y: returnTopY },
-      { x: dec.cx, y: returnTopY },
-      { x: dec.cx, y: dec.t - 4 }
-    ];
-    const returnD = roundedPath(returnPoints, wireShape === 'bus' ? 8 : (wireShape === 'bezier' ? 18 : 12));
-    if (wireShape === 'bus') {
-      addBusJunction(returnX, osDecision.cy, C.emerald);
-      addBusJunction(returnX, returnTopY, C.emerald);
-      addBusJunction(dec.cx, returnTopY, C.emerald);
-    }
-    addWire({
-      d: returnD,
-      color: C.emerald,
-      active: activeWorkers > 0 || factoryTrigger === 'os',
-      label: 'live pid map',
-      labelX: dec.cx + (returnX - dec.cx) * 0.56,
-      labelY: returnTopY - 13,
-      labelW: 84
-    });
-
-    // Dashed vertical equivalence link: Agent Pod ↔ live OS detector.
-    addWire({
-      d: routeVertical(pod.cx, pod.b + 4, pod.cx, osbox.t - 4, { landing: 10 }),
-      color: C.emerald,
-      active: activeWorkers > 0,
-      dotted: true,
-      startArrow: true,
-      label: 'same agent + model',
-      labelX: pod.cx + 66,
-      labelY: (pod.b + osbox.t) / 2,
-      labelW: 118
-    });
-
     ctx.finish();
   }
 

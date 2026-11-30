@@ -4,7 +4,10 @@
 //! - `GET /` — 임베드된 실시간 Obsidian Signal 토폴로지 HTML
 //! - `GET /api/snapshot` — 현재 스냅숏 JSON
 //! - `GET /api/stream` — `text/event-stream` (SSE) 주기적 스냅숏 스트리밍
-//! - `GET /api/tasks?repo=<절대경로>` — 고정 저장소 하나의 할 일(디렉터리 + `.git` 있어야 200, 읽기전용)
+//! - `GET /api/tasks?repo=<절대경로>[&todo=<위치규칙>]` — 저장소 하나의 할 일. `todo`가 없으면
+//!   `<저장소>/.herdr/todo-path` 파일(한 줄, 위치규칙)을, 그것도 없으면 기본 후보를 읽는다.
+//! - `POST /api/tasks/location` (JSON `{"repo","todo"}`) — 위 파일을 쓰거나(`todo` 빈 값이면) 지운다.
+//!   유일한 쓰기 경로: 그 한 줄 파일만, `Content-Type: application/json` + localhost Host 요청만 허용.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,7 +27,7 @@ use dgate_core::live_sync::{
     matches_repo_scope, LiveSyncOptions, LiveSyncSnapshotter, LiveWorkerInfo, LiveWorkerSlot,
 };
 use dgate_core::stats::{fetch_fork_outcome_counts, ForkOutcomeCounts, SHARP_FLOOR};
-use dgate_core::task_progress::read_repo_task_progress;
+use dgate_core::task_progress::{read_repo_task_progress, read_task_progress_at, validate_task_location_spec};
 
 const WEB_HTML: &str = include_str!("web_dashboard.html");
 
@@ -274,7 +277,12 @@ fn collect_pipelines_json(pipelines_dir: &Path) -> Value {
 /// 로컬 저장소의 마크다운 체크박스 할 일(TUI·GPUI Lead 카드와 같은 원천, 읽기전용).
 /// 파일이 없으면 `null` — HTML은 이를 빈 상태로 그린다.
 fn collect_tasks_json(repo_dir: &Path) -> Value {
-    match read_repo_task_progress(repo_dir) {
+    tasks_json_of(read_repo_task_progress(repo_dir).as_ref())
+}
+
+/// `TaskProgress` → 웹 JSON. 없으면 `null` — HTML은 이를 빈 상태로 그린다.
+fn tasks_json_of(tp: Option<&dgate_core::task_progress::TaskProgress>) -> Value {
+    match tp {
         Some(tp) => json!({
             "source_name": tp.source_name,
             "done": tp.done,
@@ -286,7 +294,32 @@ fn collect_tasks_json(repo_dir: &Path) -> Value {
     }
 }
 
+const TODO_PATH_FILE: &str = ".herdr/todo-path";
+const MAX_TODO_LOCATION_BODY: usize = 4 * 1024;
+
+/// `<repo>/.herdr/todo-path`의 위치 규칙(한 줄). 없거나 비어 있거나 규칙이 잘못됐으면 None(기본 탐색).
+fn read_todo_location_file(repo_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(repo_dir.join(TODO_PATH_FILE)).ok()?;
+    let spec = text.lines().next()?.trim().to_string();
+    match spec.is_empty() || validate_task_location_spec(&spec).is_err() {
+        true => None,
+        false => Some(spec),
+    }
+}
+
+/// 저장소의 할 일: 지정 위치(`.herdr/todo-path`)이 있으면 거기서, 없으면 기본 후보에서. (읽기전용)
+fn read_repo_tasks(repo_dir: &Path) -> Value {
+    match read_todo_location_file(repo_dir) {
+        Some(spec) => match read_task_progress_at(repo_dir, &spec) {
+            Ok(tp) => tasks_json_of(tp.as_ref()),
+            Err(_) => Value::Null,
+        },
+        None => collect_tasks_json(repo_dir),
+    }
+}
+
 fn collect_local_repo(repo_dir: &Path) -> Value {
+    let todo_location = read_todo_location_file(repo_dir);
     let branch = git_output(
         repo_dir,
         &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -320,7 +353,8 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
         "worktree_count": worktree_count,
         "recent_commits": recent_commits,
         "pipelines": pipelines,
-        "tasks": collect_tasks_json(repo_dir),
+        "tasks": read_repo_tasks(repo_dir),
+        "todo_location": todo_location,
         "path": repo_dir
             .canonicalize()
             .unwrap_or_else(|_| repo_dir.to_path_buf())
@@ -359,8 +393,9 @@ impl LocalRepoCache {
 // ---------- 저장소별 할 일 묶음(2차) ----------
 //
 // 워커 `cwd` → git 저장소 루트 해석 결과와 할 일 JSON을 폴러 스레드 하나가 들고 있다.
-// 루트 해석은 git 호출이라 TTL 캐시 + cwd 종류 상한으로 비용을 막고, 해석된 저장소는
+// 루트 해석(파일 읽기)은 TTL 캐시 + cwd 종류 상한으로 비용을 막고, 해석된 저장소는
 // 프로세스 기동 뒤 한 번이라도 본 것을 `seen`(선택 목록 후보)으로 누적한다.
+// 연결 git 워크트리(`../<repo>-worktrees/<name>`)는 부모 저장소 루트로 환원되어 한 묶음이 된다.
 const TASK_REPO_ROOT_TTL: Duration = Duration::from_secs(10);
 const TASK_REPO_TASKS_TTL: Duration = Duration::from_secs(5);
 const TASK_REPO_CWD_CAP: usize = 16;
@@ -368,13 +403,14 @@ const TASK_REPO_CWD_CAP: usize = 16;
 #[derive(Default)]
 struct TaskRepoCache {
     roots: HashMap<PathBuf, (Instant, PathBuf)>,
-    tasks: HashMap<PathBuf, (Instant, Value)>,
+    tasks: HashMap<(PathBuf, Option<String>), (Instant, Value)>,
     /// repo_tag → 저장소 루트(기동 후 본 것 전부).
     seen: BTreeMap<String, PathBuf>,
 }
 
 impl TaskRepoCache {
-    /// 워커 cwd의 git 루트. git 실패·git 아닌 디렉터리는 정규화 경로(또는 cwd 자체)로 떨어진다.
+    /// 워커 cwd의 저장소 루트 — 연결 git 워크트리는 부모(메인) 저장소 루트로 환원한다.
+    /// git 저장소가 아니면 정규화 경로(또는 cwd 자체)로 떨어진다. git 프로세스는 쓰지 않는다.
     fn resolve_root(&mut self, cwd: &str) -> PathBuf {
         let key = PathBuf::from(cwd);
         if let Some((at, root)) = self.roots.get(&key) {
@@ -382,8 +418,7 @@ impl TaskRepoCache {
                 return root.clone();
             }
         }
-        let root = git_output(&key, &["rev-parse", "--show-toplevel"], Duration::from_secs(2))
-            .map(PathBuf::from)
+        let root = dgate_core::live_sync::resolve_repo_root(&key)
             .or_else(|| key.canonicalize().ok())
             .unwrap_or_else(|| key.clone());
         if self.roots.len() >= 64 {
@@ -393,17 +428,23 @@ impl TaskRepoCache {
         root
     }
 
+    /// 위치 규칙(`.herdr/todo-path`)이 바뀌면 바로 다시 읽도록 캐시 키에 규칙을 넣는다.
     fn tasks(&mut self, root: &Path) -> Value {
-        if let Some((at, data)) = self.tasks.get(root) {
+        let spec = read_todo_location_file(root);
+        let key = (root.to_path_buf(), spec.clone());
+        if let Some((at, data)) = self.tasks.get(&key) {
             if at.elapsed() < TASK_REPO_TASKS_TTL {
                 return data.clone();
             }
         }
-        let data = collect_tasks_json(root);
+        let data = match &spec {
+            Some(s) => read_task_progress_at(root, s).map(|tp| tasks_json_of(tp.as_ref())).unwrap_or(Value::Null),
+            None => collect_tasks_json(root),
+        };
         if self.tasks.len() >= 64 {
             self.tasks.clear();
         }
-        self.tasks.insert(root.to_path_buf(), (Instant::now(), data.clone()));
+        self.tasks.insert(key, (Instant::now(), data.clone()));
         data
     }
 
@@ -453,6 +494,7 @@ impl TaskRepoCache {
                 "repo": tag,
                 "path": root.to_string_lossy(),
                 "tasks": self.tasks(root),
+                "todo_location": read_todo_location_file(root),
             }));
         }
         for (tag, root) in &self.seen {
@@ -462,7 +504,8 @@ impl TaskRepoCache {
     }
 }
 
-/// `GET /api/tasks?repo=` 입력 검증 — 임의 파일 읽기를 막기 위해 "git 저장소 디렉터리"만 허용한다.
+/// `GET /api/tasks?repo=` 입력 검증 — 존재하는 절대 경로 디렉터리만 허용한다(git 저장소가 아니어도 된다:
+/// 할 일 폴더가 git 밖에 있을 수 있다). 응답은 체크박스 항목·개수만 돌려주고 본문은 돌려주지 않는다.
 fn validate_tasks_repo(raw: &str) -> Result<PathBuf, &'static str> {
     let p = PathBuf::from(raw);
     if !p.is_absolute() {
@@ -471,9 +514,6 @@ fn validate_tasks_repo(raw: &str) -> Result<PathBuf, &'static str> {
     let p = p.canonicalize().map_err(|_| "repo path not found")?;
     if !p.is_dir() {
         return Err("repo is not a directory");
-    }
-    if !p.join(".git").exists() {
-        return Err("repo has no .git");
     }
     Ok(p)
 }
@@ -972,19 +1012,82 @@ fn build_web_snapshot(
     })
 }
 
-fn read_request_target(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// 요청줄 + 헤더까지만 읽는다(본문은 `read_body`로). GET/POST 외에는 None.
+fn read_request_target(stream: &mut TcpStream) -> Option<(HttpRequest, BufReader<TcpStream>)> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
-    let method = parts.next()?;
-    if method != "GET" {
+    let method = parts.next()?.to_string();
+    if method != "GET" && method != "POST" {
         return None;
     }
     let target = parts.next()?;
     let mut split = target.splitn(2, '?');
     let path = split.next()?.to_string();
-    Some((path, split.next().map(str::to_string)))
+    let query = split.next().map(str::to_string);
+    let mut headers = Vec::new();
+    for _ in 0..64 {
+        let mut h = String::new();
+        if reader.read_line(&mut h).ok()? == 0 {
+            break;
+        }
+        let h = h.trim_end().to_string();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Some((HttpRequest { method, path, query, headers }, reader))
+}
+
+/// Content-Length 본문(상한 초과 시 None). 짧은 JSON 하나만 받는다.
+fn read_body(reader: &mut BufReader<TcpStream>, req: &HttpRequest, cap: usize) -> Option<String> {
+    let len: usize = req.header("Content-Length")?.trim().parse().ok()?;
+    if len > cap {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 쓰기 요청의 CSRF 방어 — JSON 본문(폼으로는 보낼 수 없음) + localhost Host + (있으면) 같은 오리진.
+fn is_local_json_write(req: &HttpRequest, port: u16) -> bool {
+    let ct_json = req.header("Content-Type").map(|v| v.to_ascii_lowercase().starts_with("application/json")).unwrap_or(false);
+    let host_ok = req
+        .header("Host")
+        .map(|h| {
+            let h = h.to_ascii_lowercase();
+            h == "127.0.0.1" || h == "localhost" || h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+        })
+        .unwrap_or(false);
+    let origin_ok = req
+        .header("Origin")
+        .map(|o| {
+            let o = o.to_ascii_lowercase();
+            o == "null" || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")
+        })
+        .unwrap_or(true);
+    ct_json && host_ok && origin_ok
 }
 
 /// `%XX` 및 `+` 를 디코드한다(경로에 공백·한글이 들어와도 안전).
@@ -1031,14 +1134,75 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: String) {
     let _ = stream.write_all(body.as_bytes());
 }
 
-fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms: u64) {
+fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms: u64, port: u16) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let Some((path, query)) = read_request_target(&mut stream) else {
+    let Some((req, mut reader)) = read_request_target(&mut stream) else {
         let _ = stream.write_all(
             b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
         return;
     };
+    let path = req.path.clone();
+    let query = req.query.clone();
+
+    // 유일한 쓰기 경로: <repo>/.herdr/todo-path 한 줄 파일 쓰기/삭제.
+    if req.method == "POST" && path == "/api/tasks/location" {
+        if !is_local_json_write(&req, port) {
+            write_json_response(&mut stream, "403 Forbidden", json!({"error": "local JSON request required"}).to_string());
+            return;
+        }
+        let Some(body) = read_body(&mut reader, &req, MAX_TODO_LOCATION_BODY) else {
+            write_json_response(&mut stream, "400 Bad Request", json!({"error": "body required"}).to_string());
+            return;
+        };
+        let parsed: Result<Value, _> = serde_json::from_str(&body);
+        let fields: Option<(String, String)> = parsed.ok().and_then(|v| {
+            Some((
+                v.get("repo")?.as_str()?.to_string(),
+                v.get("todo").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+            ))
+        });
+        let (status, body) = match fields {
+            Some((raw_repo, todo)) => match validate_tasks_repo(&raw_repo) {
+                Ok(root) => {
+                    let todo = todo.trim().to_string();
+                    let file = root.join(TODO_PATH_FILE);
+                    let outcome = if todo.is_empty() {
+                        std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+                            .map_err(|e| e.to_string())
+                            .and(Ok(None))
+                    } else {
+                        validate_task_location_spec(&todo)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| std::fs::create_dir_all(root.join(".herdr")).map_err(|e| e.to_string()))
+                            .and_then(|_| std::fs::write(&file, format!("{todo}\n")).map_err(|e| e.to_string()))
+                            .map(|_| Some(todo))
+                    };
+                    match outcome {
+                        Ok(spec) => {
+                            let tasks = match &spec {
+                                Some(s) => match read_task_progress_at(&root, s) {
+                                    Ok(tp) => tasks_json_of(tp.as_ref()),
+                                    Err(_) => Value::Null,
+                                },
+                                None => collect_tasks_json(&root),
+                            };
+                            ("200 OK", json!({"repo": root, "todo_location": spec, "tasks": tasks}).to_string())
+                        }
+                        Err(msg) => ("500 Internal Server Error", json!({"error": msg}).to_string()),
+                    }
+                }
+                Err(msg) => ("400 Bad Request", json!({"error": msg}).to_string()),
+            },
+            None => ("400 Bad Request", json!({"error": "repo and todo fields required"}).to_string()),
+        };
+        write_json_response(&mut stream, status, body);
+        return;
+    }
+    if req.method == "POST" {
+        write_json_response(&mut stream, "404 Not Found", json!({"error": "unknown POST endpoint"}).to_string());
+        return;
+    }
 
     match path.as_str() {
         "/" | "/index.html" => {
@@ -1059,9 +1223,24 @@ fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms
         }
         "/api/tasks" => {
             // 고정 저장소 하나의 할 일 — 캐시 없이 요청 시 읽기(클라이언트가 5초 간격으로 다시 부른다).
+            // `todo`이 있으면 사용자가 지정한 위치(루트 기준 상대경로·폴더·글롭)에서 읽는다.
             let (status, body) = match query_param(query.as_deref(), "repo") {
                 Some(raw) => match validate_tasks_repo(&raw) {
-                    Ok(root) => ("200 OK", json!({"repo": root, "name": repo_display_name(&root), "tasks": collect_tasks_json(&root)}).to_string()),
+                    Ok(root) => {
+                        let todo = query_param(query.as_deref(), "todo").filter(|t| !t.trim().is_empty())
+                            .or_else(|| read_todo_location_file(&root));
+                        let tasks = match todo.as_deref() {
+                            Some(spec) => match read_task_progress_at(&root, spec) {
+                                Ok(tp) => tasks_json_of(tp.as_ref()),
+                                Err(msg) => {
+                                    write_json_response(&mut stream, "400 Bad Request", json!({"error": msg}).to_string());
+                                    return;
+                                }
+                            },
+                            None => collect_tasks_json(&root),
+                        };
+                        ("200 OK", json!({"repo": root, "name": repo_display_name(&root), "todo_location": todo, "tasks": tasks}).to_string())
+                    }
                     Err(msg) => ("400 Bad Request", json!({"error": msg}).to_string()),
                 },
                 None => ("400 Bad Request", json!({"error": "repo query param required"}).to_string()),
@@ -1167,7 +1346,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     println!("[dg serve] live SSE dashboard → http://{addr} (poll {poll_ms}ms, Ctrl+C 종료)");
     for incoming in listener.incoming().flatten() {
         let s = Arc::clone(&shared_json);
-        std::thread::spawn(move || handle_client(incoming, s, poll_ms));
+        std::thread::spawn(move || handle_client(incoming, s, poll_ms, port));
     }
     Ok(0)
 }
@@ -1303,19 +1482,28 @@ mod tests {
     }
 
     #[test]
-    fn embedded_web_html_contains_tasks_tab_contract() {
+    fn embedded_web_html_contains_tasks_pane_contract() {
         for needle in [
-            "id=\"tabTasks\"",
+            "id=\"todoPane\"",
+            "id=\"todoToggle\"",
             "id=\"taskCount\"",
-            "function renderTasksTab(target)",
+            "function renderTodoPane()",
             "function visibleTaskBlocks(snap)",
-            "if (activeTab === 'tasks') return renderTasksTab(target);",
             "/api/tasks?repo=",
             "dgate.tasks.pinned",
+            "dgate.tasks.pane",
+            "data-task-act=\"loc-open\"",
+            "/api/tasks/location",
+            "id=\"todoResizer\"",
+            "id=\"inspResizer\"",
+            "/api/tasks/location",
+            ".herdr/todo-path",
+            "id=\"todoResizer\"",
+            "id=\"inspResizer\"",
             "task_repos_seen",
             "data-task-act=\"unpin\"",
             "target.replaceChildren(card)",
-            "repeat(5, minmax(0, 1fr))",
+            "repeat(4, minmax(0, 1fr))",
         ] {
             assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");
         }
@@ -1365,12 +1553,19 @@ mod tests {
         let base = tempfile::tempdir().expect("temp base");
         let base_root = base.path().canonicalize().unwrap();
         let sub_cwd = alpha.join("sub");
+        // alpha의 연결 워크트리(.git 파일이 alpha/.git/worktrees/fix-1을 가리킴) — 루트는 alpha로 환원.
+        let wt = tempfile::tempdir().expect("temp worktree");
+        let wt_cwd = wt.path().join("alpha-worktrees").join("fix-1");
+        std::fs::create_dir_all(&wt_cwd).expect("mkdir worktree");
+        std::fs::create_dir_all(alpha.join(".git").join("worktrees").join("fix-1")).expect("mkdir gitdir");
+        std::fs::write(wt_cwd.join(".git"), format!("gitdir: {}\n", alpha.join(".git").join("worktrees").join("fix-1").display())).expect("write .git file");
         let mut cache = TaskRepoCache::default();
 
-        // 같은 저장소의 워커 둘(sub 디렉터리 cwd 포함) + 다른 저장소 하나. cwd 없는 워커는 무시.
+        // 같은 저장소의 워커 셋(sub 디렉터리·연결 워크트리 cwd 포함 → 한 루트) + 다른 저장소 하나. cwd 없는 워커는 무시.
         let (repos, seen) = cache.collect(
             vec![
                 (sub_cwd.to_str(), "alpha"),
+                (wt_cwd.to_str(), "alpha"),
                 (beta.to_str(), "beta"),
                 (None, "gamma"),
             ],
@@ -1400,13 +1595,69 @@ mod tests {
         let (_d, root) = make_git_repo_with_todo("gamma", "- [ ] g\n");
         let root = root.canonicalize().unwrap();
         assert_eq!(validate_tasks_repo(root.to_str().unwrap()), Ok(root.clone()));
-        // 하위 디렉터리(= git 저장소가 아님, .git 없음)는 거부 → 할 일 파일 경로 직접 읽기 차단.
+        // git이 아는 일반 폴더도 저장소 블록으로 쓸 수 있다(할 일 폴더가 git 밖일 수 있다). 파일은 거부.
         let sub = root.join("sub");
-        assert_eq!(validate_tasks_repo(sub.to_str().unwrap()), Err("repo has no .git"));
+        assert_eq!(validate_tasks_repo(sub.to_str().unwrap()), Ok(sub.canonicalize().unwrap()));
         assert_eq!(validate_tasks_repo("relative/path"), Err("repo must be an absolute path"));
         assert_eq!(validate_tasks_repo("/nonexistent/zzz"), Err("repo path not found"));
         let file = root.join("TODO.md");
         assert_eq!(validate_tasks_repo(file.to_str().unwrap()), Err("repo is not a directory"));
+    }
+
+    #[test]
+    fn todo_location_file_drives_repo_tasks_and_invalid_specs_are_ignored() {
+        let (_d, root) = make_git_repo_with_todo("epsilon", "- [ ] root\n");
+        std::fs::create_dir_all(root.join("plans")).expect("mkdir");
+        std::fs::write(root.join("plans").join("backlog-todo.md"), "- [x] a\n- [ ] b\n- [ ] c\n").expect("write");
+        let canon = validate_tasks_repo(root.to_str().unwrap()).expect("valid repo");
+        // 파일이 없으면 기본 탐색(루트 TODO.md), todo_location 없음.
+        assert_eq!(read_todo_location_file(&canon), None);
+        assert_eq!(read_repo_tasks(&canon)["source_name"], "TODO.md");
+        // 파일이 있으면 그 위치로 읽는다.
+        std::fs::create_dir_all(canon.join(".herdr")).expect("mkdir .herdr");
+        std::fs::write(canon.join(TODO_PATH_FILE), "plans/*todo.md\n").expect("write todo-path");
+        assert_eq!(read_todo_location_file(&canon).as_deref(), Some("plans/*todo.md"));
+        let t = read_repo_tasks(&canon);
+        assert_eq!((t["done"].as_u64(), t["total"].as_u64()), (Some(1), Some(3)));
+        assert!(t["source_name"].as_str().unwrap().starts_with("plans/backlog-todo.md"));
+        // 잘못된 규칙(..)은 무시하고 기본 탐색으로 돌아간다 — 죽지 않는다.
+        std::fs::write(canon.join(TODO_PATH_FILE), "../x\n").expect("write bad");
+        assert_eq!(read_todo_location_file(&canon), None);
+        assert_eq!(read_repo_tasks(&canon)["source_name"], "TODO.md");
+    }
+
+    #[test]
+    fn local_json_write_guard() {
+        let mk = |ct: Option<&str>, host: Option<&str>, origin: Option<&str>| HttpRequest {
+            method: "POST".into(),
+            path: "/api/tasks/location".into(),
+            query: None,
+            headers: vec![
+                ct.map(|v| ("Content-Type".to_string(), v.to_string())),
+                host.map(|v| ("Host".to_string(), v.to_string())),
+                origin.map(|v| ("Origin".to_string(), v.to_string())),
+            ].into_iter().flatten().collect(),
+        };
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("127.0.0.1:4747"), Some("http://127.0.0.1:4747")), 4747));
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("localhost:4747"), None), 4747));
+        // 폼(크로스 사이트에서 보낼 수 있는 형태)·외부 오리진·다른 Host는 거부.
+        assert!(!is_local_json_write(&mk(Some("application/x-www-form-urlencoded"), Some("127.0.0.1:4747"), None), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("127.0.0.1:4747"), Some("http://evil.example")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example:4747"), None), 4747));
+        assert!(!is_local_json_write(&mk(None, Some("127.0.0.1:4747"), None), 4747));
+    }
+
+    #[test]
+    fn tasks_endpoint_reads_custom_location() {
+        let (_d, root) = make_git_repo_with_todo("delta", "- [ ] root\n");
+        std::fs::create_dir_all(root.join("artifacts").join("sprint")).expect("mkdir");
+        std::fs::write(root.join("artifacts").join("sprint").join("checklist.md"), "- [x] a\n- [ ] b\n").expect("write");
+        let canon = validate_tasks_repo(root.to_str().unwrap()).expect("valid repo");
+        // 기본 탐색은 루트 TODO.md, 사용자 지정 위치는 글롭으로 artifacts 쪽을 읽는다.
+        assert_eq!(collect_tasks_json(&canon)["source_name"], "TODO.md");
+        let tp = read_task_progress_at(&canon, "artifacts/**/*.md").expect("valid spec").expect("found");
+        assert_eq!((tp.done, tp.total), (1, 2));
+        assert!(read_task_progress_at(&canon, "../x").is_err());
     }
 
     #[test]
