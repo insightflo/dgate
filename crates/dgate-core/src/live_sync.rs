@@ -2641,6 +2641,8 @@ pub struct LiveSyncSnapshotter {
     detail_cache: HashMap<String, HcTerminalDetail>,
     screen_cache: HashMap<String, String>,
     subagent_cache: HashMap<String, TranscriptCacheEntry>,
+    /// 최근 `hc ls`의 터미널별 parent 주소(서브리드→리드 체인 추적용, 관측 대상 외 터미널 포함).
+    terminal_parents: HashMap<String, String>,
     in_flight: bool,
     stopped: bool,
 }
@@ -2662,6 +2664,7 @@ impl LiveSyncSnapshotter {
             detail_cache: HashMap::new(),
             screen_cache: HashMap::new(),
             subagent_cache: HashMap::new(),
+            terminal_parents: HashMap::new(),
             in_flight: false,
             stopped: false,
         }
@@ -2676,6 +2679,22 @@ impl LiveSyncSnapshotter {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// 터미널 주소의 최상위 조상 — `hc ls` parent 체인을 끝까지 따라간다(순환·미상은 None).
+    /// 서브리드(t5xm)가 띄운 wrap 워커의 owner를 리드(t155)로 올릴 때 쓴다.
+    pub fn top_level_ancestor(&self, addr: &str) -> Option<String> {
+        let mut cur = addr.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            if !seen.insert(cur.clone()) {
+                return None;
+            }
+            match self.terminal_parents.get(&cur) {
+                Some(p) => cur = p.clone(),
+                None => return Some(cur),
+            }
+        }
     }
 
     /// 현재 캐시 상태를 그대로 병합한 스냅숏(네트워크·프로세스 호출 없음).
@@ -2713,6 +2732,15 @@ impl LiveSyncSnapshotter {
             .exec(&self.hc_bin, &["ls", "--json"], HC_LS_TIMEOUT_MS)
             .ok()
             .and_then(|raw| parse_hc_ls_json(&raw));
+        if let Some(ts) = &all_terminals {
+            self.terminal_parents = ts
+                .iter()
+                .filter_map(|t| {
+                    let p = t.parent.as_deref().map(str::trim).filter(|p| !p.is_empty())?;
+                    Some((t.address.clone(), p.to_string()))
+                })
+                .collect();
+        }
         let repo_scope_str = self.repo_filter_dir.as_deref().and_then(|p| p.to_str());
         let summaries: Option<Vec<HcTerminalSummary>> = all_terminals.as_ref().map(|terminals| {
             terminals
