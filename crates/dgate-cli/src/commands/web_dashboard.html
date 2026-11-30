@@ -626,14 +626,24 @@
   /* 할 일 탭 — 저장소 마크다운 체크박스 목록(읽기전용) */
   .task-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
   .task-ratio { font-size: 15px; font-weight: 850; color: var(--teal); }
-  .task-source { color: var(--muted); font-family: var(--mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-source { margin: -6px 0 10px; color: var(--muted); font-family: var(--mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .task-track { margin-bottom: 12px; }
-  .task-list { display: flex; flex-direction: column; gap: 5px; }
-  .task-item { display: grid; grid-template-columns: 15px 1fr; gap: 8px; align-items: start; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font-size: 11.5px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
-  .task-mark { font-weight: 850; color: var(--soft); }
-  .task-item.is-done { color: var(--muted); }
-  .task-item.is-done .task-mark { color: var(--teal); }
-  .task-item.is-done .task-text { text-decoration: line-through; }
+  .task-list { display: flex; flex-direction: column; }
+  /* 할 일 표: ☐ | ID | 제목(한 줄, 호버 시 전체). 완료 행은 흐리게 + 취소선. */
+  .task-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11.5px; line-height: 1.35; }
+  .task-table th, .task-table td { padding: 0; text-align: left; vertical-align: middle; }
+  .task-table tr.task-row td { border-top: 1px solid var(--line); height: 25px; }
+  .task-table tr.task-row:hover td { background: rgba(148,163,184,.09); }
+  .task-mark { display: inline-block; width: 16px; font-weight: 850; color: var(--soft); text-align: center; }
+  .task-id { padding: 0 6px 0 6px !important; font-family: var(--mono); font-size: 10px; font-weight: 800; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .task-text { padding-right: 8px !important; }
+  .task-text-inner { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  tr.is-done .task-mark { color: var(--teal); }
+  tr.is-done .task-text-inner { color: var(--muted); text-decoration: line-through; }
+  tr.is-done .task-id { color: var(--muted); }
+  tr.task-group th { padding: 8px 0 3px !important; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); }
+  tr.task-group th span { float: right; font-weight: 700; letter-spacing: 0; color: var(--soft); }
+  .task-table tr.task-row.is-hidden { display: none; }
   .task-more { color: var(--muted); font-size: 10.5px; text-align: center; padding-top: 5px; }
   .task-repo + .task-repo { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line); }
   .task-repo-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
@@ -689,7 +699,7 @@
   .mapping-table tr:last-child td { border-bottom: 0; }
   .factory-node.trigger-pulse { box-shadow: 0 0 0 3px rgba(34,211,238,.28), 0 0 24px rgba(34,211,238,.34); border-color: var(--cyan) !important; }
   body.mode-factory .trigger-card, body.mode-factory .local-link { background: #ffffff; border-color: #dbe4ef; }
-  body.mode-factory .task-item { background: #ffffff; border-color: #dbe4ef; }
+  body.mode-factory .task-table tr.task-row:hover td { background: #f1f5f9; }
   body.mode-factory .task-repo-name { color: #0f172a; }
   body.mode-factory .task-btn { background: #ffffff; border-color: #d5dee9; color: #475569; }
   body.mode-factory .task-btn:hover { border-color: #2563eb; color: #2563eb; }
@@ -1248,7 +1258,8 @@
       try { el.setPointerCapture(e.pointerId); } catch (_) {}
       el.classList.add('dragging');
       const move = (ev) => {
-        const delta = side === 'left' ? startX - ev.clientX : ev.clientX - startX;
+        // 왼쪽 패널(경계가 오른쪽)은 오른쪽으로 드래그하면 늘고, 오른쪽 패널(경계가 왼쪽)은 왼쪽으로 드래그하면 늘어난다.
+        const delta = side === 'left' ? ev.clientX - startX : startX - ev.clientX;
         document.documentElement.style.setProperty(cssVar, clamp(startW + delta) + 'px');
         requestAnimationFrame(() => drawWires());
       };
@@ -2036,16 +2047,48 @@
   setInterval(fetchPinnedTasks, 5000);
   fetchPinnedTasks();
 
+  // 마크다운 강조·링크·코드 표식을 걷어내 한 줄 제목으로 쓴다. 원문은 title 속성에만 둔다.
+  function stripTaskMd(text) {
+    return text
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/https?:\/\/\S+/g, u => (u.length > 40 ? u.slice(0, 40) + '…' : u))
+      .replace(/(\*\*|__|~~|`+)/g, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  // 제목 맨 앞 번호("P0-1.", "PP-12:", "A1-3a")를 ID 열로 뗀다.
+  const TASK_ID_RE = /^([A-Z][A-Z0-9]{0,5}-\d+[a-z]?)[.)]?:?\s*(?=\S)/;
   function taskItemRows(tasks) {
     const all = Array.isArray(tasks.items) ? tasks.items : [];
-    const items = all.slice(0, TASK_ITEMS_SHOWN);
-    const rows = items.map(item => {
-      const isDone = !!item.done;
-      const text = String(item.text ?? '').trim() || '제목 없음';
-      return `<div class="task-item${isDone ? ' is-done' : ''}" role="listitem"><span class="task-mark" aria-hidden="true">${isDone ? '☑' : '☐'}</span><span class="task-text">${esc(text)}</span></div>`;
+    const openOnly = readRawPref('dgate.tasks.openOnly') === '1';
+    const parsed = all.map(item => {
+      const text = stripTaskMd(String(item.text ?? '')) || '제목 없음';
+      const m = text.match(TASK_ID_RE);
+      return { done: !!item.done, id: m ? m[1] : '', title: m ? text.slice(m[0].length) : text };
+    });
+    const shown = parsed.filter(r => !openOnly || !r.done).slice(0, TASK_ITEMS_SHOWN);
+    const anyId = shown.some(r => r.id);
+    // 그룹 = ID 접두사(P0/P1…), 파일 순서 유지. 그룹이 2개 이상일 때만 헤더를 단다.
+    const groupOf = r => (r.id ? r.id.split('-')[0] : '');
+    const stats = new Map();
+    shown.forEach(r => { const g = groupOf(r); if (g && !stats.has(g)) stats.set(g, { total: 0, done: 0 }); if (g) { stats.get(g).total++; if (r.done) stats.get(g).done++; } });
+    const useGroups = stats.size >= 2;
+    let lastGroup = null;
+    const parts = shown.map(r => {
+      const g = groupOf(r);
+      let head = '';
+      if (useGroups && g && g !== lastGroup) {
+        const s = stats.get(g);
+        head = `<tr class="task-group"><th colspan="${anyId ? 3 : 2}">${esc(g)}<span>${s.total - s.done} 남음</span></th></tr>`;
+        lastGroup = g;
+      }
+      return head + `<tr class="task-row${r.done ? ' is-done' : ''}" role="listitem"><td><span class="task-mark" aria-hidden="true">${r.done ? '☑' : '☐'}</span></td>${anyId ? `<td class="task-id">${esc(r.id)}</td>` : ''}<td class="task-text"><span class="task-text-inner" title="${esc(r.title)}">${esc(r.title)}</span></td></tr>`;
     }).join('');
-    const hidden = all.length - items.length;
-    return { rows, hidden };
+    const rows = shown.length
+      ? `<table class="task-table" role="list"><colgroup><col style="width:20px">${anyId ? '<col style="width:50px">' : ''}<col></colgroup>${parts}</table>`
+      : '';
+    return { rows, hidden: all.length - shown.length, openOnly, openCount: parsed.filter(r => !r.done).length };
   }
 
   function taskRepoBlockHtml(b, pinned) {
@@ -2071,10 +2114,13 @@
     } else if (!t || total === 0) {
       body = '<div class="task-more">체크박스 할 일 파일이 없습니다</div>';
     } else {
-      const { rows, hidden } = taskItemRows(t);
-      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span><span class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</span></div>
+      const { rows, hidden, openOnly, openCount } = taskItemRows(t);
+      const toggle = `<button class="task-btn${openOnly ? ' on' : ''}" type="button" data-task-act="open-only" title="완료된 항목 숨기기/보기" aria-pressed="${openOnly}">미완료만${openOnly ? ` · ${openCount}` : ''}</button>`;
+      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${toggle}</div>
       <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
-      <div class="task-list" role="list">${rows}</div>
+      <div class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</div>
+      <div class="task-list">${rows}</div>
+      ${rows === '' ? '<div class="task-more">미완료 항목이 없습니다</div>' : ''}
       ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}`;
     }
     return `<div class="task-repo" data-repo-path="${esc(b.path)}">
@@ -2198,6 +2244,7 @@
   }
 
   function handleTaskAction(act, path) {
+    if (act === 'open-only') { writeWirePref('dgate.tasks.openOnly', readRawPref('dgate.tasks.openOnly') === '1' ? '' : '1'); render(); return; }
     if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
     if (act === 'loc-open') { taskLocOpenFor = taskLocOpenFor === path ? null : path; render(); return; }
     if (act === 'pin' && path && !pinnedTaskRepos.includes(path)) {
