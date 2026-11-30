@@ -1170,19 +1170,25 @@
     if (!latestRaw) { latest = null; return; }
     const inScope = n => repoFilter === 'all' || Boolean(n && n.repo_tag === repoFilter);
     const candidates = latestRaw.leads && latestRaw.leads.length ? latestRaw.leads : (latestRaw.lead ? [latestRaw.lead] : []);
+    // 워커: 리드 클러스터(owner가 리드, 또는 서브리드가 띄운 워커면 parent 체인 꼭대기가 리드 — 서버의 cluster_lead)를
+    // 범위 탭과 무관하게 같이 보인다. 소속 불명(cluster_lead 없음) OS 프로세스는 전체 탭에서만 '미소속'으로 뒤에 붙는다.
+    const clusterWorkers = (lead, all) => (latestRaw.workers || []).filter(w => !lead || w.cluster_lead === lead.address);
     if (repoFilter === 'all') {
-      latest = { ...latestRaw, lead: latestRaw.lead || candidates[0] || null, workers: latestRaw.workers || [] };
+      const lead = latestRaw.lead || candidates[0] || null;
+      const all = latestRaw.workers || [];
+      latest = { ...latestRaw, lead, workers: lead ? [...clusterWorkers(lead), ...all.filter(w => !w.cluster_lead)] : all };
       return;
     }
     // 리드: 그 저장소 cwd의 최상위 세션 + 지금 그 저장소에 있는 워커를 거느린(owner_address) 리드.
     // 리드는 operations 폴더에서 워커를 띄우는 일이 많아 cwd가 워커와 다른 저장소일 수 있다.
     const scopedWorkers = (latestRaw.workers || []).filter(inScope);
     const owners = new Set(scopedWorkers.map(w => w.owner_address).filter(Boolean));
-    const leadSet = candidates.filter(l => inScope(l) || owners.has(l.address));
+    // 클러스터 소유(서브리드가 띄운 워커)도 리드로 인정 — 직속 owner만 보면 서브리드 워커만 남을 때 리드가 비어 버린다.
+    const clusterOwners = new Set(scopedWorkers.map(w => w.cluster_lead).filter(Boolean));
+    const leadSet = candidates.filter(l => inScope(l) || owners.has(l.address) || clusterOwners.has(l.address));
     const lead = leadSet[0] || null;
-    // 워커: 그 저장소 워커 + 보이는 리드가 거느린 하위 워커(저장소가 달라도 함께 본다 — TUI의 리드↔sublead 클러스터와 같은 규칙).
     const leadAddrs = new Set(leadSet.map(l => l.address));
-    const workers = (latestRaw.workers || []).filter(w => inScope(w) || leadAddrs.has(w.owner_address));
+    const workers = (latestRaw.workers || []).filter(w => leadAddrs.has(w.cluster_lead));
     latest = {
       ...latestRaw,
       lead,
@@ -1704,7 +1710,8 @@
 
   function renderWorkers(workers) {
     const active = workers.filter(w => w.active).length;
-    $('workersCountLabel').textContent = `${active} active / ${workers.length} total`;
+    const unowned = workers.filter(w => !w.cluster_lead).length;
+    $('workersCountLabel').textContent = `${active} active / ${workers.length} total` + (unowned ? ` · 미소속 ${unowned}` : '');
     if (!workers.length) {
       $('workersGrid').innerHTML = '<div class="empty-state">실행 중인 하위 워커가 없습니다 (ps / hc / herdr 감시 중)</div>';
       return;
@@ -1724,6 +1731,7 @@
           <span class="pid-badge">${pidBadge}</span>
         </div>
         ${w.owner_badge ? `<div class="owner-tag">${esc(w.owner_badge)}</div>` : ''}
+        ${w.cluster_lead ? '' : '<div class="owner-tag" title="owner·repo를 알 수 없는 OS 프로세스 — 어느 리드의 하위 에이전트인지 특정 불가">미소속</div>'}
         <div class="worker-activity">${esc(w.activity || '활동 신호 대기')}</div>
         <div class="tele worker-telemetry" style="color:${w.slot === 'sublead' ? 'var(--violet)' : 'var(--cyan)'};">${esc(telemetryOf(w))}</div>
       </div>`;

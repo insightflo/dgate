@@ -838,6 +838,25 @@ fn build_web_snapshot(
     for (sub, _) in clusters.iter().filter(|(_, c)| c.is_empty()) {
         ordered_workers.push(worker_to_json(sub, None, Some(0)));
     }
+    // 워커의 소속 리드(cluster_lead) — owner가 리드면 그 리드, 아니면 hc parent 체인을 끝까지 올린
+    // 최상위 조상이 리드인 경우. 서브리드(t5xm)가 띄운 워커도 리드(t155) 소속으로 묶어 범위 탭과
+    // 무관하게 같은 하위 에이전트 수가 되게 한다. 소속 불명(OS 고아 프로세스)은 null.
+    let lead_addrs: HashSet<&str> = leads.iter().map(|l| l.address.as_str()).collect();
+    for w in ordered_workers.iter_mut() {
+        let cluster_lead = w
+            .get("owner_address")
+            .and_then(Value::as_str)
+            .filter(|o| !o.is_empty())
+            .and_then(|owner| {
+                if lead_addrs.contains(owner) {
+                    return Some(owner.to_string());
+                }
+                snapshotter
+                    .top_level_ancestor(owner)
+                    .filter(|top| lead_addrs.contains(top.as_str()))
+            });
+        w["cluster_lead"] = json!(cluster_lead);
+    }
 
     let lead_active = lead
         .as_ref()
