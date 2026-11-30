@@ -431,7 +431,7 @@
   body.mode-factory .lead-console { background: #ffffff; }
   .lc-out .lc-l { display: inline-block; width: 100%; padding: 0 6px; border-left: 2px solid transparent; }
   .lc-out .lc-alt { background: rgba(148,163,184,.055); }
-  .lc-out .lc-head { border-left-color: var(--amber); color: #e2e8f0; }
+  .lc-out .lc-bul { border-left-color: var(--amber); color: #e2e8f0; }
   /* 역할별 구분(색+강조): 사용자=청록 배경, 다른 에이전트(<hc>)=보라, 도구=회색 들여쓰기, 사고=이탤릭, 시스템=흐림. 기본은 리드 본문 */
   .lc-out .lc-r-user { background: rgba(45,212,191,.11); border-left-color: var(--teal); color: #ccfbf1; font-weight: 600; }
   .lc-out .lc-r-agent { background: rgba(167,139,250,.09); border-left-color: #a78bfa; color: #ddd6fe; }
@@ -448,7 +448,7 @@
   .lc-out .lc-b { color: var(--teal); font-weight: 800; }
   .lc-out .lc-link { color: #7dd3fc; }
   body.mode-factory .lc-out .lc-alt { background: #f1f5f9; }
-  body.mode-factory .lc-out .lc-head { border-left-color: #f59e0b; color: #0f172a; }
+  body.mode-factory .lc-out .lc-bul { border-left-color: #f59e0b; color: #0f172a; }
   body.mode-factory .lc-out .lc-r-user { background: #ccfbf1; color: #134e4a; border-left-color: #0f766e; }
   body.mode-factory .lc-out .lc-r-agent { background: #ede9fe; color: #4c1d95; border-left-color: #7c3aed; }
   body.mode-factory .lc-out .lc-r-tool { color: #64748b; }
@@ -2163,7 +2163,7 @@
       if (role === 'sys') return `<span class="lc-dim${r}">${inner}</span>\n`;
       let cls = 'lc-l' + r;
       if (role === 'user' && mine) cls += ' lc-mine';
-      else if (role === 'lead' && (/^#{1,4}\s/.test(t) || /^(\d+[.)]|[-*•])\s/.test(t) || /^[✅🔄⬜❯📌🔎]/.test(t))) cls += ' lc-head';
+      else if (role === 'lead' && (/^#{1,4}\s/.test(t) || /^(\d+[.)]|[-*•])\s/.test(t) || /^[✅🔄⬜❯📌🔎]/.test(t))) cls += ' lc-bul';
       else if (role === 'lead' && block % 2 === 0) cls += ' lc-alt';
       return `<span class="${cls}">${inner}</span>\n`;
     }).join('');
