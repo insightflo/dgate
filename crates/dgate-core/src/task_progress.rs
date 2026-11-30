@@ -73,6 +73,25 @@ fn item_text(body: &str) -> String {
     }
 }
 
+/// 체크박스 없이 상태 이모지로 쓰는 줄도 항목으로 본다 — `✅ **P0-1** 제목…` / `🔄 **P0-6c** …` / `⬜ **P0-7** …`.
+/// ✅·☑ = 완료, 🔄(진행)·⬜·🔲 = 미완료. 이모지 뒤에 제목이 와야 하고, 본문은 그대로 `]` 뒤 본문 자리에 들어간다.
+fn parse_status_line(line: &str) -> Option<(bool, &str)> {
+    let t = line.trim_start();
+    const DONE: &[&str] = &["✅", "☑"];
+    const OPEN: &[&str] = &["🔄", "⬜", "🔲"];
+    let (done, rest) = if let Some(r) = DONE.iter().find_map(|m| t.strip_prefix(m)) {
+        (true, r)
+    } else {
+        (false, OPEN.iter().find_map(|m| t.strip_prefix(m))?)
+    };
+    let body = rest.trim_start();
+    // 제목 없이 이모지만 있는 줄(범례 등)은 항목이 아니다.
+    if body.is_empty() || body.starts_with('|') {
+        return None;
+    }
+    Some((done, body))
+}
+
 /// 펜스 바깥의 체크박스 줄을 모두 모은다. 삼중 백틱/틸드 펜스 내부 줄은
 /// 무시한다(펜스 마커 자체도 무시).
 fn scan_checklist(content: &str) -> Vec<TaskItem> {
@@ -95,7 +114,8 @@ fn scan_checklist(content: &str) -> Vec<TaskItem> {
             fence = Some("~~~");
             continue;
         }
-        if let Some((done, body)) = parse_checkbox_line(line) {
+        let parsed = parse_checkbox_line(line).or_else(|| parse_status_line(line));
+        if let Some((done, body)) = parsed {
             items.push(TaskItem {
                 text: item_text(body),
                 done,
@@ -323,7 +343,9 @@ fn glob_match(pattern: &str, rel: &str) -> bool {
 /// `base` 아래에서 규칙(`base` 기준)에 걸리는 마크다운 파일을 수정시각 내림차순으로 모은다(읽기전용).
 /// 규칙이 가리키는 것이 파일이면 그 파일 하나, 아니면 글롭/폴더로 재귀 탐색한다.
 fn collect_candidate_files(base: &Path, spec: &str) -> Vec<(SystemTime, PathBuf)> {
-    let direct = base.join(spec);
+    // 글롭 없이 파일 하나를 직접 가리키면 base가 그 파일이다. `join("")`은 뒤에 구분자를 붙여
+    // 일반 파일의 stat이 실패하므로(ENOTDIR) 그대로 쓴다.
+    let direct = if spec.is_empty() { base.to_path_buf() } else { base.join(spec) };
     if direct.is_file() {
         return vec![(direct.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), direct)];
     }
@@ -395,7 +417,7 @@ fn collect_candidate_files(base: &Path, spec: &str) -> Vec<(SystemTime, PathBuf)
 /// 체크박스가 있는(total > 0) 첫 파일. `source_name`은 저장소 루트 기준 상대 경로.
 pub fn read_task_progress_at(repo_dir: &Path, spec: &str) -> Result<Option<TaskProgress>, &'static str> {
     validate_task_location_spec(spec)?;
-    let spec = spec.trim().replace('\\', "/");
+    let spec = expand_home_in_spec(&spec.replace('\\', "/"));
     // 절대경로면 그 자체가 기준(다른 폴더의 할 일을 이 저장소 블록에 붙인다). 상대경로면 저장소 루트 기준.
     let (base, pattern) = if Path::new(&spec).is_absolute() {
         let (base, rest) = split_literal_prefix(&spec);
@@ -410,12 +432,27 @@ pub fn read_task_progress_at(repo_dir: &Path, spec: &str) -> Result<Option<TaskP
         let rel = path.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/");
         // 상대 규칙이면 저장소 기준 상대경로, 절대 규칙이면 실제 절대경로(기준 폴더 + 나머지)로 표시한다.
         let label = if Path::new(&spec).is_absolute() {
-            format!("{}/{}", base.display(), rel).replace("//", "/")
+            if rel.is_empty() { base.display().to_string() } else { format!("{}/{}", base.display(), rel) }.replace("//", "/")
         } else {
             rel
         };
         progress_from_file(&path, &format!("{label} ({})", format_mtime_short(mtime)))
     }))
+}
+
+/// `~` 또는 `~/...`로 시작하는 규칙을 홈 디렉터리 절대경로로 바꾼다. HOME을 못 읽으면 원문 그대로
+/// (저장소 루트 기준 상대경로로 취급) 되돌려 호출자가 기존 경로로 처리하게 한다.
+pub fn expand_home_in_spec(spec: &str) -> String {
+    let s = spec.trim();
+    if s == "~" || s.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            let home = home.trim_end_matches('/');
+            if !home.is_empty() {
+                return format!("{}{}", home, &s[1..]);
+            }
+        }
+    }
+    s.to_string()
 }
 
 fn format_mtime_short(t: SystemTime) -> String {
@@ -474,6 +511,22 @@ mod tests {
     }
 
     #[test]
+    fn expands_leading_tilde_to_home() {
+        match std::env::var("HOME") {
+            Ok(home) if !home.is_empty() => {
+                let expect = format!("{}/a/b.md", home.trim_end_matches('/'));
+                assert_eq!(expand_home_in_spec("~/a/b.md"), expect);
+                assert_eq!(expand_home_in_spec(" ~/a/b.md "), expect);
+                assert_eq!(expand_home_in_spec("~"), home.trim_end_matches('/'));
+            }
+            _ => assert_eq!(expand_home_in_spec("~/a/b.md"), "~/a/b.md"),
+        }
+        // ~가 앞이 아니면 그대로(저장소 상대경로의 일부일 뿐).
+        assert_eq!(expand_home_in_spec("a/~/b.md"), "a/~/b.md");
+        assert_eq!(expand_home_in_spec("~user/x"), "~user/x");
+    }
+
+    #[test]
     fn parses_all_bullet_markers_and_states() {
         let md = "- [x] a\n* [X] b\n+ [ ] c\n  - [x] d\n- [x완료] 무관\n- []빈칸없음\n일반 줄";
         assert_eq!(parse_markdown_checkboxes(md), (3, 4));
@@ -483,6 +536,16 @@ mod tests {
     fn empty_and_no_checkbox_content() {
         assert_eq!(parse_markdown_checkboxes(""), (0, 0));
         assert_eq!(parse_markdown_checkboxes("# 제목\n본문만"), (0, 0));
+    }
+
+    #[test]
+    fn status_emoji_lines_count_as_items() {
+        // 체크박스 없이 ✅/🔄/⬜ 상태 이모지로 쓰 TODO — ✅만 완료, 나머지는 미완료.
+        let md = "# 제목\n상태 표기: ✅ 완료 / 🔄 진행 / ⬜ 대기\n\n✅ **P0-1** 토큰 최소화 실연결\n\n🔄 **P0-6c** 최종 통합 — PR #1142\n- 내용: 하위 불릿(항목 아님)\n\n⬜ **P0-7** recovery card 수정\n\n```\n✅ **P9-9** 펜스 안이라 무시\n```\n✅\n";
+        assert_eq!(parse_markdown_checkboxes(md), (1, 3));
+        let items = scan_checklist(md);
+        assert_eq!(items[0].text, "**P0-1** 토큰 최소화 실연결");
+        assert!(items[0].done && !items[1].done && !items[2].done);
     }
 
     #[test]
@@ -622,6 +685,11 @@ mod tests {
         let p = read_task_progress_at(&repo.0, abs.to_str().unwrap()).unwrap().unwrap();
         assert_eq!((p.done, p.total), (2, 3));
         assert!(p.source_name.starts_with(abs.parent().unwrap().to_str().unwrap()), "{}", p.source_name);
+        // 절대경로로 파일 하나를 직접 가리키는 경우(글롭 없음).
+        let abs_file = outside.write("plans/2026-11-30-direct.md", "- [x] d1\n- [ ] d2\n");
+        let p = read_task_progress_at(&repo.0, abs_file.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!((p.done, p.total), (1, 2));
+        assert!(p.source_name.starts_with(abs_file.to_str().unwrap()), "{}", p.source_name);
         let missing = outside.0.join("nope").join("*.md");
         assert_eq!(read_task_progress_at(&repo.0, missing.to_str().unwrap()).unwrap(), None);
         // 읽기전용 — 저장소에 새 파일이 생기지 않는다.
