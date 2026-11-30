@@ -404,11 +404,14 @@
   .lc-title { color: var(--text); text-transform: uppercase; }
   .lc-legend { display: flex; gap: 6px; margin-left: 10px; font-weight: 600; letter-spacing: 0; text-transform: none; white-space: nowrap; overflow: hidden; }
   .lc-legend i { font-style: normal; padding: 0 5px; border-left: 2px solid; border-radius: 3px; }
+  .lc-head .task-btn.on { color: var(--amber); border-color: rgba(245,158,11,.5); }
   .lc-legend .lc-user { background: rgba(45,212,191,.14); border-color: var(--teal); color: #ccfbf1; }
+  .lc-legend .lc-steer { background: rgba(96,165,250,.16); border-color: #60a5fa; color: #dbeafe; }
   .lc-legend .lc-agent { background: rgba(167,139,250,.12); border-color: #a78bfa; color: #ddd6fe; }
   .lc-legend .lc-tool { color: #8b98ab; border-color: rgba(148,163,184,.35); }
   .lc-legend .lc-thought { color: #b0aec4; font-style: italic; border-color: transparent; }
   body.mode-factory .lc-legend .lc-user { background: #ccfbf1; color: #134e4a; }
+  body.mode-factory .lc-legend .lc-steer { background: #dbeafe; color: #1e3a8a; }
   body.mode-factory .lc-legend .lc-agent { background: #ede9fe; color: #4c1d95; }
   body.mode-factory .lc-legend .lc-tool, body.mode-factory .lc-legend .lc-thought { color: #64748b; }
   .lc-status { margin-left: auto; color: var(--soft); font-weight: 600; letter-spacing: 0; }
@@ -441,7 +444,9 @@
   .lc-out .lc-tbl { display: block; overflow-x: auto; white-space: pre; overflow-wrap: normal; margin: 3px 0; padding: 2px 0 2px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); }
   .lc-out .lc-tr { display: block; }
   body.mode-factory .lc-out .lc-tbl { background: #f1f5f9; border-left-color: #cbd5e1; }
-  .lc-out .lc-mine { background: rgba(45,212,191,.18); }
+  /* 웹에서 보낸 지시(steering) 줄 — 청록 사용자 메시지와 구분되는 파랑. */
+  .lc-out .lc-r-user.lc-mine { background: rgba(96,165,250,.20); border-left-color: #60a5fa; color: #dbeafe; }
+  .lc-out .lc-r-agent.lc-mine, .lc-out .lc-r-tool.lc-mine { background: rgba(96,165,250,.16); }
   .lc-out .lc-rule { color: rgba(148,163,184,.35); }
   .lc-out .lc-dim { color: var(--muted); }
   .lc-out .lc-code { font-family: var(--mono); color: #fbbf24; }
@@ -453,7 +458,7 @@
   body.mode-factory .lc-out .lc-r-agent { background: #ede9fe; color: #4c1d95; border-left-color: #7c3aed; }
   body.mode-factory .lc-out .lc-r-tool { color: #64748b; }
   body.mode-factory .lc-out .lc-r-thought { color: #64748b; }
-  body.mode-factory .lc-out .lc-mine { background: #99f6e4; }
+  body.mode-factory .lc-out .lc-r-user.lc-mine { background: #dbeafe; color: #1e3a8a; border-left-color: #2563eb; }
   body.mode-factory .lc-out .lc-code { color: #b45309; }
   body.mode-factory .lc-out .lc-b { color: #0f766e; }
   body.mode-factory .lc-out .lc-link { color: #0369a1; }
@@ -838,7 +843,9 @@
     body.mtab-chat .main > .lead-console { display: flex; }
     .main > .lead-console.collapsed .lc-out { display: flex; }
     .main > .lead-console.collapsed .lc-composer { display: block; }
-    .main > .lead-console .lc-out { font-size: 12px; }
+    .main > .lead-console .lc-out { font-size: var(--lc-fs, 12px); }
+    .main > .lead-console .lc-head { padding: 6px 8px; flex-wrap: wrap; row-gap: 4px; }
+    .main > .lead-console .lc-head .task-btn { min-width: 36px; min-height: 32px; font-size: 13px; }
     .main > .lead-console .lc-composer textarea { font-size: 16px; }
     .main > .lead-console .lc-legend { display: none; }
     .mobile-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--border); background: rgba(11,15,24,.98); padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
@@ -1104,12 +1111,13 @@
       <section class="lead-console" id="leadConsole" hidden aria-label="리드 콘솔">
         <div class="lc-head">
           <span class="lc-title">리드 콘솔 · <span id="lcWho">—</span></span>
-          <span class="lc-legend" title="줄 색: 리드 본문(기본) / 사용자 / 다른 에이전트 메시지(<hc>) / 도구 사용 / 사고"><i class="lc-user">사용자</i><i class="lc-agent">에이전트</i><i class="lc-tool">도구</i><i class="lc-thought">사고</i></span>
+          <span class="lc-legend" title="줄 색: 리드 본문(기본) / 사용자 / 다른 에이전트 메시지(<hc>) / 도구 사용 / 사고"><i class="lc-user">사용자</i><i class="lc-steer">지시</i><i class="lc-agent">에이전트</i><i class="lc-tool">도구</i><i class="lc-thought">사고</i></span>
           <span class="lc-pct" id="lcFontPct" title="글자 크기">100%</span>
           <span class="lc-status" id="lcStatus">출력 불러오는 중…</span>
           <span class="lc-actions">
             <button class="task-btn" type="button" data-lc-act="font-down" title="글자 작게 (⌘/Ctrl+휠)">A−</button>
             <button class="task-btn" type="button" data-lc-act="font-up" title="글자 크게 (⌘/Ctrl+휠)">A+</button>
+            <button class="task-btn" type="button" data-lc-act="pause" id="lcPause" title="자동 새로고침 멈춤(복사할 때)">⏸</button>
             <button class="task-btn" type="button" data-lc-act="refresh" title="지금 다시 읽기">↻</button>
             <button class="task-btn" type="button" data-lc-act="toggle" id="lcToggle" title="접기/펼치기">▾</button>
           </span>
@@ -2172,7 +2180,8 @@
 
   // 리드 콘솔 — Lead 카드를 고르면 인스펙터 하단에 돈다. 출력은 2초마다 `hc read`, 전송은 `hc send`,
   // 첨부는 `hc put`(herdr 상태 디렉터리에 착륙 → 경로를 메시지 끝에 붙인다). 서버는 리드 주소만 받는다.
-  const lc = { attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: [], fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || 10.5)) };
+  let savedSent = []; try { savedSent = JSON.parse(readRawPref('dgate.lead.sent') || '[]'); } catch (_) { savedSent = []; }
+  const lc = { attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: Array.isArray(savedSent) ? savedSent.slice(-60) : [], paused: readWirePref('dgate.lead.paused', 'off', ['on', 'off']) === 'on', fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || (window.matchMedia('(max-width: 1024px), (pointer: coarse) and (hover: none)').matches ? 12 : 10.5))) };
   function leadConsoleVisible() { return Boolean(latest && latest.lead) && (isMobile() ? mobileTab === 'chat' : selectedId === 'lead'); }
   function syncLeadConsole() {
     const el = $('leadConsole');
@@ -2197,8 +2206,28 @@
     $('lcWho').textContent = `${addr} · ${latest.lead.cli || ''}`;
     if (!lc.timer) lc.timer = setInterval(fetchLeadScreen, 2000);
   }
+  // 출력 영역 안에서 텍스트가 선택돼 있으면(복사 중) 다시 그리지 않는다 — 2초 폴링이 선택을 끊는다.
+  function leadSelectionActive() {
+    const sel = window.getSelection();
+    const out = $('lcOut');
+    return Boolean(sel && !sel.isCollapsed && out && out.contains(sel.anchorNode));
+  }
+  function syncLeadPause() {
+    const b = $('lcPause');
+    if (!b) return;
+    b.textContent = lc.paused ? '▶' : '⏸';
+    b.classList.toggle('on', lc.paused);
+    b.title = lc.paused ? '자동 새로고침 다시 켜기' : '자동 새로고침 멈춤(복사할 때)';
+    if (lc.paused && leadConsoleVisible()) $('lcStatus').textContent = '새로고침 멈춤 · ' + $('lcStatus').textContent.replace(/^(새로고침 멈춤 · )+/, '');
+  }
+  document.addEventListener('selectionchange', () => {
+    // 선택이 풀리면 멈춤 상태가 아닐 때 바로 한 번 따라잡는다.
+    if (!leadSelectionActive() && !lc.paused && leadConsoleVisible() && $('lcStatus').textContent.startsWith('선택 복사 중')) fetchLeadScreen();
+  });
   async function fetchLeadScreen() {
     if (!leadConsoleVisible() || lc.busy) return;
+    if (lc.paused) { syncLeadPause(); return; }
+    if (leadSelectionActive()) { $('lcStatus').textContent = '선택 복사 중 · 새로고침 보류'; return; }
     const addr = latest.lead.address;
     try {
       const r = await fetch('/api/lead/screen?addr=' + encodeURIComponent(addr) + '&lines=300');
@@ -2345,7 +2374,8 @@
       const d = await r.json();
       if (!d.ok) { hint.textContent = '전송 안 됨: ' + (d.error || ''); return; }
       $('lcText').value = '';
-      lc.sent = [...lc.sent, ...msg.split('\n').map(s => s.trim()).filter(Boolean)].slice(-30);
+      lc.sent = [...lc.sent, ...msg.split('\n').map(s => s.trim()).filter(Boolean)].slice(-60);
+      writeWirePref('dgate.lead.sent', JSON.stringify(lc.sent));  // 새로고침 뒤에도 지시 줄 색 유지
       lc.attachments.forEach(a => a.preview && URL.revokeObjectURL(a.preview));
       lc.attachments = [];
       renderLeadAttachments();
@@ -2386,6 +2416,7 @@
       if (!act) return;
       const k = act.getAttribute('data-lc-act');
       if (k === 'send') sendLeadMessage();
+      else if (k === 'pause') { lc.paused = !lc.paused; writeWirePref('dgate.lead.paused', lc.paused ? 'on' : 'off'); syncLeadPause(); if (!lc.paused) fetchLeadScreen(); }
       else if (k === 'font-down') setLeadFontSize(lc.fontSize - 1);
       else if (k === 'font-up') setLeadFontSize(lc.fontSize + 1);
       else if (k === 'refresh') fetchLeadScreen();
@@ -2400,6 +2431,7 @@
     initLeadConsoleResizer();
     initLeadFontWheel();
     applyLeadFontSize();
+    syncLeadPause();
     syncMobileLayout();
   }
   // 글자 크기(px) — 브라우저에 저장. A−/A+ 버튼과 ⌘/Ctrl+휠(콘솔 위)로 8~18px 사이에서 조절.
