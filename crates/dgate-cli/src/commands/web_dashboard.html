@@ -788,7 +788,7 @@
   @media (max-width: 1220px) {
     body.mode-factory .factory-stage { width: min(1120px, calc(100% - 28px)); }
   }
-  @media (max-width: 1024px) {
+  @media (max-width: 1024px), (pointer: coarse) and (hover: none) {
     .main { grid-template-columns: 1fr; }
     .col-resizer { display: none; }
     .todo-pane { max-height: 46vh; border-right: 0; border-bottom: 1px solid var(--border); box-shadow: none; }
@@ -806,12 +806,19 @@
     .brand-sub { display: none; }
   }
   .mobile-tabs { display: none; }
-  @media (max-width: 1024px) {
+  @media (max-width: 1024px), (pointer: coarse) and (hover: none) {
     /* 모바일: 하단 탭 바로 할 일 / 흐름 / 인스펙터 / 채팅을 나눈다. 채팅(리드 콘솔)은 인스펙터 독에서 빼(JS가 .main 아래로 옮김) 한 탭 전체를 쓴다. */
     .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
     /* 헤더 내용이 뷰포트보다 넓으면 그리드 열이 늘어나 본문도 잘린다 — 헤더는 줄바꿈, 열은 고정. */
     .topchrome { height: auto; min-height: 92px; flex-wrap: wrap; row-gap: 8px; overflow: hidden; }
     .topchrome > * { min-width: 0; }
+    /* 헤더는 브랜드·할 일 버튼·범위 탭·상태 줄만. 뷰 전환(토폴로지/팩토리)·연결선 설정·provider 알약은 모바일에서 뺀다. */
+    .view-switcher, .wire-switchers, .provider-pills { display: none; }
+    .topline { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 10px; height: auto; min-height: 53px; padding: 10px 12px 0; }
+    .top-center { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+    .top-center::-webkit-scrollbar { display: none; }
+    .scope-tabs { flex: 0 0 auto; flex-wrap: nowrap; justify-content: flex-start; }
+    .subline { padding: 6px 12px 8px; grid-template-columns: minmax(0, 1fr); }
     .top-row { grid-template-columns: 1fr; gap: 10px; }
     .main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); min-width: 0; overflow: hidden; }
     .todo-pane, .stage-wrap, .inspector { display: none; }
@@ -1406,6 +1413,7 @@
     $('todoToggle').setAttribute('aria-pressed', todoPaneOpen ? 'true' : 'false');
   }
   $('todoToggle').addEventListener('click', () => {
+    if (isMobile()) { todoPaneOpen = true; writeWirePref('dgate.tasks.pane', 'on'); syncTodoPane(); setMobileTab('todo'); return; }
     todoPaneOpen = !todoPaneOpen;
     writeWirePref('dgate.tasks.pane', todoPaneOpen ? 'on' : 'off');
     syncTodoPane();
@@ -1482,7 +1490,8 @@
   }
   // 모바일 레이아웃 — 하단 탭(할 일/흐름/인스펙터/채팅). 리드 콘솔은 인스펙터 독에서 .main 바로 아래로 옮겨
   // 한 탭 전체를 쓰게 하고, 데스크톱 폭으로 돌아오면 원래 자리(인스펙터 끝)로 되돌린다. 마지막 탭은 브라우저에 저장.
-  const MQ_MOBILE = window.matchMedia('(max-width: 1024px)');
+  // 폭 1024px 이하이거나 터치 전용 기기(폰·태블릿·폴더블, '데스크톱 사이트' 모드 포함)면 탭 레이아웃.
+  const MQ_MOBILE = window.matchMedia('(max-width: 1024px), (pointer: coarse) and (hover: none)');
   let mobileTab = readWirePref('dgate.mobile.tab', 'todo', ['todo', 'stage', 'inspector', 'chat']);
   const isMobile = () => MQ_MOBILE.matches;
   function setMobileTab(t) {
