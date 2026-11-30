@@ -827,6 +827,12 @@
     body.mtab-todo .todo-pane { display: block; }
     body.mtab-stage .stage-wrap { display: block; }
     body.mtab-inspector .inspector { display: flex; }
+    /* 흐름 탭: 데스크톱용 설계 폭(760px)으로 그린 뒤 뷰포트 폭에 맞춰 JS가 scale로 축소한다(세로 스크롤만). */
+    body.mtab-stage .stage-wrap { display: block; overflow-x: hidden; overflow-y: auto; }
+    body.mtab-stage .stage, body.mtab-stage .factory-stage { position: absolute; top: 0; left: 8px; width: 760px !important; min-height: 0; transform-origin: 0 0; }
+    body.mtab-stage .stage { grid-template-columns: 232px minmax(0, 1fr); column-gap: 50px; row-gap: 26px; padding: 16px 0 20px; }
+    body.mtab-stage .advisor-col { min-height: 0; }
+    .stage-spacer { width: 1px; height: 0; }
     .main > .lc-resizer { display: none; }
     .main > .lead-console { display: none; height: 100%; min-height: 0; border: 0; }
     body.mtab-chat .main > .lead-console { display: flex; }
@@ -1512,6 +1518,7 @@
     }
     document.querySelectorAll('[data-mtab]').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === mobileTab));
     syncLeadConsole();
+    if ($('stageWrap')) requestAnimationFrame(drawWires);
   }
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-mtab]');
@@ -2954,6 +2961,8 @@
     if (!svg || !stage) return null;
     const sr = stage.getBoundingClientRect();
     if (!Number.isFinite(sr.width) || sr.width < 20 || sr.height < 20) return null;
+    // 모바일 축소(scale) 상태면 rect는 축소된 px라 설계 px로 되돌린다.
+    const k = stage.offsetWidth > 0 ? sr.width / stage.offsetWidth : 1;
     const width = Math.max(stage.scrollWidth, Math.ceil(sr.width));
     const height = Math.max(stage.scrollHeight, Math.ceil(sr.height));
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -2974,11 +2983,11 @@
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return {
-        l: r.left - sr.left, r: r.right - sr.left,
-        t: r.top - sr.top, b: r.bottom - sr.top,
-        w: r.width, h: r.height,
-        cx: (r.left + r.right) / 2 - sr.left,
-        cy: (r.top + r.bottom) / 2 - sr.top
+        l: (r.left - sr.left) / k, r: (r.right - sr.left) / k,
+        t: (r.top - sr.top) / k, b: (r.bottom - sr.top) / k,
+        w: r.width / k, h: r.height / k,
+        cx: ((r.left + r.right) / 2 - sr.left) / k,
+        cy: ((r.top + r.bottom) / 2 - sr.top) / k
       };
     };
     const box = (id) => rectOf(document.getElementById(id));
@@ -3074,7 +3083,32 @@
     return { width, height, rectOf, box, addWire, addBusJunction, finish };
   }
 
+  // 모바일 흐름 탭 — 설계 폭 760px으로 그린 stage를 뷰포트 폭에 맞춰 scale로 줄인다. scale은 레이아웃 박스를 안 줄이므로
+  // stage를 absolute로 빼고 스페이서로 스크롤 높이만 만든다. 벗어나면 원복. 연결선 좌표는 createWireContext가 보정한다.
+  const MOBILE_STAGE_W = 760;
+  function fitMobileStage() {
+    const wrap = $('stageWrap');
+    if (!wrap) return;
+    let spacer = wrap.querySelector('.stage-spacer');
+    const els = [$('stage'), $('factoryStage')].filter(Boolean);
+    const on = isMobile() && mobileTab === 'stage';
+    if (!on) {
+      if (spacer) spacer.style.height = '0px';
+      els.forEach(el => { el.style.transform = ''; el.style.width = ''; });
+      return;
+    }
+    if (!spacer) { spacer = document.createElement('div'); spacer.className = 'stage-spacer'; wrap.appendChild(spacer); }
+    const s = Math.max(0.2, (wrap.clientWidth - 16) / MOBILE_STAGE_W);
+    let h = 0;
+    els.forEach(el => {
+      if (getComputedStyle(el).display === 'none') return;
+      el.style.transform = `scale(${s})`;
+      h = Math.max(h, el.offsetHeight * s);
+    });
+    spacer.style.height = `${Math.ceil(h) + 16}px`;
+  }
   function drawWires() {
+    fitMobileStage();
     if (viewMode === 'factory') drawFactoryWires();
     else drawTopologyWires();
   }
