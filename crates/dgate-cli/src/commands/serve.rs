@@ -1100,9 +1100,197 @@ fn read_body(reader: &mut BufReader<TcpStream>, req: &HttpRequest, cap: usize) -
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// 리드 콘솔 — 출력 읽기(`hc read`)·지시 전송(`hc send`)·첨부(`hc put`).
+/// 대상은 스냅숏의 리드 후보 주소(leads/lead)로만 제한하고, 쓰기는 localhost 요청만 허용한다.
+const MAX_LEAD_TEXT: usize = 4000;
+const MAX_LEAD_ATTACH: usize = 10 * 1024 * 1024;
+const LEAD_SCREEN_MAX_LINES: usize = 500;
+const LEAD_HC_BIN: &str = "hc";
+
+/// 스냅숏 JSON에서 리드 후보 주소 목록. 파싱 실패는 빈 목록(=전부 거절).
+fn lead_addresses(shared_json: &Arc<Mutex<String>>) -> Vec<String> {
+    let text = shared_json.lock().map(|g| g.clone()).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    if let Some(l) = v.get("lead").and_then(|l| l.get("address")).and_then(Value::as_str) {
+        out.push(l.to_string());
+    }
+    if let Some(arr) = v.get("leads").and_then(Value::as_array) {
+        for l in arr {
+            if let Some(a) = l.get("address").and_then(Value::as_str) {
+                if !out.iter().any(|x| x == a) {
+                    out.push(a.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lead_addr_allowed(addr: &str, allowed: &[String]) -> bool {
+    !addr.is_empty() && addr.len() <= 32 && addr.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_') && allowed.iter().any(|a| a == addr)
+}
+
+/// 자식 프로세스 실행 — stdout+stderr를 합쳐 돌려주고 데드라인 경과 시 kill. 셸을 거치지 않는다.
+fn run_capture(file: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, String), String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(file)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{file} 실행 실패: {e}"))?;
+    let mut out = child.stdout.take().ok_or("stdout pipe unavailable")?;
+    let mut err = child.stderr.take().ok_or("stderr pipe unavailable")?;
+    let reader = std::thread::spawn(move || {
+        let mut a = Vec::new();
+        let _ = out.read_to_end(&mut a);
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        if b.is_empty() { a } else { let mut v = a; v.extend_from_slice(b"\n"); v.extend_from_slice(&b); v }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timeout after {timeout_ms}ms"));
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    Ok((status.success(), text))
+}
+
+fn read_body_bytes(reader: &mut BufReader<TcpStream>, req: &HttpRequest, cap: usize) -> Option<Vec<u8>> {
+    let len: usize = req.header("Content-Length")?.trim().parse().ok()?;
+    if len > cap {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// 첨부 파일명 정리 — 경로 구성요소·제어문자 제거, 빈 이름·너무 긴 이름은 거절. 확장자는 보존(.png 등).
+fn sanitize_attach_name(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base.chars().filter(|c| !c.is_control() && *c != '\\').take(120).collect();
+    let s = cleaned.trim();
+    if s.is_empty() { None } else { Some(s.to_string()) }
+}
+
+fn handle_lead_screen(stream: &mut TcpStream, req: &HttpRequest, shared_json: &Arc<Mutex<String>>) {
+    let allowed = lead_addresses(shared_json);
+    let Some(addr) = query_param(req.query.as_deref(), "addr") else {
+        write_json_response(stream, "400 Bad Request", json!({"error": "addr query param required"}).to_string());
+        return;
+    };
+    if !lead_addr_allowed(&addr, &allowed) {
+        write_json_response(stream, "403 Forbidden", json!({"error": "addr is not a lead"}).to_string());
+        return;
+    }
+    let lines = query_param(req.query.as_deref(), "lines").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).min(LEAD_SCREEN_MAX_LINES);
+    let lines_s = lines.to_string();
+    match run_capture(LEAD_HC_BIN, &["read", &addr, "--lines", &lines_s, "--json"], 8000) {
+        Ok((true, text)) => {
+            let parsed: Result<Value, _> = serde_json::from_str(&text);
+            let body = match parsed {
+                Ok(v) => json!({"addr": addr, "text": v.get("text").and_then(Value::as_str).unwrap_or(&text), "complete": v.get("complete").and_then(Value::as_bool).unwrap_or(true)}),
+                Err(_) => json!({"addr": addr, "text": text, "complete": true}),
+            };
+            write_json_response(stream, "200 OK", body.to_string());
+        }
+        Ok((false, text)) => write_json_response(stream, "502 Bad Gateway", json!({"error": text.trim().lines().last().unwrap_or("hc read failed")}).to_string()),
+        Err(e) => write_json_response(stream, "504 Gateway Timeout", json!({"error": e}).to_string()),
+    }
+}
+
+fn handle_lead_send(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &HttpRequest, port: u16, shared_json: &Arc<Mutex<String>>) {
+    if !is_local_json_write(req, port) {
+        write_json_response(stream, "403 Forbidden", json!({"error": "local JSON request required"}).to_string());
+        return;
+    }
+    let Some(body) = read_body(reader, req, MAX_LEAD_TEXT * 6 + 1024) else {
+        write_json_response(stream, "400 Bad Request", json!({"error": "body required"}).to_string());
+        return;
+    };
+    let parsed: Result<Value, _> = serde_json::from_str(&body);
+    let fields = parsed.ok().and_then(|v| Some((v.get("addr")?.as_str()?.to_string(), v.get("text")?.as_str()?.to_string())));
+    let Some((addr, text)) = fields else {
+        write_json_response(stream, "400 Bad Request", json!({"error": "addr and text fields required"}).to_string());
+        return;
+    };
+    let text = text.trim().to_string();
+    if text.is_empty() || text.chars().count() > MAX_LEAD_TEXT {
+        write_json_response(stream, "400 Bad Request", json!({"error": format!("text must be 1..{MAX_LEAD_TEXT} chars")}).to_string());
+        return;
+    }
+    if !lead_addr_allowed(&addr, &lead_addresses(shared_json)) {
+        write_json_response(stream, "403 Forbidden", json!({"error": "addr is not a lead"}).to_string());
+        return;
+    }
+    // hc send는 사람의 미완성 초록을 기다릴 수 있다(draft_wait 기본 60s). 15초 넘게 막히면 보류로 알린다.
+    match run_capture(LEAD_HC_BIN, &["send", &addr, &text, "--json"], 15_000) {
+        Ok((true, out)) => write_json_response(stream, "200 OK", json!({"ok": true, "addr": addr, "result": out.trim()}).to_string()),
+        Ok((false, out)) => write_json_response(stream, "200 OK", json!({"ok": false, "addr": addr, "error": out.trim()}).to_string()),
+        Err(e) if e.starts_with("timeout") => write_json_response(stream, "200 OK", json!({"ok": false, "addr": addr, "error": "리드 터미널이 입력 중(초안)이라 15초 안에 전송하지 못했습니다. 잠시 후 다시 보내세요."}).to_string()),
+        Err(e) => write_json_response(stream, "502 Bad Gateway", json!({"ok": false, "error": e}).to_string()),
+    }
+}
+
+fn handle_lead_attach(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &HttpRequest, port: u16, shared_json: &Arc<Mutex<String>>) {
+    if !is_local_write(req, port) {
+        write_json_response(stream, "403 Forbidden", json!({"error": "local request required"}).to_string());
+        return;
+    }
+    let (Some(addr), Some(name)) = (query_param(req.query.as_deref(), "addr"), query_param(req.query.as_deref(), "name").and_then(|n| sanitize_attach_name(&n))) else {
+        write_json_response(stream, "400 Bad Request", json!({"error": "addr and name query params required"}).to_string());
+        return;
+    };
+    if !lead_addr_allowed(&addr, &lead_addresses(shared_json)) {
+        write_json_response(stream, "403 Forbidden", json!({"error": "addr is not a lead"}).to_string());
+        return;
+    }
+    let Some(bytes) = read_body_bytes(reader, req, MAX_LEAD_ATTACH) else {
+        write_json_response(stream, "400 Bad Request", json!({"error": format!("body required, up to {MAX_LEAD_ATTACH} bytes")}).to_string());
+        return;
+    };
+    // 임시 파일 → hc put(터미널 옆 herdr 상태 디렉터리에 착륙) → 임시 파일 삭제.
+    let tmp_dir = std::env::temp_dir().join(format!("dgate-attach-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    let tmp = tmp_dir.join(&name);
+    let prep = std::fs::create_dir_all(&tmp_dir).and_then(|_| std::fs::write(&tmp, &bytes)).map_err(|e| e.to_string());
+    let outcome = match prep {
+        Err(e) => Err(e),
+        Ok(()) => {
+            let tmp_s = tmp.to_string_lossy().into_owned();
+            let r = run_capture(LEAD_HC_BIN, &["put", &addr, &tmp_s, "--json"], 20_000);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            r
+        }
+    };
+    match outcome {
+        Ok((true, out)) => {
+            let parsed: Result<Value, _> = serde_json::from_str(&out);
+            let path = parsed.ok().and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string));
+            write_json_response(stream, "200 OK", json!({"ok": true, "addr": addr, "name": name, "bytes": bytes.len(), "path": path, "result": out.trim()}).to_string());
+        }
+        Ok((false, out)) => write_json_response(stream, "200 OK", json!({"ok": false, "error": out.trim()}).to_string()),
+        Err(e) => write_json_response(stream, "502 Bad Gateway", json!({"ok": false, "error": e}).to_string()),
+    }
+}
+
 /// 쓰기 요청의 CSRF 방어 — JSON 본문(폼으로는 보낼 수 없음) + localhost Host + (있으면) 같은 오리진.
 fn is_local_json_write(req: &HttpRequest, port: u16) -> bool {
-    let ct_json = req.header("Content-Type").map(|v| v.to_ascii_lowercase().starts_with("application/json")).unwrap_or(false);
+    req.header("Content-Type").map(|v| v.to_ascii_lowercase().starts_with("application/json")).unwrap_or(false)
+        && is_local_write(req, port)
+}
+
+/// 쓰기 요청의 2차 방어 — localhost Host + (있으면) 같은 오리진. Content-Type은 보지 않는다(첨부는 바이너리).
+fn is_local_write(req: &HttpRequest, port: u16) -> bool {
     let host_ok = req
         .header("Host")
         .map(|h| {
@@ -1117,7 +1305,7 @@ fn is_local_json_write(req: &HttpRequest, port: u16) -> bool {
             o == "null" || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")
         })
         .unwrap_or(true);
-    ct_json && host_ok && origin_ok
+    host_ok && origin_ok
 }
 
 /// `%XX` 및 `+` 를 디코드한다(경로에 공백·한글이 들어와도 안전).
@@ -1229,8 +1417,21 @@ fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms
         write_json_response(&mut stream, status, body);
         return;
     }
+    if req.method == "POST" && path == "/api/lead/send" {
+        handle_lead_send(&mut stream, &mut reader, &req, port, &shared_json);
+        return;
+    }
+    if req.method == "POST" && path == "/api/lead/attach" {
+        handle_lead_attach(&mut stream, &mut reader, &req, port, &shared_json);
+        return;
+    }
     if req.method == "POST" {
         write_json_response(&mut stream, "404 Not Found", json!({"error": "unknown POST endpoint"}).to_string());
+        return;
+    }
+
+    if req.method == "GET" && path == "/api/lead/screen" {
+        handle_lead_screen(&mut stream, &req, &shared_json);
         return;
     }
 
