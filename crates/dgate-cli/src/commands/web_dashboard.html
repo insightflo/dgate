@@ -805,6 +805,36 @@
     .workers-grid { grid-template-columns: 1fr; }
     .brand-sub { display: none; }
   }
+  .mobile-tabs { display: none; }
+  @media (max-width: 940px) {
+    /* 모바일: 하단 탭 바로 할 일 / 흐름 / 인스펙터 / 채팅을 나눈다. 채팅(리드 콘솔)은 인스펙터 독에서 빼(JS가 .main 아래로 옮김) 한 탭 전체를 쓴다. */
+    .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+    /* 헤더 내용이 뷰포트보다 넓으면 그리드 열이 늘어나 본문도 잘린다 — 헤더는 줄바꿈, 열은 고정. */
+    .topchrome { height: auto; min-height: 92px; flex-wrap: wrap; row-gap: 8px; overflow: hidden; }
+    .topchrome > * { min-width: 0; }
+    .top-row { grid-template-columns: 1fr; gap: 10px; }
+    .main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); min-width: 0; overflow: hidden; }
+    .todo-pane, .stage-wrap, .inspector { display: none; }
+    .todo-pane { max-height: none; border: 0; box-shadow: none; }
+    .inspector { border-left: 0; box-shadow: none; }
+    body.mtab-todo .todo-pane { display: block; }
+    body.mtab-stage .stage-wrap { display: block; }
+    body.mtab-inspector .inspector { display: flex; }
+    .main > .lc-resizer { display: none; }
+    .main > .lead-console { display: none; height: 100%; min-height: 0; border: 0; }
+    body.mtab-chat .main > .lead-console { display: flex; }
+    .main > .lead-console.collapsed .lc-out { display: flex; }
+    .main > .lead-console.collapsed .lc-composer { display: block; }
+    .main > .lead-console .lc-out { font-size: 12px; }
+    .main > .lead-console .lc-composer textarea { font-size: 16px; }
+    .main > .lead-console .lc-legend { display: none; }
+    .mobile-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--border); background: rgba(11,15,24,.98); padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
+    .mobile-tab { background: transparent; border: 0; color: var(--muted); font: 700 11px/1 var(--mono); padding: 10px 0 9px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+    .mobile-tab .mi { font-size: 16px; line-height: 1; }
+    .mobile-tab.on { color: var(--teal); }
+    body.mode-factory .mobile-tabs { background: #ffffff; }
+    body.mode-factory .mobile-tab.on { color: #0f766e; }
+  }
 </style>
 </head>
 <body class="mode-topology">
@@ -1084,6 +1114,12 @@
       </section>
     </aside>
   </div>
+  <nav class="mobile-tabs" id="mobileTabs" aria-label="모바일 탭">
+    <button type="button" class="mobile-tab" data-mtab="todo"><span class="mi">☰</span>할 일</button>
+    <button type="button" class="mobile-tab" data-mtab="stage"><span class="mi">⛓</span>흐름</button>
+    <button type="button" class="mobile-tab" data-mtab="inspector"><span class="mi">▣</span>인스펙터</button>
+    <button type="button" class="mobile-tab" data-mtab="chat"><span class="mi">✎</span>채팅</button>
+  </nav>
 </div>
 
 <script>
@@ -1439,9 +1475,40 @@
   function selectNode(id) {
     selectedId = id;
     activeTab = 'detail';
+    // 모바일은 화면이 탭으로 나뉘어 있어 카드를 탭하면 상세(리드면 채팅) 탭으로 넘어간다.
+    if (isMobile() && mobileTab !== (id === 'lead' ? 'chat' : 'inspector')) setMobileTab(id === 'lead' ? 'chat' : 'inspector');
     syncTabs();
     render();
   }
+  // 모바일 레이아웃 — 하단 탭(할 일/흐름/인스펙터/채팅). 리드 콘솔은 인스펙터 독에서 .main 바로 아래로 옮겨
+  // 한 탭 전체를 쓰게 하고, 데스크톱 폭으로 돌아오면 원래 자리(인스펙터 끝)로 되돌린다. 마지막 탭은 브라우저에 저장.
+  const MQ_MOBILE = window.matchMedia('(max-width: 940px)');
+  let mobileTab = readWirePref('dgate.mobile.tab', 'todo', ['todo', 'stage', 'inspector', 'chat']);
+  const isMobile = () => MQ_MOBILE.matches;
+  function setMobileTab(t) {
+    mobileTab = t;
+    writeWirePref('dgate.mobile.tab', t);
+    syncMobileLayout();
+  }
+  function syncMobileLayout() {
+    const el = $('leadConsole'), rz = $('lcResizer');
+    const main = document.querySelector('.main'), insp = document.querySelector('.inspector');
+    if (!el || !rz || !main || !insp) return;
+    document.body.classList.remove('mtab-todo', 'mtab-stage', 'mtab-inspector', 'mtab-chat');
+    if (isMobile()) {
+      if (el.parentElement !== main) { main.appendChild(rz); main.appendChild(el); }
+      document.body.classList.add('mtab-' + mobileTab);
+    } else if (el.parentElement !== insp) {
+      insp.appendChild(rz); insp.appendChild(el);
+    }
+    document.querySelectorAll('[data-mtab]').forEach(b => b.classList.toggle('on', b.getAttribute('data-mtab') === mobileTab));
+    syncLeadConsole();
+  }
+  document.addEventListener('click', e => {
+    const b = e.target.closest('[data-mtab]');
+    if (b) setMobileTab(b.getAttribute('data-mtab'));
+  });
+  MQ_MOBILE.addEventListener('change', syncMobileLayout);
 
   syncViewChrome();
   syncTabs();
@@ -2090,15 +2157,15 @@
   // 리드 콘솔 — Lead 카드를 고르면 인스펙터 하단에 돈다. 출력은 2초마다 `hc read`, 전송은 `hc send`,
   // 첨부는 `hc put`(herdr 상태 디렉터리에 착륙 → 경로를 메시지 끝에 붙인다). 서버는 리드 주소만 받는다.
   const lc = { attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: [], fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || 10.5)) };
-  function leadConsoleVisible() { return Boolean(latest && latest.lead && selectedId === 'lead'); }
+  function leadConsoleVisible() { return Boolean(latest && latest.lead) && (isMobile() ? mobileTab === 'chat' : selectedId === 'lead'); }
   function syncLeadConsole() {
     const el = $('leadConsole');
     if (!el) return;
     const show = leadConsoleVisible();
     el.hidden = !show;
-    el.classList.toggle('collapsed', lc.collapsed);
+    el.classList.toggle('collapsed', lc.collapsed && !isMobile());
     const rz = $('lcResizer');
-    if (rz) rz.hidden = !show || lc.collapsed;
+    if (rz) rz.hidden = !show || lc.collapsed || isMobile();
     if (!show) {
       if (lc.timer) { clearInterval(lc.timer); lc.timer = null; }
       lc.lastAddr = null;
@@ -2317,7 +2384,7 @@
     initLeadConsoleResizer();
     initLeadFontWheel();
     applyLeadFontSize();
-    syncLeadConsole();
+    syncMobileLayout();
   }
   // 글자 크기(px) — 브라우저에 저장. A−/A+ 버튼과 ⌘/Ctrl+휠(콘솔 위)로 8~18px 사이에서 조절.
   function setLeadFontSize(px) {
