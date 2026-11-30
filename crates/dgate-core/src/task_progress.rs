@@ -222,6 +222,223 @@ pub fn read_repo_task_progress(repo_dir: &Path) -> Option<TaskProgress> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// 사용자 지정 위치(저장소 루트 기준 상대 경로·폴더·글롭)
+// ---------------------------------------------------------------------------
+
+const MAX_WALK_DEPTH: usize = 12;
+const MAX_WALK_ENTRIES: usize = 50_000;
+const MAX_CANDIDATES: usize = 256;
+/// 탐색에서 건너뛰는 디렉터리(의존성·빌드 산출물·git 내부).
+const SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", ".venv"];
+
+/// 위치 규칙 검증. 저장소 루트 기준 상대경로(`..` 금지) 또는 절대경로(다른 폴더의 파일을 직접 가리킴).
+/// 비어 있으면 Err.
+pub fn validate_task_location_spec(spec: &str) -> Result<(), &'static str> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("todo spec must not be empty");
+    }
+    let p = Path::new(spec);
+    if !p.is_absolute() && p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("todo spec must not contain '..'");
+    }
+    Ok(())
+}
+
+/// 글롯 메타문자가 없는 앞쪽 경로 세그먼트까지를 잘라 `(기준 디렉터리, 나머지 패턴)`으로 나눈다.
+/// `/a/b/**/*.md` → (`/a/b`, `**/*.md`). 상수뿐이면 나머지는 빈 문자열(폴더 전체).
+fn split_literal_prefix(spec: &str) -> (PathBuf, String) {
+    let mut base = PathBuf::new();
+    let mut rest: Vec<&str> = Vec::new();
+    let mut in_rest = false;
+    for seg in spec.split('/').filter(|s| !s.is_empty()) {
+        if in_rest || seg.contains('*') || seg.contains('?') {
+            in_rest = true;
+            rest.push(seg);
+        } else if base.as_os_str().is_empty() {
+            base = PathBuf::from(seg);
+            if spec.starts_with('/') {
+                base = Path::new("/").join(seg);
+            }
+        } else {
+            base = base.join(seg);
+        }
+    }
+    (base, rest.join("/"))
+}
+
+/// 한 경로 구성요소 안의 `*`(0개 이상 문자)·`?`(1 문자) 매칭. 글롭 메타문자가 없으면 완전 일치.
+fn segment_match(pat: &str, s: &str) -> bool {
+    let (p, s) = (pat.as_bytes(), s.as_bytes());
+    if !pat.contains('*') && !pat.contains('?') {
+        return pat.as_bytes() == s;
+    }
+    // 반복적 와일드카드 매칭(Backtracking 없이 star 인덱스로 처리).
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut ss) = (usize::MAX, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = pi;
+            ss = si;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            ss += 1;
+            si = ss;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// `/` 구분 글롭 패턴과 상대 경로 매칭. `**`는 0개 이상 디렉터리 단계. `?`는 바이트 단위라
+/// 한글 등 멀티바이트 이름에는 쓰지 않는다(`*`로 충분).
+fn glob_match(pattern: &str, rel: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    fn go(pat: &[&str], segs: &[&str]) -> bool {
+        match pat.split_first() {
+            None => segs.is_empty(),
+            Some((&"**", rest)) => {
+                // `**`는 여기서 끝(모두 일치)하거나 한 단계씩 흡수한다.
+                (0..=segs.len()).any(|k| go(rest, &segs[k..]))
+            }
+            Some((&p, rest)) => match segs.split_first() {
+                Some((&s, srest)) if segment_match(p, s) => go(rest, srest),
+                _ => false,
+            },
+        }
+    }
+    go(&pat, &segs)
+}
+
+/// `base` 아래에서 규칙(`base` 기준)에 걸리는 마크다운 파일을 수정시각 내림차순으로 모은다(읽기전용).
+/// 규칙이 가리키는 것이 파일이면 그 파일 하나, 아니면 글롭/폴더로 재귀 탐색한다.
+fn collect_candidate_files(base: &Path, spec: &str) -> Vec<(SystemTime, PathBuf)> {
+    let direct = base.join(spec);
+    if direct.is_file() {
+        return vec![(direct.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), direct)];
+    }
+    // 폴더면 그 아래 전체(재귀)의 마크다운이 대상이다.
+    let spec = if spec.is_empty() || direct.is_dir() { if spec.is_empty() { "**/*.md".to_string() } else { format!("{spec}/**/*.md") } } else { spec.to_string() };
+    // 패턴 앞쪽의 상수 구성요소(`artifacts/**/*.md`의 `artifacts`)는 곧바로 내려간다 —
+    // 큰 저장소에서 무관한 폴더(보고서 덤프 등)까지 훑다가 탐색 상한에 걸리는 일을 막는다.
+    let mut start = base.to_path_buf();
+    for seg in spec.split('/').filter(|s| !s.is_empty()) {
+        if seg.contains('*') || seg.contains('?') {
+            break;
+        }
+        start = start.join(seg);
+    }
+    if !start.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(start, 0usize)];
+    let mut visited = 0usize;
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        // 이름순 정렬 — 탐색 상한에 걸려도 어떤 폴더를 먼저 보는지 결정적이게.
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_WALK_ENTRIES {
+                break 'walk;
+            }
+            let path = entry.path();
+            let Ok(ftype) = entry.file_type() else { continue };
+            if ftype.is_symlink() {
+                continue;
+            }
+            if ftype.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if SKIP_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if !ftype.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            // 매칭은 base 기준(패턴에는 상수 접두사가 그대로 들어 있다).
+            let Ok(rel) = path.strip_prefix(base) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !glob_match(&spec, &rel) {
+                continue;
+            }
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                out.push((mtime, path));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.truncate(MAX_CANDIDATES);
+    out
+}
+
+/// 사용자가 지정한 위치 규칙으로 할 일을 읽는다 — 엄격 읽기전용, 파일 생성/쓰기 0.
+/// 규칙은 저장소 루트 기준 상대 경로·폴더·글롭(`artifacts/**/*.md`). 걸린 파일 중 수정시각 최신 순으로
+/// 체크박스가 있는(total > 0) 첫 파일. `source_name`은 저장소 루트 기준 상대 경로.
+pub fn read_task_progress_at(repo_dir: &Path, spec: &str) -> Result<Option<TaskProgress>, &'static str> {
+    validate_task_location_spec(spec)?;
+    let spec = spec.trim().replace('\\', "/");
+    // 절대경로면 그 자체가 기준(다른 폴더의 할 일을 이 저장소 블록에 붙인다). 상대경로면 저장소 루트 기준.
+    let (base, pattern) = if Path::new(&spec).is_absolute() {
+        let (base, rest) = split_literal_prefix(&spec);
+        if !base.exists() {
+            return Ok(None);
+        }
+        (base, rest)
+    } else {
+        (repo_dir.to_path_buf(), spec.clone())
+    };
+    Ok(collect_candidate_files(&base, &pattern).into_iter().find_map(|(mtime, path)| {
+        let rel = path.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/");
+        // 상대 규칙이면 저장소 기준 상대경로, 절대 규칙이면 실제 절대경로(기준 폴더 + 나머지)로 표시한다.
+        let label = if Path::new(&spec).is_absolute() {
+            format!("{}/{}", base.display(), rel).replace("//", "/")
+        } else {
+            rel
+        };
+        progress_from_file(&path, &format!("{label} ({})", format_mtime_short(mtime)))
+    }))
+}
+
+fn format_mtime_short(t: SystemTime) -> String {
+    // 날짜만(시각대 미상 — 표시용): 유닉스 초를 YYYY-MM-DD로 환산하는 간단 산술.
+    let secs = t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +566,66 @@ mod tests {
         let long = "가".repeat(MAX_ITEM_TEXT_CHARS + 10);
         assert_eq!(item_text(&long).chars().count(), MAX_ITEM_TEXT_CHARS);
         assert_eq!(item_text("  짧음  "), "짧음");
+    }
+
+    #[test]
+    fn custom_location_spec_validation() {
+        assert!(validate_task_location_spec("docs/todo.md").is_ok());
+        assert!(validate_task_location_spec("artifacts/**/*.md").is_ok());
+        assert!(validate_task_location_spec("  ").is_err());
+        // 절대경로는 허용(다른 폴더의 파일을 직접 가리킨다).
+        assert!(validate_task_location_spec("/abs/other/todo.md").is_ok());
+        assert!(validate_task_location_spec("../other/todo.md").is_err());
+        assert!(validate_task_location_spec("a/../../b.md").is_err());
+    }
+
+    #[test]
+    fn glob_match_handles_double_star_and_wildcards() {
+        assert!(glob_match("artifacts/**/*.md", "artifacts/2026/x/checklist.md"));
+        assert!(glob_match("artifacts/**/*.md", "artifacts/checklist.md"));
+        assert!(!glob_match("artifacts/**/*.md", "docs/checklist.md"));
+        assert!(glob_match("*.md", "TODO.md"));
+        assert!(!glob_match("*.md", "sub/TODO.md"));
+        assert!(glob_match("docs/todo?.md", "docs/todo1.md"));
+        assert!(!glob_match("docs/todo?.md", "docs/todo12.md"));
+        assert!(glob_match("docs", "docs"));
+        assert!(glob_match("docs/", "docs"));
+    }
+
+    #[test]
+    fn custom_location_reads_newest_matching_file() {
+        let repo = TempRepo::new("custom-loc");
+        repo.write("TODO.md", "- [ ] 루트\n");
+        repo.write("artifacts/2026-09-15-publishing/checklist.md", "- [x] p1\n- [ ] p2\n");
+        let newer = repo.write("artifacts/2026-09-21-editor/brief.md", "- [ ] e1\n- [ ] e2\n- [x] e3\n");
+        // 수정시각을 명시적으로 최신으로.
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let _ = fs::File::options().write(true).open(&newer).and_then(|f| f.set_modified(later));
+
+        // 글롭 → 최신 1개(brief.md), source_name은 저장소 기준 상대경로.
+        let p = read_task_progress_at(&repo.0, "artifacts/**/*.md").unwrap().unwrap();
+        assert_eq!((p.done, p.total), (1, 3));
+        assert!(p.source_name.starts_with("artifacts/2026-09-21-editor/brief.md"), "{}", p.source_name);
+        // 폴더 → 재귀 최신 1개.
+        let p = read_task_progress_at(&repo.0, "artifacts").unwrap().unwrap();
+        assert_eq!((p.done, p.total), (1, 3));
+        // 파일 직접 지정.
+        let p = read_task_progress_at(&repo.0, "TODO.md").unwrap().unwrap();
+        assert_eq!((p.done, p.total), (0, 1));
+        // 걸리는 파일이 없거나 체크박스가 없으면 None.
+        assert_eq!(read_task_progress_at(&repo.0, "nope/**/*.md").unwrap(), None);
+        assert!(read_task_progress_at(&repo.0, "../x").is_err());
+        // 절대경로: 저장소 밖 다른 폴더의 파일을 직접 가리킬 수 있다.
+        let outside = TempRepo::new("custom-loc-outside");
+        outside.write("plans/2026-11-29-backlog-todo.md", "- [x] o1\n- [x] o2\n- [ ] o3\n");
+        let abs = outside.0.join("plans").join("*.md");
+        let p = read_task_progress_at(&repo.0, abs.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!((p.done, p.total), (2, 3));
+        assert!(p.source_name.starts_with(abs.parent().unwrap().to_str().unwrap()), "{}", p.source_name);
+        let missing = outside.0.join("nope").join("*.md");
+        assert_eq!(read_task_progress_at(&repo.0, missing.to_str().unwrap()).unwrap(), None);
+        // 읽기전용 — 저장소에 새 파일이 생기지 않는다.
+        assert!(!repo.0.join(".dgate-tmp").exists());
     }
 
     #[test]

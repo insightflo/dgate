@@ -466,7 +466,8 @@ const WORKTREE_MARKER: &str = "/.herdr/worktrees/";
 
 /// cwd → 레포 표시명. 빈 값은 'unknown'.
 /// `/a/b/my-repo/.herdr/worktrees/coder1` 처럼 격리 워크트리면 소속 레포명
-/// (`my-repo`)으로 환원하고, 그 외에는 resolve 후 basename.
+/// (`my-repo`)으로 환산하고, 그 외에는 resolve 후 basename. `.herdr/worktrees/`가 아닌 곳에 만든
+/// 연결 git worktree(`../<repo>-worktrees/<name>` 등)도 `.git` 파일이 가리키는 메인 저장소 이름으로 환산한다.
 pub fn extract_repo_tag(cwd: Option<&str>) -> String {
     let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return "unknown".to_string();
@@ -480,6 +481,11 @@ pub fn extract_repo_tag(cwd: Option<&str>) -> String {
         }
     }
     let resolved = resolve_path_best(cwd);
+    if let Some(main) = resolve_linked_worktree_main_repo(&resolved) {
+        if let Some(base) = main.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+            return base.to_string();
+        }
+    }
     let base = resolved
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -556,6 +562,26 @@ fn resolve_linked_worktree_main_repo(path: &Path) -> Option<PathBuf> {
                 ancestor = parent;
             }
             return None;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// 경로가 속한 git 저장소 루트(순수 파일 읽기, git 프로세스 0회). 위로 올라가 처음 만난 `.git`이
+/// 디렉터리면 그 위치(메인 저장소), 파일이면 연결 워크트리이므로 메인 저장소 루트를 돌려준다.
+/// 하위 모듈(`.git` → `<super>/.git/modules/<name>`)은 상위 저장소 루트로 떨어진다. 못 찾으면 None.
+pub fn resolve_repo_root(path: &Path) -> Option<PathBuf> {
+    let mut cur = resolve_path_best(path.to_str()?);
+    for _ in 0..8 {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(cur);
+        }
+        if dot_git.is_file() {
+            return resolve_linked_worktree_main_repo(&cur);
         }
         if !cur.pop() {
             break;
@@ -3315,6 +3341,33 @@ mod tests {
         );
         // 미존재 상대경로도 resolve 폴백으로 basename
         assert_eq!(extract_repo_tag(Some("relative/dir")), "dir");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repo_tag_and_repo_root_resolve_external_linked_worktree_to_main_repo() {
+        let tmp = temp_dir("linked-wt-tag");
+        let main = tmp.join("main-repo");
+        let wt = tmp.join("main-repo-worktrees").join("fix-1");
+        let wt_sub = wt.join("packages").join("app");
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("fix-1")).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git").join("worktrees").join("fix-1").display()),
+        )
+        .unwrap();
+        let main_canon = main.canonicalize().unwrap();
+
+        // 워크트리와 그 하위 디렉터리 cwd 모두 부모 저장소 이름/루트로 환원된다.
+        assert_eq!(extract_repo_tag(Some(wt.to_str().unwrap())), "main-repo");
+        assert_eq!(extract_repo_tag(Some(wt_sub.to_str().unwrap())), "main-repo");
+        assert_eq!(resolve_repo_root(&wt_sub), Some(main_canon.clone()));
+        assert_eq!(resolve_repo_root(&main), Some(main_canon.clone()));
+        // 메인 저장소 자체의 태그는 그대로.
+        assert_eq!(extract_repo_tag(Some(main.to_str().unwrap())), "main-repo");
+        // git 저장소가 아닌 경로는 루트 없음.
+        assert_eq!(resolve_repo_root(&tmp.join("nowhere")), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
