@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -1302,7 +1302,38 @@ fn handle_lead_attach(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>,
     }
 }
 
-/// 쓰기 요청의 CSRF 방어 — JSON 본문(폼으로는 보낼 수 없음) + localhost Host + (있으면) 같은 오리진.
+/// 외부 공개 오리진(`--public-origin`, 예 `https://dg.insightflo.si`) — Cloudflare Tunnel처럼 역방향 프록시로
+/// 들어올 때 Host/Origin이 localhost가 아니다. 이 목록의 Host·Origin은 localhost와 동등하게 쓰기를 허용한다.
+/// JSON 본문 요구는 그대로라 다른 사이트의 폼/단순 요청으로는 보낼 수 없다(프리플라이트에 CORS 응답 없음).
+static PUBLIC_ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
+
+fn normalize_origin(raw: &str) -> Option<String> {
+    let o = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    if o.is_empty() { None } else { Some(o) }
+}
+
+fn set_public_origins(raw: Option<&str>) -> Vec<String> {
+    let list: Vec<String> = raw
+        .map(|r| r.split(',').filter_map(normalize_origin).collect())
+        .unwrap_or_default();
+    // 이미 초기화돼 있으면(테스트 등) 그대로 둔다.
+    let _ = PUBLIC_ORIGINS.set(list.clone());
+    PUBLIC_ORIGINS.get().cloned().unwrap_or_default()
+}
+
+fn public_origin_matcher(value: &str, port: u16) -> bool {
+    let v = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    PUBLIC_ORIGINS.get().is_some_and(|list| {
+        list.iter().any(|o| {
+            // Origin은 전체 비교, Host는 스킴 떼고 비교(포트가 생략된 Host도 인정).
+            o == &v
+                || o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")) == Some(v.as_str())
+                || o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")).is_some_and(|h| v == format!("{h}:{port}"))
+        })
+    })
+}
+
+/// 쓰기 요청의 CSRF 방어 — JSON 본문(폼으로는 보낼 수 없음) + localhost/공개 오리진 Host + (있으면) 같은 오리진.
 fn is_local_json_write(req: &HttpRequest, port: u16) -> bool {
     req.header("Content-Type").map(|v| v.to_ascii_lowercase().starts_with("application/json")).unwrap_or(false)
         && is_local_write(req, port)
@@ -1315,6 +1346,7 @@ fn is_local_write(req: &HttpRequest, port: u16) -> bool {
         .map(|h| {
             let h = h.to_ascii_lowercase();
             h == "127.0.0.1" || h == "localhost" || h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+                || public_origin_matcher(&h, port)
         })
         .unwrap_or(false);
     let origin_ok = req
@@ -1322,6 +1354,7 @@ fn is_local_write(req: &HttpRequest, port: u16) -> bool {
         .map(|o| {
             let o = o.to_ascii_lowercase();
             o == "null" || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")
+                || public_origin_matcher(&o, port)
         })
         .unwrap_or(true);
     host_ok && origin_ok
@@ -1553,6 +1586,11 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let repo_dir = repo_filter
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // 외부 공개 오리진(쉼표 구분). Cloudflare Tunnel 뒤에서 쓰기(리드 전송·첨부·할 일 편집)를 허용하려면 필수.
+    let public_origins = set_public_origins(optional_flag(args, "public-origin").as_deref());
+    if !public_origins.is_empty() {
+        println!("[dg serve] public origins allowed for writes: {}", public_origins.join(", "));
+    }
     let db_path = db_flag(args);
 
     let addr = format!("127.0.0.1:{port}");
@@ -1906,6 +1944,15 @@ mod tests {
         assert!(!is_local_json_write(&mk(Some("application/json"), Some("127.0.0.1:4747"), Some("http://evil.example")), 4747));
         assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example:4747"), None), 4747));
         assert!(!is_local_json_write(&mk(None, Some("127.0.0.1:4747"), None), 4747));
+        // 공개 오리진이 지정돼 있으면 그 Host+Origin의 JSON 쓰기도 허용, 다른 Host는 여전히 거부.
+        let _ = PUBLIC_ORIGINS.get_or_init(|| vec!["https://dg.insightflo.si".to_string(), "https://x.example:8443".to_string()]);
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("https://dg.insightflo.si")), 4747));
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("x.example:8443"), Some("https://x.example:8443")), 4747));
+        // 로컬 오리진은 종전대로 신뢰(같은 대시보드의 localhost 탭) — 공개 Host로도 허용.
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("http://127.0.0.1:4747")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("https://evil.example")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example"), Some("https://dg.insightflo.si")), 4747));
+        assert!(!is_local_json_write(&mk(Some("text/plain"), Some("dg.insightflo.si"), Some("https://dg.insightflo.si")), 4747));
     }
 
     #[test]
