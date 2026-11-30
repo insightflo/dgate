@@ -2064,6 +2064,67 @@ fn ps_row_has_excluded_pid_or_ancestor(
     false
 }
 
+/// `ps eww -o command=` 한 줄(커맨드 뒤에 `KEY=VALUE` 환경변수가 이어짐)에서 독립 OS 프로세스의
+/// 소속·작업 폴더를 복원한다. 에이전트가 nohup으로 직접 띄워 ppid=1이 된 고아 프로세스도 환경에는
+/// 띄운 터미널(`HC_TERMINAL_ID`)과 cwd(`PWD`)가 남아 있다. `--prompt-file <path>`면 파일명을
+/// 워커 이름으로 쓰고(`devin-22938` 대신 `devin-pr-sublead-p09-r`) 이름으로 슬롯을 추정한다.
+/// 무엇이라도 채웠으면 true.
+pub fn enrich_standalone_worker_from_ps_env(worker: &mut LiveWorkerInfo, ps_env_command: &str) -> bool {
+    let mut changed = false;
+    for tok in ps_env_command.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("HC_TERMINAL_ID=") {
+            if !v.is_empty() && worker.owner_address.as_deref() != Some(v) {
+                worker.owner_address = Some(v.to_string());
+                changed = true;
+            }
+        } else if let Some(v) = tok.strip_prefix("PWD=") {
+            if !v.is_empty() && worker.cwd.as_deref() != Some(v) {
+                worker.repo_tag = extract_repo_tag(Some(v));
+                worker.cwd = Some(v.to_string());
+                changed = true;
+            }
+        }
+    }
+    let tokens = split_tokens(ps_env_command);
+    if let Some(stem) = tokens
+        .iter()
+        .position(|t| t == "--prompt-file")
+        .and_then(|i| tokens.get(i + 1))
+        .and_then(|p| Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+    {
+        let lower = stem.to_lowercase();
+        let slot = if lower.contains("sublead") {
+            LiveWorkerSlot::Sublead
+        } else if lower.starts_with("advisor") {
+            LiveWorkerSlot::Advisor
+        } else {
+            LiveWorkerSlot::infer_from_name(stem)
+                .filter(|s| *s != LiveWorkerSlot::Lead)
+                .unwrap_or(LiveWorkerSlot::Coder)
+        };
+        // 프롬프트 파일명이 이미 CLI 접두(`devin-…`)를 담고 있으면 그대로 쓴다.
+        let name = if stem.eq_ignore_ascii_case(&worker.cli) || stem.to_lowercase().starts_with(&format!("{}-", worker.cli.to_lowercase())) {
+            stem.to_string()
+        } else {
+            format!("{}-{}", worker.cli, stem)
+        };
+        if worker.name != name || worker.slot != slot {
+            worker.name = name;
+            worker.slot = slot;
+            changed = true;
+        }
+    }
+    if let Some(owner) = worker.owner_address.clone() {
+        let activity = format!("OS 프로세스 실행 중 · 상위 {owner}");
+        if worker.activity != activity {
+            worker.activity = activity;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// raw `ps` 행에서 `hc`/`dg wrap`에 속하지 않은 독립 AI CLI 프로세스를 찾는다.
 /// raw `ps` 행은 cwd를 싣지 않으므로 repo 스코프 판정은 호출자 책임이다.
 pub fn find_standalone_ai_processes(
@@ -3002,7 +3063,19 @@ impl LiveSyncSnapshotter {
                 if self.repo_filter_dir.is_none() {
                     let mut excluded_pids: HashSet<u64> = pid_owner.keys().copied().collect();
                     excluded_pids.extend(procs.iter().map(|p| p.wrap_pid));
-                    workers.extend(find_standalone_ai_processes(&rows, &excluded_pids));
+                    // 3.5b) 독립 OS 프로세스는 `ps` 행에 cwd·소속이 없으니 환경변수(`ps eww`)로 복원한다.
+                    //      고아(nohup, ppid=1)도 환경에 띄운 터미널·PWD가 남아 있다. 프로세스 수가 적어 틱마다 조회한다.
+                    let mut standalone = find_standalone_ai_processes(&rows, &excluded_pids);
+                    for w in standalone.iter_mut() {
+                        let Some(pid) = w.address.strip_prefix("os:") else { continue };
+                        if let Ok(env_out) =
+                            self.runner
+                                .exec("ps", &["eww", "-o", "command=", "-p", pid], HC_LS_TIMEOUT_MS)
+                        {
+                            enrich_standalone_worker_from_ps_env(w, &env_out);
+                        }
+                    }
+                    workers.extend(standalone);
                 }
             }
             // 3.6) `herdr agent list --json` 어댑터 — 상주 AI 좌석 병합(fail-open: 미설치·오류 시 무시).
@@ -3656,6 +3729,52 @@ mod tests {
         );
         assert_eq!(p2[0].effort.as_deref(), Some("medium"));
         assert_eq!(p2[0].project.as_deref(), Some("engine-rust-phase1-explore"));
+    }
+
+    #[test]
+    fn standalone_worker_env_restores_owner_cwd_name_and_slot() {
+        let ps = "22938     1 devin --model swe-2-1-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt\n";
+        let mut w = find_standalone_ai_processes(&parse_ps_rows(ps), &HashSet::new())
+            .into_iter()
+            .next()
+            .expect("standalone worker");
+        assert_eq!(w.name, "devin-22938");
+        assert!(w.owner_address.is_none());
+
+        // `ps eww` — 커맨드 뒤에 환경변수. nohup 고아도 띄운 터미널·PWD가 남아 있다.
+        // PWD는 연결 워크트리(임시 생성)라 저장소 이름으로 환원된다.
+        let tmp = temp_dir("standalone-env-wt");
+        let main = tmp.join("paperwork-runtime");
+        let wt = tmp.join("paperwork-runtime-worktrees").join("fix-p08-phase");
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("fix-p08-phase")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git").join("worktrees").join("fix-p08-phase").display()),
+        )
+        .unwrap();
+        let env = format!(
+            "devin --model swe-2-1-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt HC_SCOPE=12680617504765-f56fcd72f981a0248d30fa462fbfbd6c HC_TERMINAL_ID=t5xj HERDR_FORK_ID=fk_2913e5b1e2ba PWD={} SHLVL=0 TERM=xterm-256color\n",
+            wt.display()
+        );
+        assert!(enrich_standalone_worker_from_ps_env(&mut w, &env));
+        assert_eq!(w.owner_address.as_deref(), Some("t5xj"));
+        assert_eq!(w.repo_tag, "paperwork-runtime");
+        assert_eq!(w.name, "devin-pr-sublead-p09-r");
+        assert_eq!(w.slot, LiveWorkerSlot::Sublead);
+        assert_eq!(w.activity, "OS 프로세스 실행 중 · 상위 t5xj");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // advisor 프롬프트 → Advisor 슬롯. 환경이 없으면 그대로.
+        let ps2 = "1     1 devin --print --prompt-file /tmp/prompts/advisor-g3-pr1144.txt\n";
+        let mut a = find_standalone_ai_processes(&parse_ps_rows(ps2), &HashSet::new())
+            .into_iter()
+            .next()
+            .expect("standalone worker");
+        enrich_standalone_worker_from_ps_env(&mut a, "devin --print --prompt-file /tmp/prompts/advisor-g3-pr1144.txt");
+        assert_eq!(a.slot, LiveWorkerSlot::Advisor);
+        assert_eq!(a.name, "devin-advisor-g3-pr1144");
+        assert!(a.owner_address.is_none());
     }
 
     #[test]
