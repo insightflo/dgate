@@ -391,6 +391,50 @@
   .pulse-pill.idle .pulse-dot { background: var(--muted); box-shadow: none; animation: none; }
   @keyframes pulse { 50% { opacity: .35; transform: scale(.78); } }
   .insp-body { min-height: 0; flex: 1; overflow-y: auto; padding: 14px; }
+  /* 리드 콘솔 — Lead 선택 시 인스펙터 하단에 독. 출력(hc read) + 입력(hc send) + 첨부(hc put). */
+  .lead-console { flex: 0 0 auto; display: flex; flex-direction: column; height: var(--lc-h, 46%); min-height: 230px; border-top: 1px solid var(--line); background: rgba(11,15,24,.6); }
+  .lead-console.collapsed { height: auto !important; min-height: 0; }
+  /* 인스펙터 본문(구성 요소 탐색) ↔ 리드 콘솔 가로 디바이더 — 드래그로 위/아래 영역 너비(높이) 조절 */
+  .lc-resizer { flex: 0 0 6px; position: relative; cursor: row-resize; background: transparent; touch-action: none; }
+  .lc-resizer::before { content: ""; position: absolute; left: 10px; right: 10px; top: 2px; height: 2px; border-radius: 1px; background: var(--line); transition: background .15s; }
+  .lc-resizer:hover::before, .lc-resizer.dragging::before { background: var(--cyan); }
+  .inspector.lc-dragging { user-select: none; cursor: row-resize; }
+  .lead-console.collapsed .lc-out, .lead-console.collapsed .lc-attach, .lead-console.collapsed .lc-composer { display: none; }
+  .lc-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); }
+  .lc-title { color: var(--text); text-transform: uppercase; }
+  .lc-status { margin-left: auto; color: var(--soft); font-weight: 600; letter-spacing: 0; }
+  .lc-actions { display: flex; gap: 4px; }
+  .lc-out { flex: 1 1 0; min-height: 0; margin: 0; padding: 8px 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10.5px; line-height: 1.45; color: var(--text); }
+  .lc-attach { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px; }
+  .lc-attach:empty { display: none; }
+  .lc-chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); border-radius: 7px; padding: 2px 4px 2px 7px; font-size: 10px; color: var(--text); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lc-chip img { width: 22px; height: 22px; object-fit: cover; border-radius: 4px; flex: 0 0 auto; }
+  .lc-chip.error { color: #f87171; border-color: rgba(248,113,113,.4); }
+  .lc-chip button { background: transparent; border: 0; color: var(--muted); cursor: pointer; font-size: 12px; padding: 0 2px; }
+  .lc-composer { padding: 6px 12px 10px; }
+  .lc-composer textarea { width: 100%; resize: vertical; min-height: 54px; max-height: 180px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.04); color: var(--text); font: inherit; font-size: 11.5px; line-height: 1.4; padding: 7px 9px; box-sizing: border-box; }
+  .lc-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .lc-pick { display: inline-flex; cursor: pointer; }
+  .lc-hint { flex: 1; color: var(--muted); font-size: 10px; }
+  .lc-send { border: 1px solid rgba(45,212,191,.45); background: rgba(45,212,191,.14); color: var(--teal); border-radius: 7px; padding: 4px 12px; font-size: 11px; font-weight: 800; cursor: pointer; font-family: inherit; }
+  .lc-send:disabled { opacity: .5; cursor: default; }
+  body.mode-factory .lead-console { background: #ffffff; }
+  .lc-out .lc-l { display: inline-block; width: 100%; padding: 0 6px; border-left: 2px solid transparent; }
+  .lc-out .lc-alt { background: rgba(148,163,184,.055); }
+  .lc-out .lc-head { border-left-color: var(--amber); color: #e2e8f0; }
+  .lc-out .lc-mine { background: rgba(45,212,191,.11); border-left-color: var(--teal); color: #ccfbf1; }
+  .lc-out .lc-rule { color: rgba(148,163,184,.35); }
+  .lc-out .lc-dim { color: var(--muted); }
+  .lc-out .lc-code { font-family: var(--mono); color: #fbbf24; }
+  .lc-out .lc-b { color: var(--teal); font-weight: 800; }
+  .lc-out .lc-link { color: #7dd3fc; }
+  body.mode-factory .lc-out .lc-alt { background: #f1f5f9; }
+  body.mode-factory .lc-out .lc-head { border-left-color: #f59e0b; color: #0f172a; }
+  body.mode-factory .lc-out .lc-mine { background: #ccfbf1; color: #134e4a; }
+  body.mode-factory .lc-out .lc-code { color: #b45309; }
+  body.mode-factory .lc-out .lc-b { color: #0f766e; }
+  body.mode-factory .lc-out .lc-link { color: #0369a1; }
+  body.mode-factory .lc-composer textarea { background: #f8fafc; color: #0f172a; border-color: #d5dee9; }
   .section-title { color: var(--muted); font-size: 10px; font-weight: 850; letter-spacing: 1.05px; text-transform: uppercase; margin-bottom: 8px; }
   .chip-grid { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
   .node-chip {
@@ -990,6 +1034,27 @@
           <div class="empty-detail">좌측 흐름도 또는 위 칩에서 노드를 선택하면<br/>실시간 PID · 모델 · 활동 상세를 표시합니다.</div>
         </section>
       </div>
+      <div class="lc-resizer" id="lcResizer" role="separator" aria-orientation="horizontal" title="드래그로 채팅 영역 높이 조절 · 더블클릭으로 기본" hidden></div>
+      <section class="lead-console" id="leadConsole" hidden aria-label="리드 콘솔">
+        <div class="lc-head">
+          <span class="lc-title">리드 콘솔 · <span id="lcWho">—</span></span>
+          <span class="lc-status" id="lcStatus">출력 불러오는 중…</span>
+          <span class="lc-actions">
+            <button class="task-btn" type="button" data-lc-act="refresh" title="지금 다시 읽기">↻</button>
+            <button class="task-btn" type="button" data-lc-act="toggle" id="lcToggle" title="접기/펼치기">▾</button>
+          </span>
+        </div>
+        <pre class="lc-out" id="lcOut" aria-live="polite"></pre>
+        <div class="lc-attach" id="lcAttach"></div>
+        <div class="lc-composer">
+          <textarea id="lcText" rows="3" placeholder="리드에게 지시… (⌘/Ctrl+Enter 전송 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
+          <div class="lc-bar">
+            <label class="task-btn lc-pick" title="파일·이미지 첨부">📎<input type="file" id="lcFile" multiple hidden></label>
+            <span class="lc-hint" id="lcHint"></span>
+            <button class="lc-send" type="button" data-lc-act="send" id="lcSend">전송</button>
+          </div>
+        </div>
+      </section>
     </aside>
   </div>
 </div>
@@ -1384,6 +1449,7 @@
     renderNavigator(workers);
     renderTodoPane();
     renderInspector();
+    syncLeadConsole();
     requestAnimationFrame(() => drawWires());
   }
 
@@ -1985,6 +2051,202 @@
     if (activeTab === 'connectors') return renderConnectorStudio(target);
     return renderDetailTab(target);
   }
+
+  // 리드 콘솔 — Lead 카드를 고르면 인스펙터 하단에 돈다. 출력은 2초마다 `hc read`, 전송은 `hc send`,
+  // 첨부는 `hc put`(herdr 상태 디렉터리에 착륙 → 경로를 메시지 끝에 붙인다). 서버는 리드 주소만 받는다.
+  const lc = { attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: [] };
+  function leadConsoleVisible() { return Boolean(latest && latest.lead && selectedId === 'lead'); }
+  function syncLeadConsole() {
+    const el = $('leadConsole');
+    if (!el) return;
+    const show = leadConsoleVisible();
+    el.hidden = !show;
+    el.classList.toggle('collapsed', lc.collapsed);
+    const rz = $('lcResizer');
+    if (rz) rz.hidden = !show || lc.collapsed;
+    if (!show) {
+      if (lc.timer) { clearInterval(lc.timer); lc.timer = null; }
+      lc.lastAddr = null;
+      return;
+    }
+    const addr = latest.lead.address;
+    if (addr !== lc.lastAddr) {
+      lc.lastAddr = addr;
+      $('lcOut').textContent = '';
+      $('lcStatus').textContent = '출력 불러오는 중…';
+      fetchLeadScreen();
+    }
+    $('lcWho').textContent = `${addr} · ${latest.lead.cli || ''}`;
+    if (!lc.timer) lc.timer = setInterval(fetchLeadScreen, 2000);
+  }
+  async function fetchLeadScreen() {
+    if (!leadConsoleVisible() || lc.busy) return;
+    const addr = latest.lead.address;
+    try {
+      const r = await fetch('/api/lead/screen?addr=' + encodeURIComponent(addr) + '&lines=300');
+      const d = await r.json();
+      if (addr !== lc.lastAddr) return;
+      if (d.error) { $('lcStatus').textContent = '읽기 실패: ' + d.error; return; }
+      const out = $('lcOut');
+      const stick = out.scrollTop + out.clientHeight >= out.scrollHeight - 24;
+      out.innerHTML = renderLeadOut(d.text || '');
+      $('lcStatus').textContent = (d.complete ? '' : '출력 잘림 · ') + `${String(d.text || '').split('\n').length}줄`;
+      if (stick) out.scrollTop = out.scrollHeight;
+    } catch (_) {
+      $('lcStatus').textContent = '연결 끊김';
+    }
+  }
+  // 출력 색 구분 — hc read는 ANSI가 벗겨진 텍스트라 줄 패턴으로 나눈다. 빈 줄 사이 블록마다 교차 배경,
+  // 불릿/제목 줄은 왼쪽 테두리, 구분선·바로가기 줄은 흐리게, 코드·굵게·링크는 각각 색, 내가 보낸 줄은 청록 강조.
+  function renderLeadOut(text) {
+    const lines = String(text || '').split('\n');
+    let block = 0;
+    let prevBlank = true;
+    return lines.map(raw => {
+      const line = raw.replace(/\s+$/, '');
+      if (!line.trim()) { prevBlank = true; return '\n'; }
+      if (prevBlank) block++;
+      prevBlank = false;
+      const t = line.trimStart();
+      let inner = esc(line)
+        .replace(/(https?:\/\/[^\s)\]]+|PR #\d+|#\d{3,}|~?\/[\w./-]+\/[\w.-]+)/g, '<span class="lc-link">$1</span>')
+        .replace(/`([^`]+)`/g, '<span class="lc-code">$1</span>')
+        .replace(/\*\*([^*]+)\*\*/g, '<span class="lc-b">$1</span>');
+      if (/^[-─━═=]{6,}$/.test(t)) return `<span class="lc-rule">${inner}</span>\n`;
+      if (/^\? for shortcuts/.test(t) || /^(auto|manual)\b.*·/.test(t) || /^(claude|pi|agy|codex|gemini|gpt|glm|devin)\b[\w. /-]*·/i.test(t)) return `<span class="lc-dim">${inner}</span>\n`;
+      let cls = 'lc-l';
+      if (lc.sent.includes(t)) cls += ' lc-mine';
+      else if (/^#{1,4}\s/.test(t) || /^(\d+[.)]|[-*•])\s/.test(t) || /^[✅🔄⬜❯]/.test(t)) cls += ' lc-head';
+      else if (block % 2 === 0) cls += ' lc-alt';
+      return `<span class="${cls}">${inner}</span>\n`;
+    }).join('');
+  }
+  function renderLeadAttachments() {
+    $('lcAttach').innerHTML = lc.attachments.map((a, i) =>
+      `<span class="lc-chip${a.error ? ' error' : ''}" title="${esc(a.name)}">${a.preview ? `<img src="${a.preview}" alt="">` : ''}${esc(a.name)}${a.error ? ' · ' + esc(a.error) : ''}<button type="button" data-lc-del="${i}" aria-label="첨부 제거">×</button></span>`
+    ).join('');
+  }
+  function addLeadAttachments(files) {
+    Array.from(files || []).forEach(f => {
+      const a = { file: f, name: f.name || 'attachment', error: null, preview: null };
+      if (f.size > 10 * 1024 * 1024) a.error = '10MB 초과';
+      else if (f.type.startsWith('image/')) a.preview = URL.createObjectURL(f);
+      lc.attachments.push(a);
+    });
+    renderLeadAttachments();
+  }
+  async function sendLeadMessage() {
+    if (lc.busy || !leadConsoleVisible()) return;
+    const addr = latest.lead.address;
+    const text = $('lcText').value.trim();
+    const files = lc.attachments.filter(a => a.file && !a.error);
+    if (!text && files.length === 0) return;
+    lc.busy = true;
+    $('lcSend').disabled = true;
+    const hint = $('lcHint');
+    try {
+      const paths = [];
+      for (const a of files) {
+        hint.textContent = `첨부 올리는 중… (${paths.length + 1}/${files.length})`;
+        const r = await fetch('/api/lead/attach?addr=' + encodeURIComponent(addr) + '&name=' + encodeURIComponent(a.name), { method: 'POST', body: a.file });
+        const d = await r.json();
+        if (!d.ok || !d.path) { hint.textContent = '첨부 실패: ' + (d.error || '알 수 없음'); return; }
+        paths.push(d.path);
+      }
+      hint.textContent = '전송 중…';
+      const msg = (text ? text + '\n' : '') + (paths.length ? '첨부: ' + paths.join(', ') : '');
+      const r = await fetch('/api/lead/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addr, text: msg }) });
+      const d = await r.json();
+      if (!d.ok) { hint.textContent = '전송 안 됨: ' + (d.error || ''); return; }
+      $('lcText').value = '';
+      lc.sent = [...lc.sent, ...msg.split('\n').map(s => s.trim()).filter(Boolean)].slice(-30);
+      lc.attachments.forEach(a => a.preview && URL.revokeObjectURL(a.preview));
+      lc.attachments = [];
+      renderLeadAttachments();
+      hint.textContent = '전송됨 ' + new Date().toLocaleTimeString();
+      setTimeout(fetchLeadScreen, 600);
+    } catch (_) {
+      hint.textContent = '전송 오류';
+    } finally {
+      lc.busy = false;
+      $('lcSend').disabled = false;
+    }
+  }
+  function initLeadConsole() {
+    const ta = $('lcText');
+    ta.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); sendLeadMessage(); }
+    });
+    // 클립보드에 파일(스크린샷 등)이 있으면 첨부로 올리고, 텍스트는 그대로 입력창에 붙는다.
+    ta.addEventListener('paste', (e) => {
+      const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+      if (files.length) addLeadAttachments(files);
+    });
+    $('lcFile').addEventListener('change', (e) => { addLeadAttachments(e.target.files); e.target.value = ''; });
+    const box = $('leadConsole');
+    box.addEventListener('dragover', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault(); });
+    box.addEventListener('drop', (e) => { if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); addLeadAttachments(e.dataTransfer.files); } });
+    box.addEventListener('click', (e) => {
+      const del = e.target.closest('[data-lc-del]');
+      if (del) {
+        const i = Number(del.getAttribute('data-lc-del'));
+        const a = lc.attachments[i];
+        if (a && a.preview) URL.revokeObjectURL(a.preview);
+        lc.attachments.splice(i, 1);
+        renderLeadAttachments();
+        return;
+      }
+      const act = e.target.closest('[data-lc-act]');
+      if (!act) return;
+      const k = act.getAttribute('data-lc-act');
+      if (k === 'send') sendLeadMessage();
+      else if (k === 'refresh') fetchLeadScreen();
+      else if (k === 'toggle') {
+        lc.collapsed = !lc.collapsed;
+        writeWirePref('dgate.lead.console', lc.collapsed ? 'collapsed' : '');
+        $('leadConsole').classList.toggle('collapsed', lc.collapsed);
+        const rz = $('lcResizer');
+        if (rz) rz.hidden = lc.collapsed;
+      }
+    });
+    initLeadConsoleResizer();
+    syncLeadConsole();
+  }
+  // 콘솔 높이(px) — 브라우저에 저장. 드래그: 디바이더를 위로 올리면 콘솔이 커진다. 더블클릭 기본(46%).
+  function initLeadConsoleResizer() {
+    const rz = $('lcResizer');
+    const insp = document.querySelector('.inspector');
+    if (!rz || !insp) return;
+    const clampH = (h) => Math.max(160, Math.min(insp.clientHeight - 160, h));
+    const saved = parseInt(readRawPref('dgate.lead.consoleH'), 10);
+    if (Number.isFinite(saved)) insp.style.setProperty('--lc-h', clampH(saved) + 'px');
+    rz.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const box = $('leadConsole').getBoundingClientRect();
+      const startH = box.height;
+      try { rz.setPointerCapture(e.pointerId); } catch (_) {}
+      rz.classList.add('dragging');
+      insp.classList.add('lc-dragging');
+      const move = (ev) => insp.style.setProperty('--lc-h', clampH(startH + (startY - ev.clientY)) + 'px');
+      const up = () => {
+        rz.classList.remove('dragging');
+        insp.classList.remove('lc-dragging');
+        rz.removeEventListener('pointermove', move);
+        rz.removeEventListener('pointerup', up);
+        rz.removeEventListener('pointercancel', up);
+        writeWirePref('dgate.lead.consoleH', String(Math.round($('leadConsole').getBoundingClientRect().height)));
+      };
+      rz.addEventListener('pointermove', move);
+      rz.addEventListener('pointerup', up);
+      rz.addEventListener('pointercancel', up);
+    });
+    rz.addEventListener('dblclick', () => {
+      insp.style.removeProperty('--lc-h');
+      writeWirePref('dgate.lead.consoleH', '');
+    });
+  }
+  initLeadConsole();
 
   // 저장소별 할 일 묶음(2차). 서버는 읽기전용 GET만 제공하고, "어떤 저장소를 고정해 볼지"는
   // 브라우저 localStorage(경로 배열)에 둔다. 고정 저장소의 할 일은 GET /api/tasks로 주기적으로 가져온다.
