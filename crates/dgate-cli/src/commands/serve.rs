@@ -9,7 +9,7 @@
 //! - `POST /api/tasks/location` (JSON `{"repo","todo"}`) — 위 파일을 쓰거나(`todo` 빈 값이면) 지운다.
 //!   유일한 쓰기 경로: 그 한 줄 파일만, `Content-Type: application/json` + localhost Host 요청만 허용.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,11 @@ const ROUTES: [(&str, RouteId, &str); 4] = [
 fn parse_pid_from_address(addr: &str) -> Option<u64> {
     addr.strip_prefix("pid:")
         .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// 워커의 owner sublead/리드 hc 주소(비어 있지 않을 때만).
+fn worker_owner_address(w: &LiveWorkerInfo) -> Option<&str> {
+    w.owner_address.as_deref().filter(|o| !o.is_empty())
 }
 
 fn worker_to_json(
@@ -725,6 +730,7 @@ fn build_web_snapshot(
     local_repo_cache: &mut LocalRepoCache,
     task_repo_cache: &mut TaskRepoCache,
     system_cache: &mut SystemTelemetryCache,
+    scope_tab_max: usize,
 ) -> Value {
     let mut merged = snapshotter.tick_now();
     let host_process_count = merged.workers.len();
@@ -747,23 +753,45 @@ fn build_web_snapshot(
         }
     }
 
-    let mut lead: Option<Value> = None;
+    let mut leads: Vec<&LiveWorkerInfo> = Vec::new();
     let mut verifiers: Vec<Value> = Vec::new();
     let mut advisors: Vec<Value> = Vec::new();
     let mut sub_workers: Vec<&LiveWorkerInfo> = Vec::new();
 
     for w in &merged.workers {
         match w.slot {
-            LiveWorkerSlot::Lead => {
-                if lead.is_none() {
-                    lead = Some(worker_to_json(w, None, None));
-                }
-            }
+            LiveWorkerSlot::Lead => leads.push(w),
             LiveWorkerSlot::Verifier => verifiers.push(worker_to_json(w, None, None)),
             LiveWorkerSlot::Advisor => advisors.push(worker_to_json(w, None, None)),
             _ => sub_workers.push(w),
         }
     }
+    // 리드 후보가 여럿(다른 저장소의 최상위 세션 포함)이면 '지금 워커를 거느리고 있는 리드'
+    // 를 먼저 고른다 — 워커의 owner_address와 리드 address가 같은 것, 그중 활성 워커가
+    // 달린 것 우선. 없으면 첫 후보. 후보 전체는 leads에 실어 웹이 범위 탭에 맞춰 다시 고른다.
+    let is_active_worker = |w: &LiveWorkerInfo| {
+        w.slot != LiveWorkerSlot::Lead
+            && !matches!(w.status.as_deref(), Some("done" | "idle" | "error"))
+    };
+    let owners_active: HashSet<&str> = merged
+        .workers
+        .iter()
+        .filter(|w| is_active_worker(w))
+        .filter_map(|w| worker_owner_address(w))
+        .collect();
+    let owners_any: HashSet<&str> = merged
+        .workers
+        .iter()
+        .filter(|w| w.slot != LiveWorkerSlot::Lead)
+        .filter_map(|w| worker_owner_address(w))
+        .collect();
+    let lead_idx = leads
+        .iter()
+        .position(|l| owners_active.contains(l.address.as_str()))
+        .or_else(|| leads.iter().position(|l| owners_any.contains(l.address.as_str())))
+        .unwrap_or(0);
+    let lead = leads.get(lead_idx).map(|w| worker_to_json(w, None, None));
+    let leads_json: Vec<Value> = leads.iter().map(|w| worker_to_json(w, None, None)).collect();
 
     // Sublead 클러스터 그룹핑 + 활성 클러스터 우선 정렬 (TUI 동일 규칙)
     let mut sublead_idx: HashMap<String, usize> = HashMap::new();
@@ -999,6 +1027,8 @@ fn build_web_snapshot(
         "effort_level": effort_level,
         "active_gates": active_gates,
         "lead": lead,
+        "leads": leads_json,
+        "scope_tab_max": scope_tab_max,
         "verifiers": verifiers,
         "advisors": advisors,
         "workers": ordered_workers,
@@ -1289,6 +1319,15 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         })?,
     }
     .clamp(500, 10_000);
+    // 범위 탭(저장소 탭) 상한. 0은 무제한.
+    let scope_tab_max: usize = match optional_flag(args, "scope-tabs") {
+        None => 4,
+        Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!(
+                "invalid --scope-tabs \"{raw}\" (expected non-negative integer, 0 = unlimited)"
+            )))
+        })?,
+    };
 
     let repo_filter = optional_flag(args, "repo").map(PathBuf::from);
     let repo_dir = repo_filter
@@ -1315,6 +1354,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         &mut local_repo_cache,
         &mut task_repo_cache,
         &mut system_cache,
+        scope_tab_max,
     );
     let shared_json = Arc::new(Mutex::new(
         serde_json::to_string(&initial).unwrap_or_else(|_| "{}".to_string()),
@@ -1335,6 +1375,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
             &mut local_repo_cache,
             &mut task_repo_cache,
             &mut system_cache,
+            scope_tab_max,
         );
         if let Ok(text) = serde_json::to_string(&snap) {
             if let Ok(mut guard) = bg_json.lock() {
@@ -1343,7 +1384,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         }
     });
 
-    println!("[dg serve] live SSE dashboard → http://{addr} (poll {poll_ms}ms, Ctrl+C 종료)");
+    println!("[dg serve] live SSE dashboard → http://{addr} (poll {poll_ms}ms, scope tabs {})", if scope_tab_max == 0 { "unlimited".to_string() } else { scope_tab_max.to_string() });
     for incoming in listener.incoming().flatten() {
         let s = Arc::clone(&shared_json);
         std::thread::spawn(move || handle_client(incoming, s, poll_ms, port));

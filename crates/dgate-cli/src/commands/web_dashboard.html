@@ -61,7 +61,7 @@
   .brand-sub { color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: 1.15px; text-transform: uppercase; white-space: nowrap; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 11px var(--teal); flex: 0 0 auto; }
   .dot.off { background: var(--rose); box-shadow: 0 0 9px var(--rose); }
-  .scope-tabs { display: flex; justify-content: center; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
+  .scope-tabs { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 7px; min-width: 0; }
   .scope-tab {
     border: 1px solid var(--border); border-radius: 999px;
     color: var(--soft); background: rgba(17, 23, 36, 0.72);
@@ -996,7 +996,8 @@
 
 <script>
 (() => {
-  let latest = null;
+  let latestRaw = null;   // 서버가 준 스냅숏 원본
+  let latest = null;      // 범위 탭이 적용된 스냅숏(lead/verifier/advisor/worker만 필터). 화면은 항상 이걸 읽는다.
   let selectedId = 'decision';
   let activeTab = 'overview';
   let repoFilter = 'all';
@@ -1069,9 +1070,44 @@
   }
   function filteredWorkers(snap) {
     if (!snap) return [];
-    const list = snap.workers || [];
-    if (repoFilter === 'all') return list;
-    return list.filter(w => w.repo_tag === repoFilter);
+    return snap.workers || [];
+  }
+  // 범위 탭으로 저장소를 고르면 리드·버리파이어·어드바이저·워커 카드와 연결선까지 그 저장소 것만 보인다.
+  // 결과 카운터·라우팅·저장소 정보는 전역 값 그대로 둔다.
+  function applyScope() {
+    if (!latestRaw) { latest = null; return; }
+    const inScope = n => repoFilter === 'all' || Boolean(n && n.repo_tag === repoFilter);
+    const candidates = latestRaw.leads && latestRaw.leads.length ? latestRaw.leads : (latestRaw.lead ? [latestRaw.lead] : []);
+    if (repoFilter === 'all') {
+      latest = { ...latestRaw, lead: latestRaw.lead || candidates[0] || null, workers: latestRaw.workers || [] };
+      return;
+    }
+    // 리드: 그 저장소 cwd의 최상위 세션 + 지금 그 저장소에 있는 워커를 거느린(owner_address) 리드.
+    // 리드는 operations 폴더에서 워커를 띄우는 일이 많아 cwd가 워커와 다른 저장소일 수 있다.
+    const scopedWorkers = (latestRaw.workers || []).filter(inScope);
+    const owners = new Set(scopedWorkers.map(w => w.owner_address).filter(Boolean));
+    const leadSet = candidates.filter(l => inScope(l) || owners.has(l.address));
+    const lead = leadSet[0] || null;
+    // 워커: 그 저장소 워커 + 보이는 리드가 거느린 하위 워커(저장소가 달라도 함께 본다 — TUI의 리드↔sublead 클러스터와 같은 규칙).
+    const leadAddrs = new Set(leadSet.map(l => l.address));
+    const workers = (latestRaw.workers || []).filter(w => inScope(w) || leadAddrs.has(w.owner_address));
+    latest = {
+      ...latestRaw,
+      lead,
+      verifiers: (latestRaw.verifiers || []).filter(inScope),
+      advisors: (latestRaw.advisors || []).filter(inScope),
+      workers
+    };
+  }
+  // 범위 탭 목록(저장소 감지). 상한은 서버의 scope_tab_max(0=무제한). 고른 저장소가 사라지면 'all'로 되돌린다.
+  function syncRepoFilter() {
+    const detected = Array.isArray(latestRaw && latestRaw.repos) && latestRaw.repos.length
+      ? latestRaw.repos
+      : Array.from(new Set(allLiveNodes(latestRaw).map(w => w.repo_tag).filter(r => r && r !== 'unknown')));
+    const max = num(latestRaw && latestRaw.scope_tab_max);
+    const repos = max > 0 ? detected.slice(0, max) : detected;
+    if (repoFilter !== 'all' && !repos.includes(repoFilter)) repoFilter = 'all';
+    return ['all', ...repos];
   }
   function allLiveNodes(snap) {
     if (!snap) return [];
@@ -1313,7 +1349,9 @@
   syncTabs();
 
   function render() {
-    if (!latest) return;
+    if (!latestRaw) return;
+    syncRepoFilter();
+    applyScope();
     const snap = latest;
     const workers = filteredWorkers(snap);
     const oc = outcomeCounts(snap);
@@ -1455,17 +1493,12 @@
   }
 
   function renderScopeTabs(snap) {
-    const detected = Array.isArray(snap.repos) && snap.repos.length
-      ? snap.repos
-      : Array.from(new Set(allLiveNodes(snap).map(w => w.repo_tag).filter(r => r && r !== 'unknown')));
-    const repos = detected.slice(0, 4);
-    if (repoFilter !== 'all' && !repos.includes(repoFilter)) repoFilter = 'all';
-    const tabs = ['all', ...repos];
+    const tabs = syncRepoFilter();
     $('repoFilters').innerHTML = tabs.map(r =>
       `<button class="scope-tab ${repoFilter === r ? 'active' : ''}" type="button" data-repo="${esc(r)}">${r === 'all' ? '전체' : esc(r)}</button>`
     ).join('');
     $('repoFilters').querySelectorAll('[data-repo]').forEach(el => {
-      el.addEventListener('click', () => { repoFilter = el.getAttribute('data-repo'); render(); });
+      el.addEventListener('click', () => { repoFilter = el.getAttribute('data-repo'); applyScope(); render(); });
     });
   }
 
@@ -1531,7 +1564,11 @@
     el.classList.toggle('selected', selectedId === 'lead');
     $('leadTitle').textContent = lead ? `Lead · ${lead.name}` : 'Lead · 리드';
     $('leadStatus').textContent = lead ? (lead.status || 'live') : '대기';
-    $('leadActivity').textContent = lead ? lead.activity : '활성 리드 세션 대기 중';
+    // agy 등 화면 끝이 프롬프트 문자('>')뿐인 세션은 활동 줄 대신 위치·상태를 보여 준다.
+    const act = lead ? String(lead.activity || '').trim() : '';
+    $('leadActivity').textContent = !lead ? '활성 리드 세션 대기 중'
+      : act.length > 2 ? act
+      : `${String(lead.cwd || '').replace(/^\/Users\/[^/]+\//, '~/') || 'cwd —'} · ${lead.cli || 'cli'} (${lead.status || 'live'})`;
     const blocks = effortBlocks(lead?.effort);
     $('leadEffort').textContent = blocks;
     $('leadEffort').classList.toggle('empty', effortScore(lead?.effort) === 0);
@@ -2733,8 +2770,10 @@
     };
     es.addEventListener('snapshot', (ev) => {
       try {
-        latest = JSON.parse(ev.data);
+        latestRaw = JSON.parse(ev.data);
         sseLive = true;
+        syncRepoFilter();
+        applyScope();
         render();
       } catch (_) {}
     });
@@ -2745,7 +2784,7 @@
     };
   }
 
-  fetch('/api/snapshot').then(r => r.json()).then(d => { latest = d; render(); }).catch(() => {});
+  fetch('/api/snapshot').then(r => r.json()).then(d => { latestRaw = d; syncRepoFilter(); applyScope(); render(); }).catch(() => {});
   connectSSE();
 })();
 </script>
