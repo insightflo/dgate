@@ -58,6 +58,7 @@ fn worker_to_json(
         "address": w.address,
         "pid": parse_pid_from_address(&w.address),
         "owner_address": w.owner_address,
+        "terminal_address": w.terminal_address,
         "owner_badge": owner_badge,
         "cluster_size": cluster_size,
         "empty_sublead": cluster_size == Some(0),

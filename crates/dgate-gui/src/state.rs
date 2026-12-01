@@ -1716,6 +1716,7 @@ fn demo_worker(
         model_name: short_model.to_string(),
         address: format!("demo-{}", name),
         owner_address: None,
+        terminal_address: None,
         name: name.to_string(),
         cwd: Some("/demo/demo-app".to_string()),
         repo_tag: "demo-app".to_string(),
@@ -2155,6 +2156,7 @@ mod tests {
             model_name: "glm-zcode/glm-5.3".to_string(),
             address: addr.to_string(),
             owner_address: None,
+            terminal_address: None,
             name: name.to_string(),
             cwd: cwd.map(str::to_string),
             repo_tag: repo.to_string(),
@@ -3415,6 +3417,7 @@ mod tests {
                 slot,
                 address: addr.to_string(),
                 owner_address: owner.map(str::to_string),
+                terminal_address: None,
                 name: name.to_string(),
                 ..worker(addr, name, "dgate", None)
             }
@@ -3530,6 +3533,7 @@ mod tests {
                 slot,
                 address: addr.to_string(),
                 owner_address: owner.map(str::to_string),
+                terminal_address: None,
                 name: name.to_string(),
                 ..worker(addr, name, "dgate", None)
             }
