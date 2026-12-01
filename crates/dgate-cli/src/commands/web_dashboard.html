@@ -413,6 +413,18 @@
   .lead-console.collapsed .lc-out, .lead-console.collapsed .lc-attach, .lead-console.collapsed .lc-composer { display: none; }
   .lc-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid rgba(45,212,191,.25); background: rgba(45,212,191,.07); }
   body.mode-factory .lc-head { background: #ccfbf1; border-bottom-color: #99f6e4; }
+  /* 스크롤바 — 얇고 둥근 테마 톤. 트랙은 투명, 엄지는 슬레이트(호버 청록), 모서리 6px. 가로·세로 공통. */
+  * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,.38) transparent; }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,.32); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(45,212,191,.65); background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:active { background: rgba(45,212,191,.9); background-clip: padding-box; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  .lc-tbl::-webkit-scrollbar, .lc-md::-webkit-scrollbar { height: 7px; }
+  body.mode-factory ::-webkit-scrollbar-thumb { background: rgba(100,116,139,.4); background-clip: padding-box; }
+  body.mode-factory ::-webkit-scrollbar-thumb:hover { background: rgba(15,118,110,.7); background-clip: padding-box; }
+  body.mode-factory * { scrollbar-color: rgba(100,116,139,.45) transparent; }
   .lc-title { color: var(--teal); text-transform: uppercase; }
   body.mode-factory .lc-title { color: #0f766e; }
   .lc-target { font: 800 11px var(--mono); color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; text-transform: none; }
