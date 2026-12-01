@@ -1309,6 +1309,50 @@ fn handle_lead_screen(stream: &mut TcpStream, req: &HttpRequest, shared_json: &A
     }
 }
 
+/// 알림 편지함 — 대시보드가 `hc send`를 낼 때 쓰는 **자기 터미널**(환경 `HC_TERMINAL_ID`, 없으면 이름 `user-console`)의
+/// 화면을 그대로 돌려준다. 리드·워커의 보고(`<hc from="…">…</hc>`)가 이 터미널에 쌓인다. 읽기 전용, 주소 고정.
+fn notify_inbox_addr() -> Option<String> {
+    if let Ok(a) = std::env::var("HC_TERMINAL_ID") {
+        let a = a.trim().to_string();
+        if !a.is_empty() {
+            return Some(a);
+        }
+    }
+    // 호출은 웹의 3초 폴링 1회뿐이고 hc ls는 가볍어 캐시 없이 조회한다.
+    let found = run_capture(LEAD_HC_BIN, &["ls", "--json"], 4000).ok().and_then(|(ok, text)| {
+        if !ok {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v.get("terminals")?
+            .as_array()?
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("user-console"))
+            .and_then(|t| t.get("address").and_then(Value::as_str))
+            .map(str::to_string)
+    });
+    found
+}
+
+fn handle_notify_inbox(stream: &mut TcpStream) {
+    let Some(addr) = notify_inbox_addr() else {
+        write_json_response(stream, "200 OK", json!({"addr": null, "text": "", "note": "no console terminal (HC_TERMINAL_ID unset, user-console not found)"}).to_string());
+        return;
+    };
+    match run_capture(LEAD_HC_BIN, &["read", &addr, "--lines", "120", "--json"], 8000) {
+        Ok((true, text)) => {
+            let parsed: Result<Value, _> = serde_json::from_str(&text);
+            let body = match parsed {
+                Ok(v) => json!({"addr": addr, "text": v.get("text").and_then(Value::as_str).unwrap_or(&text)}),
+                Err(_) => json!({"addr": addr, "text": text}),
+            };
+            write_json_response(stream, "200 OK", body.to_string());
+        }
+        Ok((false, text)) => write_json_response(stream, "200 OK", json!({"addr": addr, "text": "", "error": text.trim().lines().last().unwrap_or("hc read failed")}).to_string()),
+        Err(e) => write_json_response(stream, "200 OK", json!({"addr": addr, "text": "", "error": e}).to_string()),
+    }
+}
+
 fn handle_lead_send(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &HttpRequest, port: u16, shared_json: &Arc<Mutex<String>>) {
     if !is_local_json_write(req, port) {
         write_json_response(stream, "403 Forbidden", json!({"error": "local JSON request required"}).to_string());
@@ -1571,6 +1615,10 @@ fn handle_client(
 
     if req.method == "GET" && path == "/api/lead/screen" {
         handle_lead_screen(&mut stream, &req, &shared_json);
+        return;
+    }
+    if req.method == "GET" && path == "/api/notify" {
+        handle_notify_inbox(&mut stream);
         return;
     }
 
