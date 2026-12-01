@@ -602,7 +602,8 @@ impl DashboardView {
                     .text_color(ADVISOR_PURPLE)
                     .truncate()
                     .child("Advisor"),
-            );
+            )
+            .children(title_address_label(&advisors));
 
         let mut panel = div()
             .flex()
@@ -986,6 +987,7 @@ impl DashboardView {
                             .truncate()
                             .child("Lead"),
                     )
+                    .children(title_address_label(&parts.leads))
                     .child(div().flex_1())
                     .child(state_pill),
             );
@@ -1153,6 +1155,7 @@ impl DashboardView {
                         .truncate()
                         .child("Verifier"),
                 )
+                .children(title_address_label(&parts.verifiers))
                 .child(div().flex_1())
                 .child(badge_pill),
         );
@@ -2656,6 +2659,33 @@ fn telemetry_bottom(session: Option<&LiveWorkerInfo>, color: Rgba) -> gpui::Div 
         .child(text)
 }
 
+/// 역할 카드 제목 옆 보조 라벨용 주소 — 세션 주소(`t155` · `pid:30056` …)를 비어 있지
+/// 않은 것만 입력 순서로 이어 붙인다. 세션 없음·전부 빈 주소면 None(라벨 미표시).
+fn role_title_addresses(sessions: &[LiveWorkerInfo]) -> Option<String> {
+    let addrs: Vec<&str> = sessions
+        .iter()
+        .map(|w| w.address.as_str())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if addrs.is_empty() {
+        None
+    } else {
+        Some(addrs.join(" · "))
+    }
+}
+
+/// 제목 행 주소 라벨 — 뮤트 작은 글자(레포 태그 보조 텍스트와 동일 톤), truncate.
+fn title_address_label(sessions: &[LiveWorkerInfo]) -> Option<gpui::Div> {
+    role_title_addresses(sessions).map(|addr| {
+        div()
+            .min_w_0()
+            .text_size(px(10.))
+            .text_color(MUTED)
+            .truncate()
+            .child(addr)
+    })
+}
+
 fn role_session_row(
     w: &LiveWorkerInfo,
     idx: usize,
@@ -3685,5 +3715,42 @@ fn fmt_duration(ms: f64) -> String {
         format!("{}m {:02}s", m, s)
     } else {
         format!("{}s", s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_title_addresses_joins_nonempty_in_order() {
+        // lead 2세션 — 비어 있지 않은 주소만 입력 순서로; 빈 주소 세션은 건너뛴다.
+        let mk = |addr: &str| LiveWorkerInfo {
+            slot: dgate_core::live_sync::LiveWorkerSlot::Lead,
+            badge: String::new(),
+            short_model: String::new(),
+            model_name: String::new(),
+            address: addr.to_string(),
+            owner_address: None,
+            name: String::new(),
+            cwd: None,
+            repo_tag: String::new(),
+            activity: String::new(),
+            status: None,
+            turn: None,
+            cli: "pi".to_string(),
+            model: None,
+            effort: None,
+            subagent_warning: None,
+            recent_io: Vec::new(),
+            recent_output: Vec::new(),
+        };
+        let sessions = vec![mk("t155"), mk(""), mk("t165")];
+        assert_eq!(
+            role_title_addresses(&sessions).as_deref(),
+            Some("t155 · t165")
+        );
+        assert_eq!(role_title_addresses(&[]), None);
+        assert_eq!(role_title_addresses(&[mk("")]), None);
     }
 }

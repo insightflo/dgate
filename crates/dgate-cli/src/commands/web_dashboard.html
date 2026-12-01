@@ -344,6 +344,9 @@
   .slot-explore { color: var(--teal); border-color: rgba(45, 212, 191, .34); }
   .slot-verifier { color: var(--gold); border-color: rgba(250, 204, 21, .34); }
   .slot-advisor { color: var(--violet); border-color: rgba(192, 132, 252, .38); }
+  /* 역할 카드의 hc 터미널 주소 배지(t155 등) */
+  .addr-pill { font-family: var(--mono); color: #cfe7ff; border-color: rgba(56, 189, 248, .35); letter-spacing: .2px; }
+  body.mode-factory .addr-pill { color: #0369a1; border-color: #bae6fd; background: #f0f9ff; }
   .pid-badge { color: #cfe7ff; border-color: rgba(56, 189, 248, .25); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .owner-tag { margin-top: 2px; color: var(--amber); font-size: 10.2px; font-weight: 700; overflow-wrap: anywhere; }
   .worker-activity { margin-top: 6px; color: var(--soft); font-size: 10.8px; line-height: 1.36; min-height: 29px; overflow-wrap: anywhere; }
@@ -911,6 +914,7 @@
             <div class="card-hd">
               <div class="card-title" style="color:var(--violet);">Advisor · 결정론 가드 &amp; 자문</div>
               <span class="role-pill" id="advisorBadge">대기</span>
+              <span class="count-pill addr-pill" id="advisorAddr" title="hc 터미널 주소" hidden></span>
             </div>
             <div class="meta" id="advisorMeta">온디맨드 대기 · 일상 턴 침묵</div>
             <div class="tele" style="color:var(--violet);" id="advisorTele">roster 대기</div>
@@ -941,7 +945,7 @@
             <div class="card amber role-card" id="node-lead" data-node="lead">
               <div class="card-hd">
                 <div class="card-title" style="color:var(--amber);" id="leadTitle">Lead · 리드</div>
-                <div class="hd-pills"><span class="role-pill amber">단일 리드</span><span class="count-pill" id="leadStatus">대기</span></div>
+                <div class="hd-pills"><span class="count-pill addr-pill" id="leadAddr" title="hc 터미널 주소" hidden></span><span class="role-pill amber">단일 리드</span><span class="count-pill" id="leadStatus">대기</span></div>
               </div>
               <div class="activity-line" id="leadActivity">활성 리드 세션 대기 중</div>
               <div class="effort-row"><span>effort</span><span class="effort-meter empty" id="leadEffort">□□□□</span></div>
@@ -951,7 +955,7 @@
             <div class="card gold role-card" id="node-verifier" data-node="verifier">
               <div class="card-hd">
                 <div class="card-title" style="color:var(--gold);" id="verifierTitle">Verifier · 교차 검증</div>
-                <div class="hd-pills"><span class="role-pill gold">읽기 전용</span><span class="count-pill" id="verifierCount">0 active</span></div>
+                <div class="hd-pills"><span class="count-pill addr-pill" id="verifierAddr" title="hc 터미널 주소" hidden></span><span class="role-pill gold">읽기 전용</span><span class="count-pill" id="verifierCount">0 active</span></div>
               </div>
               <div class="activity-line" id="verifierActivity">호출 시 이종 모델 읽기전용 검증</div>
               <div class="tele" style="color:var(--gold);" id="verifierTele">cli · model · effort</div>
@@ -1738,6 +1742,7 @@
     el.classList.toggle('dimmed', !adv);
     el.classList.toggle('selected', selectedId === 'advisor');
     $('advisorBadge').textContent = adv ? (adv.status || '자문 중') : '대기';
+    setAddrPill('advisorAddr', adv);
     $('advisorMeta').textContent = adv ? adv.activity : '온디맨드 대기 · 일상 턴 침묵';
     $('advisorTele').textContent = adv ? telemetryOf(adv) : 'roster 대기';
     const gates = Array.isArray(snap.active_gates) && snap.active_gates.length ? snap.active_gates : fallbackGates;
@@ -1747,12 +1752,21 @@
       </div>`).join('');
   }
 
+  // 역할 카드 주소 배지 — 세션의 hc 터미널 주소(t155·pid:30056·herdr:x)를 보인다. 비어 있으면 숨김.
+  function setAddrPill(id, obj) {
+    const el = $(id);
+    if (!el) return;
+    const a = String((obj && obj.address) || '').trim();
+    el.hidden = !a;
+    el.textContent = a;
+  }
   function renderLead(snap) {
     const lead = snap.lead || null;
     const el = $('node-lead');
     el.classList.toggle('dimmed', !lead);
     el.classList.toggle('selected', selectedId === 'lead');
     $('leadTitle').textContent = lead ? `Lead · ${lead.name}` : 'Lead · 리드';
+    setAddrPill('leadAddr', lead);
     $('leadStatus').textContent = lead ? (lead.status || 'live') : '대기';
     // agy 등 화면 끝이 프롬프트 문자('>')뿐인 세션은 활동 줄 대신 위치·상태를 보여 준다.
     const act = lead ? String(lead.activity || '').trim() : '';
@@ -1773,6 +1787,7 @@
     el.classList.toggle('dimmed', !v);
     el.classList.toggle('selected', selectedId === 'verifier');
     $('verifierTitle').textContent = v ? `Verifier · ${v.name}` : 'Verifier · 교차 검증';
+    setAddrPill('verifierAddr', v);
     $('verifierCount').textContent = active > 0 ? `${active} active` : (v ? (v.status || '대기') : '0 active');
     $('verifierActivity').textContent = v ? v.activity : '호출 시 이종 모델 읽기전용 검증';
     $('verifierTele').textContent = v ? telemetryOf(v) : 'cli · model · effort';
@@ -1821,7 +1836,7 @@
           </div>
           <span class="pid-badge">${pidBadge}</span>
         </div>
-        ${w.owner_badge ? `<div class="owner-tag">${esc(w.owner_badge)}</div>` : ''}
+        ${w.owner_badge ? `<div class="owner-tag">${esc(w.owner_badge)}${w.owner_address && !w.owner_badge.includes(w.owner_address) ? ` <span class="addr-pill">${esc(w.owner_address)}</span>` : ''}</div>` : ''}
         ${w.cluster_lead ? '' : '<div class="owner-tag" title="owner·repo를 알 수 없는 OS 프로세스 — 어느 리드의 하위 에이전트인지 특정 불가">미소속</div>'}
         <div class="worker-activity">${esc(w.activity || '활동 신호 대기')}</div>
         <div class="tele worker-telemetry" style="color:${w.slot === 'sublead' ? 'var(--violet)' : 'var(--cyan)'};">${esc(telemetryOf(w))}</div>
