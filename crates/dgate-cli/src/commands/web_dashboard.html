@@ -405,6 +405,9 @@
   .lead-console.collapsed .lc-out, .lead-console.collapsed .lc-attach, .lead-console.collapsed .lc-composer { display: none; }
   .lc-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); }
   .lc-title { color: var(--text); text-transform: uppercase; }
+  .lc-target { font: 800 11px var(--mono); color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; max-width: 220px; text-transform: none; }
+  .lc-who { color: var(--muted); text-transform: none; font-weight: 600; }
+  body.mode-factory .lc-target { background: #f8fafc; color: #0f172a; }
   .lc-legend { display: flex; gap: 6px; margin-left: 10px; font-weight: 600; letter-spacing: 0; text-transform: none; white-space: nowrap; overflow: hidden; }
   .lc-legend i { font-style: normal; padding: 0 5px; border-left: 2px solid; border-radius: 3px; }
   .lc-head .task-btn.on { color: var(--amber); border-color: rgba(245,158,11,.5); }
@@ -1129,7 +1132,7 @@
       <div class="lc-resizer" id="lcResizer" role="separator" aria-orientation="horizontal" title="드래그로 채팅 영역 높이 조절 · 더블클릭으로 기본" hidden></div>
       <section class="lead-console" id="leadConsole" hidden aria-label="리드 콘솔">
         <div class="lc-head">
-          <span class="lc-title">리드 콘솔 · <span id="lcWho">—</span></span>
+          <span class="lc-title">리드 콘솔 · <select id="lcTarget" class="lc-target" title="받는 리드(세션)"></select> <span id="lcWho" class="lc-who"></span></span>
           <span class="lc-legend" title="줄 색: 리드 본문(기본) / 사용자 / 다른 에이전트 메시지(<hc>) / 도구 사용 / 사고"><i class="lc-user">사용자</i><i class="lc-steer">지시</i><i class="lc-agent">에이전트</i><i class="lc-tool">도구</i><i class="lc-thought">사고</i></span>
           <span class="lc-pct" id="lcFontPct" title="글자 크기">100%</span>
           <span class="lc-status" id="lcStatus">출력 불러오는 중…</span>
@@ -2306,6 +2309,24 @@
   // 입력 이력(herdr처럼 ↑/↓) — 브라우저에 최근 100건 저장. histIdx=null은 새 입력 중.
   let savedHist = []; try { savedHist = JSON.parse(readRawPref('dgate.lead.history') || '[]'); } catch (_) { savedHist = []; }
   const lc = { history: Array.isArray(savedHist) ? savedHist.slice(-100) : [], histIdx: null, histDraft: '', attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: Array.isArray(savedSent) ? savedSent.slice(-60) : [], paused: readWirePref('dgate.lead.paused', 'off', ['on', 'off']) === 'on', fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || (window.matchMedia('(max-width: 1024px), (pointer: coarse) and (hover: none)').matches ? 12 : 10.5))) };
+  // 콘솔 수신자 — 범위 탭과 무관하게 **전체 기준 리드**(latestRaw.lead, 워커를 거느린 리드)가 기본. 드롭다운으로
+  // 다른 리드 세션을 고를 수 있고(저장), 그 세션이 사라지면 기본으로 돌아온다. 보내는 쪽 세션과는 무관하다.
+  let leadTargetPref = readRawPref('dgate.lead.target') || '';
+  function leadTarget() {
+    const all = (latestRaw && latestRaw.leads) || [];
+    const chosen = all.find(l => l.address === leadTargetPref);
+    return chosen || (latestRaw && latestRaw.lead) || all[0] || (latest && latest.lead) || null;
+  }
+  function leadTargetAddr() { const t = leadTarget(); return t ? t.address : (latest.lead && latest.lead.address); }
+  function syncLeadTargetSelect() {
+    const sel = $('lcTarget');
+    if (!sel) return;
+    const all = (latestRaw && latestRaw.leads) || [];
+    const cur = leadTargetAddr();
+    const opts = all.map(l => `<option value="${esc(l.address)}"${l.address === cur ? ' selected' : ''}>${esc(l.address)}${l.cli ? ' · ' + esc(l.cli) : ''}${l.name ? ' · ' + esc(l.name) : ''}</option>`);
+    sel.innerHTML = opts.length ? opts.join('') : `<option value="${esc(cur || '')}">${esc(cur || '리드 없음')}</option>`;
+    sel.disabled = !opts.length;
+  }
   function leadConsoleVisible() { return Boolean(latest && latest.lead) && (isMobile() ? mobileTab === 'chat' : selectedId === 'lead'); }
   function syncLeadConsole() {
     const el = $('leadConsole');
@@ -2320,16 +2341,21 @@
       lc.lastAddr = null;
       return;
     }
-    const addr = latest.lead.address;
+    const addr = leadTargetAddr();
     if (addr !== lc.lastAddr) {
       lc.lastAddr = addr;
       $('lcOut').textContent = '';
       $('lcStatus').textContent = '출력 불러오는 중…';
       fetchLeadScreen();
     }
-    $('lcWho').textContent = `${addr} · ${latest.lead.cli || ''}`;
+    const t = leadTarget();
+    syncLeadTargetSelect();
+    $('lcWho').textContent = t ? `${(t.cwd || '').replace(/^\/Users\/[^/]+\//, '~/') || ''}` : '';
     if (!lc.timer) lc.timer = setInterval(fetchLeadScreen, 2000);
   }
+  document.addEventListener('change', e => {
+    if (e.target && e.target.id === 'lcTarget') { leadTargetPref = e.target.value; writeWirePref('dgate.lead.target', leadTargetPref); lc.lastAddr = null; fetchLeadScreen(); }
+  });
   // 출력 영역 안에서 텍스트가 선택돼 있으면(복사 중) 다시 그리지 않는다 — 2초 폴링이 선택을 끊는다.
   function leadSelectionActive() {
     const sel = window.getSelection();
@@ -2352,7 +2378,7 @@
     if (!leadConsoleVisible() || lc.busy) return;
     if (lc.paused) { syncLeadPause(); return; }
     if (leadSelectionActive()) { $('lcStatus').textContent = '선택 복사 중 · 새로고침 보류'; return; }
-    const addr = latest.lead.address;
+    const addr = leadTargetAddr();
     try {
       const r = await fetch('/api/lead/screen?addr=' + encodeURIComponent(addr) + '&lines=300');
       const d = await r.json();
@@ -2385,7 +2411,8 @@
   }
   function renderLeadOut(text) {
     const lines = String(text || '').split('\n');
-    const roles = classifyLeadLines(lines, (latest.lead && latest.lead.cli) || '');
+    const tgt = leadTarget();
+    const roles = classifyLeadLines(lines, (tgt && tgt.cli) || '');
     const tbl = leadTableMask(lines);
     let block = 0;
     let prevBlank = true;
@@ -2476,7 +2503,7 @@
   }
   async function sendLeadMessage() {
     if (lc.busy || !leadConsoleVisible()) return;
-    const addr = latest.lead.address;
+    const addr = leadTargetAddr();
     const text = $('lcText').value.trim();
     const files = lc.attachments.filter(a => a.file && !a.error);
     if (!text && files.length === 0) return;
