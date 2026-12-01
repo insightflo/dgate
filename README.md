@@ -295,6 +295,7 @@ dg <command> [flags]
 
 | 보호 계층 | 동작 방식 |
 | :--- | :--- |
+| **자원 가드(사전 차단)** | `dg hook --guard`가 모든 세션에 적용 — `git worktree add` 시 `git worktree list` 개수(메인 제외)가 상한(기본 5, 저장소별 `.herdr/limits.json` `maxWorktrees`, env `DGATE_MAX_WORKTREES`) 이상이면 거부 + 정리 안내. `.herdr/limits.json`에 `writeRoots`(저장소 루트 기준 상대·절대경로, 시스템 임시 디렉터리는 항상 허용)를 두면 리다이렉트·`tee`·`rm/mv/cp/mkdir/touch/sed -i` 대상이 루트 밖일 때 거부(보수적 휴리스틱, 애매하면 허용). `dg dispatch`는 split 판정에 worktree 사용량을 함께 출력하고 상한 도달 시 `[block]` 안내, `--require-worktree`면 exit 2. 형식: `docs/limits.sample.json` |
 | **Fail-Closed 읽기전용 가드** | `.agents/hooks.json`의 `dg hook --guard`가 `HERDR_READONLY=1` 워커의 쓰기·위임·위험 플래그(`--dangerously-skip-permissions` 등)·제어문자 주입을 사전 차단(가드 오류 시에도 차단) |
 | **Fail-Open 수집** | `PostToolUse` 텔레메트리 수집 실패는 워커 실행을 막지 않음 |
 | **읽기전용 도구 제한** | `pi` 탐색 워커는 `--tools read,grep,find,ls` 고정 + `--exclude-tools edit,write` 자동 부여 |

@@ -33,7 +33,7 @@ pub const COMMANDS: [&str; 29] = [
 const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
 
 사용법:
-  dg route --task-kind <explore_read|code_search|static_check|single_edit|multi_edit|test_or_deploy|swarm_fanout> [--project <dir>] [--title <text>] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--json]
+  dg route --task-kind <explore_read|code_search|static_check|single_edit|multi_edit|test_or_deploy|swarm_fanout> [--project <dir>] [--title <text>] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--require-worktree] [--json]
   dg gate --route <r> --tool-class <c> [--fork <id>] [--risk <low|medium|high>] [--conversation <id>] [--project <dir>] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--json]
   dg close --fork <id> --outcome <ok|fail|rerouted> [--ok 0|1] [--by dispatcher|lead|worker|ttl|verifier] [--reason <text>] [--json]
   dg touch --fork <id> [--ttl-ms <n>] [--json]

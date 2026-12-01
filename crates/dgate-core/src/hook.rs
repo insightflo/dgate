@@ -477,7 +477,8 @@ pub fn run_guard(stdin_json: &str, env: &HookEnv) -> GuardDecision {
         }
     };
 
-    let result = guard_logic(&input, delegate_hc, readonly_mode, merge_gate, sublead_mode);
+    let max_worktrees_env = env.get("DGATE_MAX_WORKTREES");
+    let result = guard_logic(&input, delegate_hc, readonly_mode, merge_gate, sublead_mode, max_worktrees_env.as_deref());
     match result {
         Some(decision) => decision,
         None => {
@@ -497,9 +498,28 @@ fn guard_logic(
     readonly_mode: bool,
     merge_gate: bool,
     sublead_mode: bool,
+    max_worktrees_env: Option<&str>,
 ) -> Option<GuardDecision> {
     let tool_call = input.get("toolCall").filter(|v| v.is_object());
     let name = tool_call.and_then(|tc| tc.get("name")).and_then(Value::as_str);
+
+    // 자원 가드(저장소별 상한 — 모든 세션 적용): worktree 상한 도달 시 `git worktree add` 거부,
+    // `.herdr/limits.json`의 writeRoots가 있으면 루트 밖 쓰기 거부. 판정 보류(git 실패 등)는 허용.
+    if let Some(n) = name {
+        if SHELL_EXEC_TOOL_NAMES.contains(&n) {
+            let raw = tool_call
+                .and_then(|tc| tc.get("args"))
+                .and_then(Value::as_object)
+                .and_then(|a| first_non_null(a, &["CommandLine", "command", "cmd"]))
+                .and_then(Value::as_str);
+            let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
+            if let Some(cmd) = raw {
+                if let Some(d) = resource_guard(cmd, cwd.map(Path::new).unwrap_or(Path::new(".")), max_worktrees_env) {
+                    return Some(d);
+                }
+            }
+        }
+    }
 
     if delegate_hc {
         if let Some(n) = name {
@@ -588,6 +608,34 @@ fn guard_logic(
     }
 
     Some(GuardDecision::allow())
+}
+
+/// 자원 가드 본체 — `Some(deny)`만 반환(허용은 `None`). 저장소 루트를 못 찾으면 쓰기 루트 검사는
+/// 건너뛰고 worktree 상한만 기본값으로 적용한다.
+pub fn resource_guard(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) -> Option<GuardDecision> {
+    let rl = crate::limits::load_for_cwd(cwd, max_worktrees_env);
+    if crate::limits::is_worktree_add_command(cmd) {
+        if let Some(n) = crate::limits::count_extra_worktrees(&rl.repo_root) {
+            if n >= rl.limits.max_worktrees as usize {
+                return Some(GuardDecision::deny(format!(
+                    "resource guard: worktree 상한 도달 ({n}/{} in {}) — 기존 worktree를 dg worktree remove --worktree <경로>로 정리한 뒤 재시도하거나 리드에게 정리를 요청하세요. 상한은 .herdr/limits.json maxWorktrees 또는 DGATE_MAX_WORKTREES로 바꿉니다",
+                    rl.limits.max_worktrees,
+                    rl.repo_root.display()
+                )));
+            }
+        }
+    }
+    if let Some(raw_roots) = &rl.limits.write_roots {
+        let roots = crate::limits::resolve_write_roots(&rl.repo_root, raw_roots);
+        let outside = crate::limits::writes_outside_roots(cmd, cwd, &roots);
+        if !outside.is_empty() {
+            return Some(GuardDecision::deny(format!(
+                "resource guard: 저장소 쓰기 루트 밖에 쓰려 합니다 ({}) — .herdr/limits.json writeRoots 안에서만 쓰세요. 바깥 파일이 필요하면 리드에게 요청하세요",
+                outside.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+            )));
+        }
+    }
+    None
 }
 
 // ---------- --collect (PostToolUse, fail-open) ----------
@@ -798,6 +846,32 @@ mod tests {
         // 위임 외 도구는 통과
         assert!(run_guard(&tool_json("write_file", serde_json::json!({})), &env).is_allow());
         assert!(run_guard(&run_cmd_json("rg foo"), &env).is_allow());
+    }
+
+    #[test]
+    fn resource_guard_denies_worktree_add_at_cap_via_env_override() {
+        // 이 저장소 자체로 상한 0을 주면 worktree add가 거부된다(실 git 호출, 읽기 전용)
+        let cwd = std::env::current_dir().unwrap();
+        let d = resource_guard("git worktree add /tmp/dg-rg-test -b x", &cwd, Some("0"));
+        assert!(d.as_ref().map(|d| !d.is_allow()).unwrap_or(false), "{d:?}");
+        let d = resource_guard("git worktree list", &cwd, Some("0"));
+        assert!(d.is_none());
+        let d = resource_guard("echo hi > /tmp/ok.txt", &cwd, Some("0"));
+        assert!(d.is_none(), "writeRoots 미설정이면 쓰기 검사 끔: {d:?}");
+    }
+
+    #[test]
+    fn resource_guard_denies_writes_outside_configured_roots() {
+        let dir = std::env::temp_dir().join(format!("dg-rg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".herdr")).unwrap();
+        std::fs::write(dir.join(".herdr/limits.json"), r#"{"writeRoots":["."]}"#).unwrap();
+        let cwd = dir.join("sub");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let d = resource_guard("echo x > /Users/nobody/outside.txt", &cwd, None);
+        assert!(d.as_ref().map(|d| d.reason.as_deref().unwrap_or("").contains("쓰기 루트 밖")).unwrap_or(false), "{d:?}");
+        assert!(resource_guard("echo x > inside.txt", &cwd, None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

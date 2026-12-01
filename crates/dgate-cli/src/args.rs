@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// 값 없이 단독으로 쓰는 불리언 플래그 — dg.ts `BOOL_FLAGS` + v2 신규
 /// `hook`/`setup`/`dispatch` 전용 플래그(TS dg.ts에는 없는 명령들).
-pub const BOOL_FLAGS: [&str; 20] = [
+pub const BOOL_FLAGS: [&str; 21] = [
     "json",
     "is-retry",
     "require-stdout-nonempty",
@@ -24,6 +24,7 @@ pub const BOOL_FLAGS: [&str; 20] = [
     "check",
     "yes",
     "dry-run",
+    "require-worktree",
     "help",
     "stalled",
     "same-domain",
