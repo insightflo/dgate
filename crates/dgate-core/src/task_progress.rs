@@ -25,7 +25,10 @@ pub struct TaskItem {
 /// 할 일 항목 정렬 키 — `P0-1`·`P1-12` 같은 ID는 (그룹 접두, 그룹 번호, 항목 번호)로, ID가 없는 항목은
 /// 파일 순서 그대로 뒤로 보낸다(첫 원소 1). 대시보드 목록이 파일의 뒤섞인 순서 대신 등급·번호 순으로 보이게 한다.
 pub fn task_sort_key(text: &str, file_idx: usize) -> (u8, String, u32, u32, usize) {
-    let t = text.trim_start_matches(['⬜', '✅', '☑', '☐', '🔄', '-']).trim_start();
+    // 앞의 마크다운 장식(`**P0-1**`, `` `P1-2` ``, `_P2_3`)·상태 이모지·브래킷을 벗긴다.
+    let t = text.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '_' | '`' | '~' | '-' | '⬜' | '✅' | '☑' | '☐' | '🔄' | '[' | ']' | '>' | '#')
+    });
     let bytes = t.as_bytes();
     let mut i = 0;
     while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
@@ -678,6 +681,8 @@ mod tests {
     #[test]
     fn sort_key_groups_by_prefix_and_number() {
         let k = |t: &str, i| task_sort_key(t, i);
+        assert_eq!(k("**P0-1** 토큰", 0), (0, "p".to_string(), 0, 1, 0));
+        assert_eq!(k("`P1-2` x", 0), (0, "p".to_string(), 1, 2, 0));
         assert_eq!(k("P0-2  b", 1), (0, "p".to_string(), 0, 2, 1));
         assert_eq!(k("P1-12 c", 2), (0, "p".to_string(), 1, 12, 2));
         assert!(k("P0-10 x", 0) > k("P0-9 x", 0));
