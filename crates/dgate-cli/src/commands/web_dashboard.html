@@ -944,8 +944,12 @@
     .main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); min-width: 0; overflow: hidden; }
     .todo-pane, .stage-wrap, .inspector { display: none; }
     .todo-pane { max-height: none; border: 0; box-shadow: none; }
+    /* 헤더를 더 줄인다: 브랜드 부제·범위 탭 상하 여백 축소 */
+    .topline { min-height: 0; padding: 8px 12px 0; }
+    .scope-tab { padding: 5px 10px; }
+    .subline { padding: 4px 12px 6px; }
     .inspector { border-left: 0; box-shadow: none; }
-    body.mtab-todo .todo-pane { display: block; }
+    body.mtab-todo .todo-pane { display: flex; flex-direction: column; }  /* flex 세로 유지 — block이면 .todo-body가 늘어나 스크롤이 안 된다 */
     body.mtab-stage .stage-wrap { display: block; }
     body.mtab-inspector .inspector { display: flex; }
     /* 흐름 탭: 데스크톱용 설계 폭(760px)으로 그린 뒤 뷰포트 폭에 맞춰 JS가 scale로 축소한다(세로 스크롤만). */
