@@ -880,8 +880,10 @@ fn build_web_snapshot(
                 sublead_idx.entry(w.address.clone()).or_insert(idx);
             }
             if w.address.starts_with("pid:") {
-                if let Some(owner) = w.owner_address.as_deref().filter(|s| !s.is_empty()) {
-                    sublead_idx.entry(owner.to_string()).or_insert(idx);
+                // 자식 워커의 owner는 sublead의 **터미널** 주소(전용 호스트)를 가리키므로 그 주소로도 찾는다.
+                // 소속(owner_address=t155)으로는 색인하지 않는다 — 리드 직속 워커까지 이 클러스터로 묶인다.
+                if let Some(term) = w.terminal_address.as_deref().filter(|s| !s.is_empty()) {
+                    sublead_idx.entry(term.to_string()).or_insert(idx);
                 }
             }
             clusters.push((w, Vec::new()));

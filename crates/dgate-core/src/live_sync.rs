@@ -3059,7 +3059,9 @@ impl LiveSyncSnapshotter {
                     // sublead 클러스터가 자식 수를 실제로 보이게 한다.
                     // 반대로 일반 셸/CLI 안에서 동기 실행한 wrap은 기존처럼 실행
                     // 터미널 자신을 소유자로 유지한다.
-                    if owner_dedicated_wrap_host && worker.slot != LiveWorkerSlot::Sublead {
+                    // sublead도 소속은 hc parent(리드 또는 상위 sublead)다 — 자기 id는 terminal_address에 따로 있다.
+                    // (클러스터 묶기는 sublead를 owner_address뿐 아니라 terminal_address로도 찾는다.)
+                    if owner_dedicated_wrap_host {
                         if let Some(parent_addr) = owner
                             .parent
                             .as_deref()
@@ -4947,7 +4949,9 @@ mod tests {
             .find(|w| w.address == "pid:111")
             .unwrap_or_else(|| panic!("sublead wrap card missing: {:?}", merged.workers));
         assert_eq!(sub.slot, LiveWorkerSlot::Sublead);
+        // 이 목(mock)에서 tSub에 parent가 없어 소속은 자기 터미널 그대로. 자기 전용 터미널은 terminal_address.
         assert_eq!(sub.owner_address.as_deref(), Some("tSub"));
+        assert_eq!(sub.terminal_address.as_deref(), Some("tSub"));
         let coder = merged
             .workers
             .iter()
@@ -5022,7 +5026,9 @@ mod tests {
             .find(|w| w.address == "pid:6676")
             .unwrap_or_else(|| panic!("direct-exec sublead missing: {:?}", merged.workers));
         assert_eq!(sub.slot, LiveWorkerSlot::Sublead);
-        assert_eq!(sub.owner_address.as_deref(), Some("tSub"));
+        // sublead의 소속은 hc parent(리드), 자기 전용 터미널은 terminal_address.
+        assert_eq!(sub.owner_address.as_deref(), Some("t155"));
+        assert_eq!(sub.terminal_address.as_deref(), Some("tSub"));
         let coder = merged
             .workers
             .iter()

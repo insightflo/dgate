@@ -659,7 +659,7 @@
   #f-node-human.clear .fn-title, #f-node-human .fn-title { color: #15803d; }
 
   /* Inspector tab refresh */
-  .insp-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding: 12px 13px 10px; }
+  .insp-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding: 12px 13px 10px; }
   .insp-tab { padding: 5px 3px; text-align: center; font-size: 10.2px; white-space: nowrap; }
   .insp-statusline {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1113,6 +1113,7 @@
         <button class="insp-tab active" id="tabOverview" type="button">로컬 상태</button>
         <button class="insp-tab" id="tabLive" type="button">실시간 (<span id="liveCount">0</span>)</button>
         <button class="insp-tab" id="tabConnectors" type="button">매핑 설계</button>
+        <button class="insp-tab" id="tabFootprint" type="button" title="디스크·새 파일·DB·범위 밖 변경">발자국</button>
         <button class="insp-tab" id="tabDetailLogs" type="button">상세·로그</button>
       </div>
       <div class="insp-statusline"><span class="pulse-pill idle" id="pulsePill"><span class="pulse-dot"></span>판단 펄스</span><span class="insp-log-count">감사 로그 (<span id="logCount">0</span>)</span></div>
@@ -1436,6 +1437,7 @@
   $('tabOverview').addEventListener('click', () => { activeTab = 'overview'; syncTabs(); renderInspector(); });
   $('tabLive').addEventListener('click', () => { activeTab = 'live'; syncTabs(); renderInspector(); });
   $('tabConnectors').addEventListener('click', () => { activeTab = 'connectors'; syncTabs(); renderInspector(); });
+  $('tabFootprint').addEventListener('click', () => { activeTab = 'footprint'; syncTabs(); renderInspector(); });
   $('tabDetailLogs').addEventListener('click', () => { activeTab = 'detail'; syncTabs(); renderInspector(); });
   // 할 일 패널(왼쪽) 열기/닫기 — 선택은 localStorage에 유지. 패널 안 버튼은 #todoPane 위임으로 받는다.
   let todoPaneOpen = readWirePref('dgate.tasks.pane', 'on', ['on', 'off']) === 'on';
@@ -1504,6 +1506,7 @@
     $('tabOverview').classList.toggle('active', activeTab === 'overview');
     $('tabLive').classList.toggle('active', activeTab === 'live');
     $('tabConnectors').classList.toggle('active', activeTab === 'connectors');
+    $('tabFootprint').classList.toggle('active', activeTab === 'footprint');
     $('tabDetailLogs').classList.toggle('active', activeTab === 'detail');
   }
   document.querySelectorAll('[data-node]').forEach(el => {
@@ -2047,7 +2050,26 @@
   function fpLine(size, path, sizeCls, title, tail) {
     return `<div class="fp-row"><span class="fp-size${sizeCls ? ' ' + sizeCls : ''}">${esc(size)}</span><span class="fp-path"${title ? ` title="${esc(title)}"` : ''}>${esc(path)}</span>${tail ? `<span class="local-link-meta">${esc(tail)}</span>` : ''}</div>`;
   }
-  function footprintHtml() {
+  // 발자국 탭 — 디스크·용량 증감·새 파일·DB/도커·워커별 범위 밖 변경. 흐름 화면에 이미 보이는 워커 상태는 반복하지 않는다.
+  function renderFootprintTab(target) {
+    const sys = systemData(latest) || {};
+    const disk = sys.disk || {};
+    const ram = sys.ram || {};
+    const diskTotal = num(disk.total_gb);
+    const diskFreePct = diskTotal > 0 ? (num(disk.free_gb) * 100 / diskTotal) : 0;
+    target.innerHTML = `<div class="detail-card local-panel footprint-panel">
+      <div class="section-title">발자국 · 디스크·범위</div>
+      <div class="local-group-label">Host Disk &amp; RAM</div>
+      <div class="usage-stack">
+        ${usageBarHtml('디스크', disk.pct, `${num(disk.used_gb).toFixed(1)}/${diskTotal.toFixed(1)} GB`, 'var(--cyan)')}
+        ${usageBarHtml('여유 공간', diskFreePct, `${num(disk.free_gb).toFixed(1)} GB free`, 'var(--teal)')}
+        ${usageBarHtml('RAM', ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`, 'var(--violet)')}
+      </div>
+      ${footprintHtml(true)}
+    </div>`;
+    bindFootprintActions(target);
+  }
+  function footprintHtml(inTab) {
     const fp = latest && latest.footprint;
     if (!fp) return '<div class="fp-head"><div class="section-title">발자국 · 범위</div></div><div class="empty-detail">발자국 스캔 대기 중 — 서버 시작 10초 뒤 첫 스캔.</div>';
     const disk = fp.disk || {};
@@ -2064,15 +2086,17 @@
     const dbCount = num(db.count);
     const dbColor = dbCount >= 5 ? 'var(--rose)' : 'var(--text)';
     const dockerLine = docker ? `docker 컨테이너 ${num(docker.containers)} (test ${num(docker.test_like)})` : 'docker 없음';
-    const workerLines = workers.length ? workers.map(w => {
+    // 워커 줄은 이상(범위 밖 변경·작업 폴더에 새 파일)이 있을 때만. 정상 워커는 흐름 화면에 있으니 한 줄로 합산.
+    const flagged = workers.filter(w => num(w.out_of_scope && w.out_of_scope.length) > 0 || num(w.new_files_in_cwd) > 0);
+    const workerLines = flagged.length ? flagged.map(w => {
       const out = num(w.out_of_scope && w.out_of_scope.length);
       const term = w.terminal ? ` [${esc(w.terminal)}]` : '';
       const scope = (w.scope && w.scope.length) ? '' : ' · scope 없음';
       const title = (w.out_of_scope || []).join(' · ');
       return `<div class="fp-row"${title ? ` title="${esc(title)}"` : ''}><span class="fp-path lead">${esc(w.name || w.address)}${term}</span><span class="local-link-meta">범위 안 ${num(w.in_scope)} / <span style="color:${out > 0 ? 'var(--rose)' : 'var(--text)'};font-weight:${out > 0 ? 800 : 500}">밖 ${out}</span> / 새 파일 ${num(w.new_files_in_cwd)}${esc(scope)}</span></div>`;
-    }).join('') : '<div class="empty-detail">저장소 cwd 워커 없음</div>';
+    }).join('') : `<div class="empty-detail">${workers.length ? `워커 ${workers.length}개 범위 밖 변경 없음` : '저장소 cwd 워커 없음'}</div>`;
     const detail = fpDetailOpen ? `<pre class="fp-pre open" id="fpPre">${esc(JSON.stringify(fpFull || fp, null, 2))}</pre>` : '';
-    return `<div class="fp-head"><div class="section-title">발자국 · 범위</div><div class="fp-actions"><a class="fp-link" href="#" data-fp-toggle>${fpDetailOpen ? '간략히' : '자세히'}</a><a class="fp-link" href="#" data-fp-refresh title="/api/footprint 다시 읽기">↻</a></div></div>
+    return `<div class="fp-head"><div class="section-title">${inTab ? '용량 · 파일 · 범위' : '발자국 · 범위'}</div><div class="fp-actions"><a class="fp-link" href="#" data-fp-toggle>${fpDetailOpen ? '간략히' : '자세히'}</a><a class="fp-link" href="#" data-fp-refresh title="/api/footprint 다시 읽기">↻</a></div></div>
       <div class="fp-list">${diskLine}</div>
       <div class="local-group-label">용량 증가 (15분)</div>
       <div class="fp-list">${rootLines}</div>
@@ -2134,7 +2158,6 @@
         ${usageBarHtml('여유 공간', diskFreePct, `${num(disk.free_gb).toFixed(1)} GB free`, 'var(--teal)')}
         ${usageBarHtml('RAM', ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`, 'var(--violet)')}
       </div>
-      ${footprintHtml()}
       <div class="local-group-label">로컬 저장소</div>
       <div class="repo-card"><b>${esc(local.name || 'local repo')}</b><br/>branch ${esc(local.branch || '—')} · worktrees ${num(local.worktree_count)}<div class="repo-anchor">anchor ${esc(local.head || 'commit —')}</div></div>
       <div class="local-group-label">로컬 흐름 시뮬레이션</div>
@@ -2273,6 +2296,7 @@
     if (activeTab === 'overview') return renderOverviewTab(target);
     if (activeTab === 'live') return renderLiveTab(target);
     if (activeTab === 'connectors') return renderConnectorStudio(target);
+    if (activeTab === 'footprint') return renderFootprintTab(target);
     return renderDetailTab(target);
   }
 

@@ -733,12 +733,10 @@ pub fn cluster_workers_by_sublead(workers: &[LiveWorkerInfo]) -> WorkerClusterPa
                 index_by_addr.entry(w.address.clone()).or_insert(idx);
             }
             if w.address.starts_with("pid:") {
-                if let Some(owner) = w
-                    .owner_address
-                    .as_deref()
-                    .filter(|addr| !addr.is_empty())
-                {
-                    index_by_addr.entry(owner.to_string()).or_insert(idx);
+                // 자식 워커는 sublead의 터미널 주소(전용 호스트)를 owner로 가리킨다. 소속(owner_address=리드)으로는
+                // 색인하지 않는다 — 리드 직속 워커까지 이 클러스터로 묶인다.
+                if let Some(term) = w.terminal_address.as_deref().filter(|addr| !addr.is_empty()) {
+                    index_by_addr.entry(term.to_string()).or_insert(idx);
                 }
             }
             clusters.push(SubleadCluster {
@@ -3528,20 +3526,23 @@ mod tests {
 
     #[test]
     fn cluster_workers_indexes_pid_sublead_by_hosting_terminal_owner() {
-        let mk = |addr: &str, name: &str, slot: LiveWorkerSlot, owner: Option<&str>| {
+        // sublead의 소속(owner)은 리드(t155), 자기 전용 터미널은 terminal_address(tSub). 자식 워커의 owner는 tSub.
+        let mk = |addr: &str, name: &str, slot: LiveWorkerSlot, owner: Option<&str>, term: Option<&str>| {
             LiveWorkerInfo {
                 slot,
                 address: addr.to_string(),
                 owner_address: owner.map(str::to_string),
-                terminal_address: None,
+                terminal_address: term.map(str::to_string),
                 name: name.to_string(),
                 ..worker(addr, name, "dgate", None)
             }
         };
         let workers = vec![
-            mk("pid:111", "sublead-auth", LiveWorkerSlot::Sublead, Some("tSub")),
-            mk("tChild", "coder-hc", LiveWorkerSlot::Coder, Some("tSub")),
-            mk("pid:222", "coder-wrap", LiveWorkerSlot::Coder, Some("tSub")),
+            mk("pid:111", "sublead-auth", LiveWorkerSlot::Sublead, Some("t155"), Some("tSub")),
+            mk("tChild", "coder-hc", LiveWorkerSlot::Coder, Some("tSub"), None),
+            mk("pid:222", "coder-wrap", LiveWorkerSlot::Coder, Some("tSub"), Some("tChild")),
+            // 리드 직속 워커(owner=t155)는 이 클러스터로 묶이면 안 된다.
+            mk("pid:333", "coder-direct", LiveWorkerSlot::Coder, Some("t155"), Some("t333")),
         ];
         let parts = cluster_workers_by_sublead(&workers);
         assert_eq!(parts.clusters.len(), 1);
@@ -3553,6 +3554,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tChild", "pid:222"]
         );
-        assert!(parts.unowned.is_empty());
+        assert_eq!(parts.unowned.iter().map(|w| w.address.as_str()).collect::<Vec<_>>(), vec!["pid:333"]);
     }
 }
