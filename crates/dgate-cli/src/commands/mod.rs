@@ -12,6 +12,7 @@ pub mod hook;
 pub mod merge_train;
 pub mod pipeline;
 pub mod reap;
+pub mod todo_location;
 pub mod record;
 pub mod report;
 pub mod retro;

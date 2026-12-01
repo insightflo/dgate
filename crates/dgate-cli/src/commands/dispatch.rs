@@ -708,6 +708,15 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         let lead_contract = resolve_role_contract_path(&input.repo_dir, &orch_root, "lead")
             .unwrap_or_else(|| ".herdr/roles/lead.md".to_string());
         let prompt = format!("역할계약서 {lead_contract} 를 읽고 대기/수행하라{brief_note}");
+        // TODO 위치 미등록 저장소면 등록 안내 — TODO 파일을 만들 때 `dg todo-location`으로 등록하게 한다.
+        if !input.repo_dir.join(".herdr/todo-path").exists() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "[hint] 이 저장소는 TODO 위치가 미등록이다 — TODO 파일을 만들면 `dg todo-location <위치규칙> --repo {}`로 등록하라(웹 할 일 패널이 바로 읽는다).",
+                input.repo_dir.display()
+            );
+        }
         if let Some(lead_spec) = roster_profile.roles.get(&RoleSlot::Lead) {
             let mut argv = vec![
                 "env".to_string(),
