@@ -12,3 +12,4 @@
 - 전체 계약·설명: dgate 저장소 `skills/dgate/SKILL.md`.
 
 <!-- dgate:end -->
+- **TODO 위치 등록**: 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 `dg todo-location <위치규칙> --repo <루트>`로 등록한다(웹 대시보드 할 일 패널이 바로 읽음). 이미 등록된 저장소는 규칙을 덮어쓰지 말고 그 위치에 만든다.
