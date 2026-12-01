@@ -548,6 +548,10 @@
   body.mode-factory .view-seg.active { color: #2563eb; background: #ffffff; box-shadow: inset 0 0 0 1px rgba(59,130,246,.30), 0 1px 3px rgba(15,23,42,.08); }
   body.mode-factory .wire-seg.active { color: #2563eb; background: #ffffff; box-shadow: inset 0 0 0 1px rgba(59,130,246,.28), 0 1px 3px rgba(15,23,42,.07); }
   body.mode-factory .scope-tab { background: #ffffff; border-color: #d5dee9; color: #64748b; }
+  /* repo 탭 알림 배지 — 그 저장소 리드가 보낸 <hc> 메시지 중 아직 안 열어 본 것 */
+  .scope-tab { position: relative; }
+  .scope-tab .tab-badge { margin-left: 6px; padding: 0 6px; border-radius: 9px; background: var(--amber); color: #1a1300; font-weight: 900; font-size: 10px; line-height: 16px; }
+  body.mode-factory .scope-tab .tab-badge { background: #f59e0b; color: #1a1300; }
   body.mode-factory .scope-tab:hover { color: #0f172a; border-color: #aebdce; }
   body.mode-factory .scope-tab.active { color: #2563eb; border-color: rgba(59,130,246,.46); background: #eff6ff; box-shadow: none; }
   body.mode-factory .btn { background: #0f172a; border-color: #0f172a; color: #ffffff; border-radius: 999px; box-shadow: 0 4px 10px rgba(15,23,42,.10); }
@@ -1712,7 +1716,56 @@
       `<button class="scope-tab ${repoFilter === r ? 'active' : ''}" type="button" data-repo="${esc(r)}">${r === 'all' ? '전체' : esc(r)}</button>`
     ).join('');
     $('repoFilters').querySelectorAll('[data-repo]').forEach(el => {
-      el.addEventListener('click', () => { repoFilter = el.getAttribute('data-repo'); applyScope(); render(); });
+      el.addEventListener('click', () => {
+        repoFilter = el.getAttribute('data-repo');
+        notify.counts[repoFilter] = 0;   // 탭을 열면 그 저장소 알림은 읽은 것으로
+        applyScope(); render();
+      });
+    });
+    renderNotifyBadges();
+  }
+
+  // 리드 알림 배지 — serve가 hc send를 낼 때 쓰는 터미널(user-console)에 쌓이는 <hc from="…">…</hc>를 3초마다 읽어
+  // 새로 온 메시지를 발신 리드의 저장소 탭에 쌓는다. 첫 폴링은 기준선(새 알림 0), 탭 클릭·채팅 열면 해제.
+  const notify = { counts: {}, seen: null, timer: null, last: {} };
+  function parseHcNotes(text) {
+    const out = [];
+    const re = /<hc(?:\s+from="([^"]*)")?>([\s\S]*?)<\/hc>/g;
+    let m;
+    while ((m = re.exec(text))) out.push({ from: (m[1] || '').trim(), body: m[2].replace(/\s+/g, ' ').trim() });
+    return out;
+  }
+  function notifyRepoOf(from) {
+    const l = ((latestRaw && latestRaw.leads) || []).find(x => x.address === from);
+    return l && l.repo_tag && l.repo_tag !== 'unknown' ? l.repo_tag : 'all';
+  }
+  async function pollNotify() {
+    if (document.hidden) return;
+    try {
+      const r = await fetch('/api/notify');
+      const d = await r.json();
+      const notes = parseHcNotes(String(d.text || ''));
+      const keys = notes.map(n => `${n.from}|${n.body.slice(0, 80)}`);
+      if (!notify.seen) { notify.seen = new Set(keys); return; }
+      keys.forEach((k, i) => {
+        if (notify.seen.has(k)) return;
+        notify.seen.add(k);
+        const repo = notifyRepoOf(notes[i].from);
+        notify.counts[repo] = (notify.counts[repo] || 0) + 1;
+        notify.last[repo] = notes[i].body.slice(0, 120);
+      });
+      renderNotifyBadges();
+    } catch (_) {}
+  }
+  function renderNotifyBadges() {
+    document.querySelectorAll('#repoFilters [data-repo]').forEach(el => {
+      const r = el.getAttribute('data-repo');
+      const n = notify.counts[r] || 0;
+      let b = el.querySelector('.tab-badge');
+      if (!n) { if (b) b.remove(); return; }
+      if (!b) { b = document.createElement('span'); b.className = 'tab-badge'; el.appendChild(b); }
+      b.textContent = String(n);
+      b.title = notify.last[r] ? `최근 알림: ${notify.last[r]}` : '리드 알림';
     });
   }
 
@@ -2333,6 +2386,7 @@
       lc.lastAddr = null;
       return;
     }
+    notify.counts[repoFilter] = 0; renderNotifyBadges();
     const addr = leadTargetAddr();
     if (addr !== lc.lastAddr) {
       lc.lastAddr = addr;
@@ -3482,6 +3536,7 @@
     };
   }
 
+  notify.timer = setInterval(pollNotify, 3000);
   window.__dg = { get latest() { return latest; }, get latestRaw() { return latestRaw; }, get repoFilter() { return repoFilter; } };
   fetch('/api/snapshot').then(r => r.json()).then(d => { latestRaw = d; syncRepoFilter(); applyScope(); render(); }).catch(e => { window.__dgInitErr = String((e && e.stack) || e); console.error('[dg] 초기 스냅숏 처리 실패', e); });
   connectSSE();
