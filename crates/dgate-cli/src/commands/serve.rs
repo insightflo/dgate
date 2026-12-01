@@ -419,6 +419,8 @@ const TASK_REPO_CWD_CAP: usize = 16;
 struct TaskRepoCache {
     roots: HashMap<PathBuf, (Instant, PathBuf)>,
     tasks: HashMap<(PathBuf, Option<String>), (Instant, Value)>,
+    /// 저장소 루트 → (조회 시각, branch·head·worktree 수). 60s TTL.
+    git: HashMap<PathBuf, (Instant, Value)>,
     /// repo_tag → 저장소 루트(기동 후 본 것 전부).
     seen: BTreeMap<String, PathBuf>,
 }
@@ -461,6 +463,36 @@ impl TaskRepoCache {
         }
         self.tasks.insert(key, (Instant::now(), data.clone()));
         data
+    }
+
+    /// 저장소의 branch·HEAD·worktree 수(git 프로세스 3회, 60s 캐시). git 저장소가 아니면 빈 객체.
+    fn git_info(&mut self, root: &Path) -> Value {
+        if let Some((at, v)) = self.git.get(root) {
+            if at.elapsed() < Duration::from_secs(60) {
+                return v.clone();
+            }
+        }
+        let v = match git_output(root, &["rev-parse", "--abbrev-ref", "HEAD"], Duration::from_secs(2)) {
+            Some(b) => {
+                let head = git_output(root, &["log", "-1", "--format=%h%x1f%s%x1f%cr"], Duration::from_secs(2));
+                let worktrees = git_output(root, &["worktree", "list", "--porcelain"], Duration::from_secs(2))
+                    .map(|o| parse_git_worktree_count(&o))
+                    .unwrap_or(0);
+                let (hx, s, t) = head
+                    .map(|x| {
+                        let mut it = x.split('\x1f');
+                        (it.next().unwrap_or("").trim().to_string(), it.next().unwrap_or("").trim().to_string(), it.next().unwrap_or("").trim().to_string())
+                    })
+                    .unwrap_or_default();
+                json!({"branch": b.trim(), "head": hx, "head_subject": s, "head_time": t, "worktree_count": worktrees})
+            }
+            None => json!({}),
+        };
+        if self.git.len() >= 64 {
+            self.git.clear();
+        }
+        self.git.insert(root.to_path_buf(), (Instant::now(), v.clone()));
+        v
     }
 
     /// 워커 목록으로 저장소별 할 일 묶음과 seen 목록을 만든다. 반환은 모두 repo_tag 오름차순.
@@ -510,6 +542,7 @@ impl TaskRepoCache {
                 "path": root.to_string_lossy(),
                 "tasks": self.tasks(root),
                 "todo_location": read_todo_location_file(root),
+                "git": self.git_info(root),
             }));
         }
         for (tag, root) in &self.seen {
