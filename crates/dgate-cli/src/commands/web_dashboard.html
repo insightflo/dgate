@@ -1129,7 +1129,7 @@
         <pre class="lc-out" id="lcOut" aria-live="polite"></pre>
         <div class="lc-attach" id="lcAttach"></div>
         <div class="lc-composer">
-          <textarea id="lcText" rows="3" placeholder="리드에게 지시… (⌘/Ctrl+Enter 전송 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
+          <textarea id="lcText" rows="3" placeholder="리드에게 지시… (Enter 전송 · Shift+Enter 줄바꿈 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
           <div class="lc-bar">
             <label class="task-btn lc-pick" title="파일·이미지 첨부">📎<input type="file" id="lcFile" multiple hidden></label>
             <span class="lc-hint" id="lcHint"></span>
@@ -2407,7 +2407,8 @@
   function initLeadConsole() {
     const ta = $('lcText');
     ta.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); sendLeadMessage(); }
+      // Enter = 전송, Shift+Enter = 줄바꿈. ⌘/Ctrl+Enter도 전송으로 둔다(기존 습관 호환).
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendLeadMessage(); }
     });
     // 클립보드에 파일(스크린샷 등)이 있으면 첨부로 올리고, 텍스트는 그대로 입력창에 붙는다.
     ta.addEventListener('paste', (e) => {
