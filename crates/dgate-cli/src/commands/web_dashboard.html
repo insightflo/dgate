@@ -464,6 +464,9 @@
   body.mode-factory .lc-out .lc-md { background: #f1f5f9; border-left-color: #cbd5e1; }
   .lc-out .lc-tbl { display: block; overflow-x: auto; white-space: pre; overflow-wrap: normal; margin: 3px 0; padding: 2px 0 2px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); }
   .lc-out .lc-tr { display: block; }
+  /* 안전망: 감지에 안 걸린 상자 표도 정렬되게 — 전각(한글·한자·이모지 등) 문자를 정확히 2ch 폭으로 고정. */
+  .lc-out .lc-tbl { font-variant-ligatures: none; }
+  .lc-out .lc-w2 { display: inline-block; width: 2ch; text-align: center; overflow: visible; }
   body.mode-factory .lc-out .lc-tbl { background: #f1f5f9; border-left-color: #cbd5e1; }
   /* 웹에서 보낸 지시(steering) 줄 — 청록 사용자 메시지와 구분되는 파랑. */
   .lc-out .lc-r-user.lc-mine { background: rgba(96,165,250,.20); border-left-color: #60a5fa; color: #dbeafe; }
@@ -2530,6 +2533,11 @@
     return map;
   }
 
+  // 전각 문자(한글·CJK·이모지·전각 기호)를 `<span class="lc-w2">`(2ch 고정)로 감싼다. 상자 표가 고정폭 블록(lc-tbl)로 남아도
+  // 브라우저 폰트의 한글 폭이 2칸이 아니어서 열이 어긋나는 일을 막는다. 이미 inner는 이스케이프된 HTML이다.
+  function fixWide(html) {
+    return html.replace(/[^\x00-\u02FF\u2010-\u2027\u2030-\u205E\u2190-\u2BFF]+|[\uFF01-\uFF60\uFFE0-\uFFE6\u{1F300}-\u{1FAFF}\u{20000}-\u{3FFFD}]/gu, m => `<span class="lc-w2">${m}</span>`);
+  }
   function renderLeadOut(text) {
     const lines = String(text || '').split('\n');
     const tgt = leadTarget();
@@ -2556,7 +2564,7 @@
         mdTbl = leadMdTables(lines, dec, k => (lc.sent.includes((lines[k] || '').trimStart()) ? 'user' : roles[k]));
       }
       if (mdTbl[i]) return mdTbl[i].start ? mdTbl[i].html : '';
-      if (tbl[i]) return (tbl[i - 1] ? '' : '<div class="lc-tbl">') + `<span class="lc-tr${r}">${inner}</span>\n` + (tbl[i + 1] ? '' : '</div>');
+      if (tbl[i]) return (tbl[i - 1] ? '' : '<div class="lc-tbl">') + `<span class="lc-tr${r}">${fixWide(inner)}</span>\n` + (tbl[i + 1] ? '' : '</div>');
       if (/^[-─━═=]{6,}$/.test(t)) return `<span class="lc-rule${r}">${inner}</span>\n`;
       if (role === 'sys') return `<span class="lc-dim${r}">${inner}</span>\n`;
       let cls = 'lc-l' + r;
