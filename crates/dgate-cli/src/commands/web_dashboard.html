@@ -468,6 +468,35 @@
   .lc-chip.error { color: #f87171; border-color: rgba(248,113,113,.4); }
   .lc-chip button { background: transparent; border: 0; color: var(--muted); cursor: pointer; font-size: 12px; padding: 0 2px; }
   .lc-composer { padding: 6px 12px 10px; }
+  /* CLI 하단 상태 바 — 리드 화면 맨 아래 상태줄(모델·effort·폴더(브랜치)·토큰·ctx)을 옮겨 보인다. */
+  .lc-footer { display: flex; flex-wrap: wrap; gap: 3px 14px; margin-top: 5px; padding-top: 5px; border-top: 1px dashed rgba(148,163,184,.22); font-family: var(--mono); font-size: 9.5px; color: var(--muted); line-height: 1.35; }
+  .lc-footer:empty { display: none; }
+  .lc-footer .lf { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .lc-footer .lf.model { color: var(--teal); font-weight: 800; }
+  .lc-footer .lf.cwd { color: var(--cyan); }
+  .lc-footer .lf.ctx { color: var(--amber); font-weight: 800; }
+  body.mode-factory .lc-footer { color: #64748b; } body.mode-factory .lc-footer .lf.model { color: #0f766e; }
+  /* / 명령 메뉴 */
+  .lc-cmd { position: relative; }
+  .lc-cmd .cmd-list { position: absolute; left: 0; right: 0; bottom: 100%; z-index: 8; margin-bottom: 4px; max-height: 180px; overflow: auto; border: 1px solid rgba(45,212,191,.35); border-radius: 8px; background: rgba(2,6,23,.98); box-shadow: 0 8px 30px rgba(0,0,0,.5); font-family: var(--mono); font-size: 11px; }
+  .lc-cmd .cmd-item { display: flex; gap: 8px; padding: 5px 10px; cursor: pointer; color: #c4cedb; }
+  .lc-cmd .cmd-item.on, .lc-cmd .cmd-item:hover { background: rgba(45,212,191,.14); color: #ccfbf1; }
+  .lc-cmd .cmd-item .c { color: var(--teal); font-weight: 800; min-width: 92px; }
+  .lc-cmd .cmd-item .d { color: var(--muted); }
+  body.mode-factory .lc-cmd .cmd-list { background: #ffffff; }
+  /* 단축 지시 칩 — 누르면 즉시 전송. Alt+1~9 / ⌘⇧1~9 키보드도. ×로 삭제, +로 추가(입력창 내용 또는 직접 입력). */
+  .lc-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 6px; }
+  .lc-quick:empty { display: none; }
+  .lc-quick .q-chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid rgba(45,212,191,.35); background: rgba(45,212,191,.10); color: #ccfbf1; border-radius: 999px; padding: 2px 8px; font-size: 10.5px; font-weight: 700; cursor: pointer; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lc-quick .q-chip:hover { background: rgba(45,212,191,.22); }
+  .lc-quick .q-chip .q-key { color: var(--muted); font-weight: 800; font-size: 9px; margin-right: 2px; }
+  .lc-quick .q-chip .q-x { color: var(--muted); font-size: 11px; margin-left: 2px; padding: 0 2px; }
+  .lc-quick .q-chip .q-x:hover { color: var(--rose); }
+  .lc-quick .q-add, .lc-quick .q-save { border: 1px dashed rgba(148,163,184,.4); background: transparent; color: var(--muted); border-radius: 999px; padding: 2px 8px; font-size: 10.5px; cursor: pointer; font-family: inherit; }
+  .lc-quick .q-add:hover, .lc-quick .q-save:hover { color: var(--teal); border-color: var(--teal); }
+  .lc-quick .q-input { flex: 1 1 160px; min-width: 120px; border: 1px solid var(--line); border-radius: 7px; background: rgba(255,255,255,.04); color: var(--text); font: inherit; font-size: 11px; padding: 3px 7px; }
+  body.mode-factory .lc-quick .q-chip { background: #ccfbf1; color: #134e4a; border-color: #5eead4; }
+  body.mode-factory .lc-quick .q-input { background: #f8fafc; color: #0f172a; }
   .lc-composer textarea { width: 100%; resize: vertical; min-height: 54px; max-height: 180px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.04); color: var(--text); font: inherit; font-size: 11.5px; line-height: 1.4; padding: 7px 9px; box-sizing: border-box; }
   .lc-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .lc-pick { display: inline-flex; cursor: pointer; }
@@ -1213,7 +1242,10 @@
         <pre class="lc-out" id="lcOut" aria-live="polite"></pre>
         <div class="lc-attach" id="lcAttach"></div>
         <div class="lc-composer">
+          <div class="lc-cmd" id="lcCmd" hidden></div>
+          <div class="lc-quick" id="lcQuick" aria-label="단축 지시"></div>
           <textarea id="lcText" rows="3" placeholder="리드에게 지시… (Enter 전송 · Shift+Enter 줄바꿈 · ↑/↓ 이전 입력 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
+          <div class="lc-footer" id="lcFooter" title="리드 CLI 화면 하단 상태 (원문 그대로)"></div>
           <div class="lc-bar">
             <label class="task-btn lc-pick" title="파일·이미지 첨부">📎<input type="file" id="lcFile" multiple hidden></label>
             <span class="lc-hint" id="lcHint"></span>
@@ -2420,6 +2452,75 @@
 
   // 리드 콘솔 — Lead 카드를 고르면 인스펙터 하단에 돈다. 출력은 2초마다 `hc read`, 전송은 `hc send`,
   // 첨부는 `hc put`(herdr 상태 디렉터리에 착륙 → 경로를 메시지 끝에 붙인다). 서버는 리드 주소만 받는다.
+  // `/` 명령 — 리드 CLI의 슬래시 명령. 목록은 정적(실제 명령은 CLI가 해석; hc send는 그대로 입력). Tab/Enter 완성, ↑↓ 이동, Esc 닫기.
+  const SLASH_COMMANDS = {
+    pi: [['/compact', '컨텍스트 압축'], ['/clear', '세션 초기화'], ['/model', '모델 변경'], ['/think', '사고 강도'], ['/skill', '스킬 호출 (/skill:name)'], ['/session', '세션 목록·전환'], ['/export', '대화 내보내기'], ['/help', '도움말'], ['/quit', '종료']],
+    agy: [['/clear', '세션 초기화'], ['/compact', '컨텍스트 압축'], ['/model', '모델 변경'], ['/effort', 'effort 변경'], ['/cost', '비용·토큰'], ['/mcp', 'MCP 도구'], ['/review', '코드 리뷰 요청'], ['/help', '도움말'], ['/exit', '종료']],
+    claude: [['/clear', '세션 초기화'], ['/compact', '컨텍스트 압축'], ['/model', '모델 변경'], ['/cost', '비용·토큰'], ['/memory', '메모리 편집'], ['/review', '코드 리뷰 요청'], ['/help', '도움말'], ['/exit', '종료']],
+    codex: [['/new', '새 대화'], ['/compact', '컨텍스트 압축'], ['/model', '모델 변경'], ['/diff', '변경 diff'], ['/status', '상태'], ['/help', '도움말'], ['/quit', '종료']],
+  };
+  const SLASH_FALLBACK = [['/compact', '컨텍스트 압축'], ['/clear', '세션 초기화'], ['/model', '모델 변경'], ['/help', '도움말']];
+  let cmdIdx = 0;
+  function slashCommands() {
+    const t = leadTarget();
+    const cli = String((t && t.cli) || '').toLowerCase();
+    return SLASH_COMMANDS[cli] || SLASH_FALLBACK;
+  }
+  function renderCmdMenu() {
+    const ta = $('lcText');
+    const box = $('lcCmd');
+    if (!ta || !box) return;
+    const v = ta.value;
+    const m = /^\/([\w:-]*)$/.exec(v);
+    if (!m) { box.hidden = true; box.innerHTML = ''; return; }
+    const list = slashCommands().filter(([c]) => c.startsWith('/' + m[1]));
+    if (!list.length) { box.hidden = true; box.innerHTML = ''; return; }
+    if (cmdIdx >= list.length) cmdIdx = 0;
+    box.innerHTML = `<div class="cmd-list">${list.map(([c, d], i) => `<div class="cmd-item${i === cmdIdx ? ' on' : ''}" data-cmd="${esc(c)}"><span class="c">${esc(c)}</span><span class="d">${esc(d)}</span></div>`).join('')}</div>`;
+    box.hidden = false;
+  }
+  function pickCmd() {
+    const item = $('lcCmd') && $('lcCmd').querySelector('.cmd-item.on');
+    const c = item ? item.getAttribute('data-cmd') : null;
+    if (!c) return false;
+    $('lcText').value = c + ' ';
+    $('lcCmd').hidden = true;
+    $('lcText').focus();
+    return true;
+  }
+  // 단축 지시 — 저장목록(localStorage dgate.lead.quick). 기본 4개. 키: Alt+1~9 또는 ⌘/Ctrl+Shift+1~9 → 해당 번째 전송.
+  const QUICK_DEFAULTS = ['계속 진행', '지금 상황 한 줄로 보고', '잠깐 멈추고 결정 기다려', '오늘 작업 여기까지 — 정리·보고 후 종료'];
+  let savedQuick = []; try { savedQuick = JSON.parse(readRawPref('dgate.lead.quick') || 'null') || null; } catch (_) { savedQuick = null; }
+  let quickOpen = false;
+  function quickList() { return Array.isArray(savedQuick) ? savedQuick : QUICK_DEFAULTS.slice(); }
+  function saveQuick(list) { savedQuick = list; writeWirePref('dgate.lead.quick', JSON.stringify(list)); }
+  function renderQuick() {
+    const el = $('lcQuick');
+    if (!el) return;
+    const list = quickList();
+    el.innerHTML = list.map((q, i) =>
+      `<button type="button" class="q-chip" data-q-send="${i}" title="Alt+${i + 1} · 클릭하면 즉시 전송"><span class="q-key">${i + 1}</span><span class="q-text">${esc(q)}</span><span class="q-x" data-q-del="${i}" title="삭제">×</span></button>`
+    ).join('') + (quickOpen
+      ? `<input class="q-input" id="lcQuickInput" placeholder="단축 지시 문구 입력 후 Enter" maxlength="200"><button type="button" class="q-save" data-q-save>저장</button><button type="button" class="q-add" data-q-add title="입력창 내용으로 추가">입력창 내용으로</button>`
+      : `<button type="button" class="q-add" data-q-add title="단축 지시 추가">+ 단축</button>`);
+    const inp = $('lcQuickInput');
+    if (inp) {
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); commitQuickInput(); } if (e.key === 'Escape') { quickOpen = false; renderQuick(); } });
+      inp.focus();
+    }
+  }
+  function commitQuickInput() {
+    const inp = $('lcQuickInput');
+    const v = inp ? inp.value.trim() : '';
+    if (v) { const list = quickList(); if (!list.includes(v)) list.push(v); saveQuick(list); }
+    quickOpen = false; renderQuick();
+  }
+  function sendQuick(i) {
+    const q = quickList()[i];
+    if (q === undefined) return;
+    $('lcText').value = q;
+    sendLeadMessage();
+  }
   let savedSent = []; try { savedSent = JSON.parse(readRawPref('dgate.lead.sent') || '[]'); } catch (_) { savedSent = []; }
   // 입력 이력(herdr처럼 ↑/↓) — 브라우저에 최근 100건 저장. histIdx=null은 새 입력 중.
   let savedHist = []; try { savedHist = JSON.parse(readRawPref('dgate.lead.history') || '[]'); } catch (_) { savedHist = []; }
@@ -2585,10 +2686,27 @@
     const roles = classifyLeadLines(lines, (tgt && tgt.cli) || '');
     const tbl = leadTableMask(lines);
     let mdTbl;
-    let block = 0;
+    // 화면 맨 아래 CLI 상태 블록(바로가기·모델·폴더(브랜치)·토큰·ctx·빈 프롬프트)은 본문에서 빼고 하단 상태 바로 보낸다.
+    let fs = lines.length;
+    while (fs > 0 && !(lines[fs - 1] || '').trim()) fs--;
+    let fe = fs;
+    while (fs > 0) {
+      const t = (lines[fs - 1] || '').trim();
+      if (!t) break;
+      if (roles[fs - 1] === 'sys' || /^>\s*$/.test(t)) { fs--; continue; }
+      break;
+    }
+    const footerLines = lines.slice(fs, fe).map(l => l.trim()).filter(l => l && !/^>\s*$/.test(l) && !/^[-─━═=]{6,}$/.test(l));
+    const footer = $('lcFooter');
+    if (footer) footer.innerHTML = footerLines.map(l => {
+      const cls = /ctx\s*\d|%\s*\(|CH\d|\(auto\)|•|^auto\b|^manual\b|\b(max|high|medium|low|xhigh)\b/i.test(l) && !/^\?/.test(l) ? (/^ctx|^\d/.test(l) ? 'ctx' : 'model') : (/^[~\/]|\([\w./-]+\)$/.test(l) ? 'cwd' : '');
+      return `<span class="lf ${cls}">${esc(l)}</span>`;
+    }).join('');
+    const bodyEnd = fs;    let block = 0;
     let prevBlank = true;
     return lines.map((raw, i) => {
       const line = raw.replace(/\s+$/, '');
+      if (i >= bodyEnd) return '\n';
       if (!line.trim()) { prevBlank = true; return '\n'; }
       if (prevBlank) block++;
       prevBlank = false;
@@ -2721,7 +2839,13 @@
     const ta = $('lcText');
     ta.addEventListener('keydown', (e) => {
       // Enter = 전송, Shift+Enter = 줄바꿈. ⌘/Ctrl+Enter도 전송으로 둔다(기존 습관 호환).
+      // / 명령 메뉴가 열려 있으면 ↑↓ 이동·Tab/Enter 완성·Esc 닫기가 우선한다.
+      if (!$('lcCmd').hidden && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); const n = $('lcCmd').querySelectorAll('.cmd-item').length; cmdIdx = (cmdIdx + (e.key === 'ArrowDown' ? 1 : n - 1)) % n; renderCmdMenu(); return; }
+      if (!$('lcCmd').hidden && (e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) { e.preventDefault(); pickCmd(); return; }
+      if (!$('lcCmd').hidden && e.key === 'Escape') { e.preventDefault(); $('lcCmd').hidden = true; return; }
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendLeadMessage(); return; }
+      // 단축 지시: Alt+1~9 또는 ⌘/Ctrl+Shift+1~9 → 해당 번째 즉시 전송
+      if ((e.altKey || ((e.metaKey || e.ctrlKey) && e.shiftKey)) && /^Digit[1-9]$/.test(e.code)) { e.preventDefault(); sendQuick(Number(e.code.slice(5)) - 1); return; }
       // ↑/↓ = 이전·다음 입력. 여러 줄일 때는 첫 줄에서 ↑, 마지막 줄에서 ↓일 때만 동작(그 밖에는 커서 이동).
       if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const pos = ta.selectionStart;
@@ -2741,6 +2865,8 @@
         ta.setSelectionRange(ta.value.length, ta.value.length);
       }
     });
+    ta.addEventListener('input', () => { cmdIdx = 0; renderCmdMenu(); });
+    ta.addEventListener('blur', () => setTimeout(() => { const b = $('lcCmd'); if (b) b.hidden = true; }, 150));
     // 클립보드에 파일(스크린샷 등)이 있으면 첨부로 올리고, 텍스트는 그대로 입력창에 붙는다.
     ta.addEventListener('paste', (e) => {
       const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
@@ -2780,7 +2906,27 @@
     initLeadFontWheel();
     applyLeadFontSize();
     syncLeadPause();
+    renderQuick();
     syncMobileLayout();
+    document.addEventListener('click', e => {
+      const del = e.target.closest('[data-q-del]');
+      if (del) { e.stopPropagation(); const list = quickList(); list.splice(num(del.getAttribute('data-q-del')), 1); saveQuick(list); renderQuick(); return; }
+      const add = e.target.closest('[data-q-add]');
+      if (add) {
+        if (add.getAttribute('title') === '입력창 내용으로') {
+          const v = $('lcText').value.trim();
+          if (v) { const list = quickList(); if (!list.includes(v)) list.push(v); saveQuick(list); }
+          quickOpen = false; renderQuick(); return;
+        }
+        quickOpen = true; renderQuick(); return;
+      }
+      const save = e.target.closest('[data-q-save]');
+      if (save) { commitQuickInput(); return; }
+      const send = e.target.closest('[data-q-send]');
+      if (send) { sendQuick(num(send.getAttribute('data-q-send'))); }
+      const cmd = e.target.closest('[data-cmd]');
+      if (cmd) { $('lcText').value = cmd.getAttribute('data-cmd') + ' '; $('lcCmd').hidden = true; $('lcText').focus(); }
+    });
   }
   // 글자 크기(px) — 브라우저에 저장. A−/A+ 버튼과 ⌘/Ctrl+휠(콘솔 위)로 8~18px 사이에서 조절.
   function setLeadFontSize(px) {
