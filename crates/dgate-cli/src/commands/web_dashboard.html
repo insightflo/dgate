@@ -134,11 +134,26 @@
   body.mode-factory .col-resizer:hover::before, body.mode-factory .col-resizer.dragging::before { background: #2563eb; }
   /* Left todo pane — 저장소별 할 일 묶음(인스펙터 탭에서 분리, 항상 보임/상단 버튼으로 접기) */
   .todo-pane {
-    min-height: 0; overflow: auto; padding: 12px 13px 18px;
+    min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding: 0;
     border-right: 1px solid var(--border); background: rgba(11, 15, 24, 0.95);
     box-shadow: 18px 0 42px rgba(0,0,0,.20);
   }
   body.todo-collapsed .todo-pane { display: none; }
+  .todo-body { flex: 1 1 0; min-height: 0; overflow: auto; padding: 12px 13px 18px; }
+  /* worktree 독 — 할 일 패널 아래. 오른쪽 채팅 독과 같은 방식: 분리바 드래그로 높이 조절(저장), 더블클릭 기본. */
+  .todo-wt-resizer { flex: 0 0 16px; position: relative; cursor: row-resize; background: rgba(148,163,184,.10); border-top: 1px solid rgba(148,163,184,.35); border-bottom: 1px solid rgba(245,158,11,.6); touch-action: none; z-index: 3; }
+  .todo-wt-resizer::after { content: ""; position: absolute; left: 50%; top: 6px; width: 56px; height: 4px; margin-left: -28px; border-radius: 2px; background: repeating-linear-gradient(90deg, rgba(148,163,184,.9) 0 3px, transparent 3px 7px); }
+  .todo-wt-resizer:hover, .todo-wt-resizer.dragging { background: rgba(245,158,11,.22); }
+  .todo-wt-resizer:hover::after, .todo-wt-resizer.dragging::after { background: repeating-linear-gradient(90deg, var(--amber) 0 3px, transparent 3px 7px); }
+  .todo-wt-dock { flex: 0 0 var(--tw-h, 38%); min-height: 110px; overflow: auto; padding: 8px 13px 12px; border-top: 0; background: rgba(2,6,23,.55); }
+  .todo-wt-dock[hidden] { display: none; }
+  .todo-wt-dock .wt-dock-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .todo-wt-dock .wt-dock-head .section-title { margin: 0; flex: 1; }
+  .todo-wt-dock .wt-repo { margin: 6px 0 2px; color: var(--amber); font-weight: 850; font-size: 10px; letter-spacing: .5px; }
+  .todo-wt-dock .wt-repo.warn { color: var(--rose); }
+  body.mode-factory .todo-wt-dock { background: #f8fafc; }
+  body.mode-factory .todo-wt-resizer { background: #e2e8f0; }
+  body.mode-factory .todo-wt-resizer:hover, body.mode-factory .todo-wt-resizer.dragging { background: #fde68a; }
   .todo-pane .detail-card { border: 0; background: transparent; padding: 0; box-shadow: none; }
   body.mode-factory .todo-pane { background: #ffffff; border-right-color: #dbe3ed; box-shadow: 14px 0 30px rgba(15,23,42,.045); }
   .btn.on { border-color: var(--teal); color: var(--teal); }
@@ -778,6 +793,16 @@
   .task-error { color: var(--rose); font-size: 10.5px; flex: 1; overflow-wrap: anywhere; }
   .task-repo-git { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: -2px 0 6px; font-family: var(--mono); font-size: 9.5px; color: var(--muted); }
   .task-repo-git .git-branch { color: var(--teal); font-weight: 800; }
+  .task-repo-git .wt-toggle { cursor: pointer; border: 1px solid rgba(148,163,184,.3); border-radius: 5px; padding: 0 5px; color: var(--text); font-weight: 800; }
+  .task-repo-git .wt-toggle:hover { border-color: var(--teal); color: var(--teal); }
+  .task-repo-git .wt-toggle.warn { color: var(--rose); border-color: rgba(244,63,94,.55); background: rgba(244,63,94,.12); }
+  .task-wt-list { margin: -2px 0 8px; padding: 6px 8px; border: 1px solid rgba(148,163,184,.18); border-radius: 6px; background: rgba(148,163,184,.05); font-family: var(--mono); font-size: 9.5px; max-height: 260px; overflow: auto; }
+  .task-wt-list .wt-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; padding: 2px 0; border-bottom: 1px dashed rgba(148,163,184,.12); }
+  .task-wt-list .wt-row:last-child { border-bottom: 0; }
+  .task-wt-list .wt-path { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-wt-list .wt-branch { color: var(--teal); font-weight: 800; white-space: nowrap; }
+  .task-wt-list .wt-head { color: var(--soft); white-space: nowrap; }
+  body.mode-factory .task-wt-list { background: #f8fafc; }
   .task-repo-git .git-head { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
   .task-repo-loc { color: var(--cyan); font-family: var(--mono); font-size: 9.5px; margin: -2px 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .task-btn.on { border-color: var(--cyan); color: var(--cyan); }
@@ -2956,6 +2981,57 @@
     return { rows, hidden: all.length - shown.length, openOnly, openCount: parsed.filter(r => !r.done).length };
   }
 
+  let wtOpenFor = null;   // worktree 독을 연 저장소 경로(null이면 독 닫힘)
+  const WT_WARN = 5;
+  // worktree 독 — 모든 저장소의 worktree를 저장소별로 묶어 보인다(감사용). 기준(WT_WARN) 초과 저장소는 경고색.
+  function renderTodoWtDock() {
+    const dock = $('todoWtDock');
+    const rz = $('todoWtResizer');
+    if (!dock || !rz) return;
+    const open = Boolean(wtOpenFor);
+    dock.hidden = !open;
+    rz.hidden = !open;
+    if (!open) return;
+    const blocks = taskBlocks(latest);
+    const parts = blocks.map(b => {
+      const g = (b.git && b.git.branch) ? b.git : (b.kind === 'base' && latest && latest.local_repo ? latest.local_repo : null);
+      const wts = (g && Array.isArray(g.worktrees)) ? g.worktrees : [];
+      if (!wts.length) return '';
+      const n = num(g.worktree_count) || wts.length;
+      const root = b.path || '';
+      const rows = wts.map(w => {
+        const rel = String(w.path || '').startsWith(root) ? (String(w.path).slice(root.length).replace(/^\//, '') || '.') : String(w.path || '').replace(/^\/Users\/[^/]+\//, '~/');
+        return `<div class="wt-row" title="${esc(w.path || '')}"><span class="wt-path">${esc(rel)}</span><span class="wt-branch">${esc(w.branch || '(detached)')}</span><span class="wt-head">${esc(String(w.head || '').slice(0, 7))}</span></div>`;
+      }).join('');
+      return `<div class="wt-repo${n > WT_WARN ? ' warn' : ''}">${esc(b.name)} · worktree ${n}${n > WT_WARN ? ' ⚠ 기준(' + WT_WARN + ') 초과' : ''}</div><div class="task-wt-list" style="max-height:none">${rows}</div>`;
+    }).join('');
+    dock.innerHTML = `<div class="wt-dock-head"><div class="section-title">worktree 목록 · 감시</div><span class="local-link-meta">높이: 드래그 · 더블클릭 기본</span><button class="task-btn icon" type="button" data-task-act="wt-toggle" data-path="${esc(wtOpenFor)}" title="닫기">✕</button></div>${parts || '<div class="empty-detail">worktree 정보 없음</div>'}`;
+    if (wtOpenFor) { const el = dock.querySelector('.wt-repo'); if (el) el.scrollIntoView({ block: 'nearest' }); }
+  }
+  function initTodoWtResizer() {
+    const rz = $('todoWtResizer');
+    const pane = $('todoPane');
+    if (!rz || !pane) return;
+    const clampH = hh => Math.max(90, Math.min(pane.clientHeight - 120, hh));
+    const saved = parseInt(readRawPref('dgate.tasks.wtH'), 10);
+    if (Number.isFinite(saved)) pane.style.setProperty('--tw-h', clampH(saved) + 'px');
+    rz.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = $('todoWtDock').getBoundingClientRect().height;
+      try { rz.setPointerCapture(e.pointerId); } catch (_) {}
+      rz.classList.add('dragging');
+      // 아래 독: 분리바를 위로 올리면 커진다.
+      const move = ev => pane.style.setProperty('--tw-h', clampH(startH + (startY - ev.clientY)) + 'px');
+      const up = () => {
+        rz.classList.remove('dragging');
+        rz.removeEventListener('pointermove', move); rz.removeEventListener('pointerup', up); rz.removeEventListener('pointercancel', up);
+        writeWirePref('dgate.tasks.wtH', String(Math.round($('todoWtDock').getBoundingClientRect().height)));
+      };
+      rz.addEventListener('pointermove', move); rz.addEventListener('pointerup', up); rz.addEventListener('pointercancel', up);
+    });
+    rz.addEventListener('dblclick', () => { pane.style.removeProperty('--tw-h'); writeWirePref('dgate.tasks.wtH', ''); });
+  }
   function taskRepoBlockHtml(b, pinned) {
     const t = b.tasks;
     const total = t ? num(t.total) : 0;
@@ -2974,8 +3050,12 @@
     // branch · worktree 수 · HEAD — 기준 저장소는 local_repo, 그 밖은 task_repos[].git(60s 캐시).
     const g0 = b.git && b.git.branch ? b.git : (b.kind === 'base' && latest && latest.local_repo ? latest.local_repo : null);
     const g = g0 && g0.branch ? { ...g0, head: g0.head_subject ? g0.head : String(g0.head || '').split(' ')[0], head_subject: g0.head_subject || String(g0.head || '').split(' ').slice(1).join(' ') } : null;
+    const wtN = g ? num(g.worktree_count) : 0;
+    const wtWarn = wtN > WT_WARN;
+    const wtOpen = wtOpenFor === b.path;
+    const wtBtn = g ? `<span class="wt-toggle${wtWarn ? ' warn' : ''}" data-task-act="wt-toggle" data-path="${esc(b.path)}" title="worktree 목록 ${wtOpen ? '닫기' : '열기'}${wtWarn ? ` — 기준(${WT_WARN}개) 초과` : ''}">wt ${wtN}${wtWarn ? ' ⚠' : ''}${wtOpen ? ' ▴' : ' ▾'}</span>` : '';
     const gitLine = g && g.branch
-      ? `<div class="task-repo-git" title="${esc(g.head_subject || g.head || '')}"><span class="git-branch">⎇ ${esc(g.branch)}</span><span>wt ${num(g.worktree_count)}</span>${g.head ? `<span class="git-head">${esc(String(g.head).split(' ')[0].slice(0, 8))}${g.head_subject ? ' ' + esc(String(g.head_subject).slice(0, 48)) : ''}${g.head_time ? ' · ' + esc(g.head_time) : ''}</span>` : ''}</div>`
+      ? `<div class="task-repo-git" title="${esc(g.head_subject || g.head || '')}"><span class="git-branch">⎇ ${esc(g.branch)}</span>${wtBtn}${g.head ? `<span class="git-head">${esc(String(g.head).split(' ')[0].slice(0, 8))}${g.head_subject ? ' ' + esc(String(g.head_subject).slice(0, 48)) : ''}${g.head_time ? ' · ' + esc(g.head_time) : ''}</span>` : ''}</div>`
       : '';
     let body;
     if (b.loading) {
@@ -3119,6 +3199,7 @@
     if (act === 'open-only') { writeWirePref('dgate.tasks.openOnly', readRawPref('dgate.tasks.openOnly') === '1' ? '' : '1'); render(); return; }
     if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
     if (act === 'loc-open') { taskLocOpenFor = taskLocOpenFor === path ? null : path; render(); return; }
+    if (act === 'wt-toggle') { wtOpenFor = wtOpenFor === path ? null : path; render(); return; }   // 같은 저장소再클릭·✕은 닫기
     if (act === 'pin' && path && !pinnedTaskRepos.includes(path)) {
       pinnedTaskRepos.push(path); writeTaskPins(); fetchPinnedTasks(); render(); return;
     }
@@ -3168,7 +3249,14 @@
       (host || card).appendChild(locPanel);
     }
     if (addPanel) card.appendChild(addPanel);
-    target.replaceChildren(card);
+    // 아래 worktree 독 — 본문은 스크롤 영역, 독은 분리바로 높이 조절.
+    if (!target.querySelector('.todo-body')) {
+      target.innerHTML = '<div class="todo-body"></div><div class="todo-wt-resizer" id="todoWtResizer" role="separator" aria-orientation="horizontal" title="드래그로 worktree 목록 높이 조절 · 더블클릭 기본"></div><section class="todo-wt-dock" id="todoWtDock" aria-label="worktree 목록" hidden></section>';
+      initTodoWtResizer();
+    }
+    const body = target.querySelector('.todo-body');
+    body.replaceChildren(card);
+    renderTodoWtDock();
     if (key && activePanel) {
       const next = activePanel.querySelector(`[data-el="${key}"]`);
       if (next) {
