@@ -447,6 +447,12 @@
   .lc-out .lc-r-tool { color: #8b98ab; border-left-color: rgba(148,163,184,.35); padding-left: 14px; }
   .lc-out .lc-r-thought { color: #b0aec4; font-style: italic; }
   .lc-out .lc-r-sys { color: var(--muted); }
+  /* 마크다운 표(| a | b | + |---|)는 진짜 table로 — 고정폭 폰트에서는 한글 폭이 2칸이 아니라 열이 어긋난다. */
+  .lc-out .lc-md { display: block; overflow-x: auto; margin: 4px 0; padding: 4px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); white-space: normal; }
+  .lc-out .lc-md table { border-collapse: collapse; font-family: var(--mono); font-size: .95em; }
+  .lc-out .lc-md th, .lc-out .lc-md td { padding: 3px 12px 3px 0; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(148,163,184,.18); white-space: normal; overflow-wrap: anywhere; }
+  .lc-out .lc-md th { color: var(--muted); font-weight: 800; }
+  body.mode-factory .lc-out .lc-md { background: #f1f5f9; border-left-color: #cbd5e1; }
   .lc-out .lc-tbl { display: block; overflow-x: auto; white-space: pre; overflow-wrap: normal; margin: 3px 0; padding: 2px 0 2px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); }
   .lc-out .lc-tr { display: block; }
   body.mode-factory .lc-out .lc-tbl { background: #f1f5f9; border-left-color: #cbd5e1; }
@@ -2451,11 +2457,44 @@
     }
     return mask;
   }
+  // 마크다운 표 블록 — 첫 줄이 `|…|`이고 둘째 줄이 `|---|---|` 구분선인 연속 줄. 터미널 폭에서 셀이 잘려 다음 줄로
+  // 넘어간 행(셀 수가 머리글보다 적은 줄)은 앞 행에 다시 붙인다. 반환: 줄 index → {start, end, html}
+  function leadMdTables(lines, innerOf, roleOf) {
+    const cellsOf = l => l.trim().replace(/^\|/, '').replace(/\|\s*$/, '').split('|').map(s => s.trim());
+    const isSep = l => /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(l) && !/[A-Za-z0-9가-힣]/.test(l);
+    const map = {};
+    let i = 0;
+    while (i < lines.length) {
+      const l0 = (lines[i] || '').trim();
+      if (!(l0.startsWith('|') && (l0.match(/\|/g) || []).length >= 2 && i + 1 < lines.length && isSep(lines[i + 1] || ''))) { i++; continue; }
+      const head = cellsOf(l0);
+      const n = head.length;
+      const rows = [];
+      let j = i + 2;
+      for (; j < lines.length; j++) {
+        const t = (lines[j] || '').trim();
+        if (!t.startsWith('|')) break;
+        const c = cellsOf(lines[j]);
+        if (c.length === n) rows.push(c);
+        else if (rows.length && rows[rows.length - 1].length < n) {
+          const prev = rows[rows.length - 1];
+          c.forEach(cell => { if (prev.length < n) prev.push(cell); else prev[prev.length - 1] += ' ' + cell; });
+        } else rows.push(c);
+      }
+      const html = `<div class="lc-md lc-r-${roleOf(i)}"><table><thead><tr>${head.map(x => `<th>${innerOf(x)}</th>`).join('')}</tr></thead>` +
+        `<tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td>${innerOf(r[k] || '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>\n`;
+      map[i] = { start: true, html };
+      for (let k = i + 1; k < j; k++) map[k] = { start: false };
+      i = j;
+    }
+    return map;
+  }
   function renderLeadOut(text) {
     const lines = String(text || '').split('\n');
     const tgt = leadTarget();
     const roles = classifyLeadLines(lines, (tgt && tgt.cli) || '');
     const tbl = leadTableMask(lines);
+    let mdTbl;
     let block = 0;
     let prevBlank = true;
     return lines.map((raw, i) => {
@@ -2471,6 +2510,11 @@
         .replace(/(https?:\/\/[^\s)\]]+|PR #\d+|#\d{3,}|~?\/[\w./-]+\/[\w.-]+)/g, '<span class="lc-link">$1</span>')
         .replace(/`([^`]+)`/g, '<span class="lc-code">$1</span>')
         .replace(/\*\*([^*]+)\*\*/g, '<span class="lc-b">$1</span>');
+      if (!mdTbl) {
+        const dec = s => esc(s).replace(/`([^`]+)`/g, '<span class="lc-code">$1</span>').replace(/\*\*([^*]+)\*\*/g, '<span class="lc-b">$1</span>');
+        mdTbl = leadMdTables(lines, dec, k => (lc.sent.includes((lines[k] || '').trimStart()) ? 'user' : roles[k]));
+      }
+      if (mdTbl[i]) return mdTbl[i].start ? mdTbl[i].html : '';
       if (tbl[i]) return (tbl[i - 1] ? '' : '<div class="lc-tbl">') + `<span class="lc-tr${r}">${inner}</span>\n` + (tbl[i + 1] ? '' : '</div>');
       if (/^[-─━═=]{6,}$/.test(t)) return `<span class="lc-rule${r}">${inner}</span>\n`;
       if (role === 'sys') return `<span class="lc-dim${r}">${inner}</span>\n`;
