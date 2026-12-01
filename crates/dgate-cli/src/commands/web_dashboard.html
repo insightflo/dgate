@@ -1756,7 +1756,8 @@
   function setAddrPill(id, obj) {
     const el = $(id);
     if (!el) return;
-    const a = String((obj && obj.address) || '').trim();
+    // 자기 hc 터미널(t61m)이 있으면 그걸, 없으면 pid:/os: 주소.
+    const a = String((obj && (obj.terminal_address || obj.address)) || '').trim();
     el.hidden = !a;
     el.textContent = a;
   }
