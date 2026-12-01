@@ -395,16 +395,22 @@
   @keyframes pulse { 50% { opacity: .35; transform: scale(.78); } }
   .insp-body { min-height: 0; flex: 1; overflow-y: auto; padding: 14px; }
   /* 리드 콘솔 — Lead 선택 시 인스펙터 하단에 독. 출력(hc read) + 입력(hc send) + 첨부(hc put). */
-  .lead-console { flex: 0 0 auto; display: flex; flex-direction: column; height: var(--lc-h, 46%); min-height: 230px; border-top: 1px solid var(--line); background: rgba(11,15,24,.6); }
+  /* 채팅 독 — 인스펙터와 톤·경계·헤더 띠로 확실히 구분 */
+  .lead-console { flex: 0 0 auto; display: flex; flex-direction: column; height: var(--lc-h, 46%); min-height: 230px; border-top: 2px solid rgba(45,212,191,.55); background: linear-gradient(180deg, rgba(2,6,23,.98), rgba(6,12,26,.98)); box-shadow: inset 0 14px 24px -18px rgba(45,212,191,.35), 0 -10px 30px rgba(0,0,0,.35); position: relative; }
+  .lead-console::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: linear-gradient(90deg, var(--teal), rgba(45,212,191,.15)); pointer-events: none; }
+  body.mode-factory .lead-console { background: #f8fafc; border-top-color: #0f766e; box-shadow: inset 0 14px 24px -18px rgba(15,118,110,.35); }
+  body.mode-factory .lead-console::before { background: linear-gradient(90deg, #0f766e, rgba(15,118,110,.1)); }
   .lead-console.collapsed { height: auto !important; min-height: 0; }
   /* 인스펙터 본문(구성 요소 탐색) ↔ 리드 콘솔 가로 디바이더 — 드래그로 위/아래 영역 너비(높이) 조절 */
-  .lc-resizer { flex: 0 0 6px; position: relative; cursor: row-resize; background: transparent; touch-action: none; }
-  .lc-resizer::before { content: ""; position: absolute; left: 10px; right: 10px; top: 2px; height: 2px; border-radius: 1px; background: var(--line); transition: background .15s; }
+  .lc-resizer { flex: 0 0 10px; position: relative; cursor: row-resize; background: rgba(148,163,184,.06); border-top: 1px solid rgba(148,163,184,.25); touch-action: none; }
+  .lc-resizer::before { content: ""; position: absolute; left: 10px; right: 10px; top: 4px; height: 3px; border-radius: 2px; background: rgba(148,163,184,.35); transition: background .15s; }
   .lc-resizer:hover::before, .lc-resizer.dragging::before { background: var(--cyan); }
   .inspector.lc-dragging { user-select: none; cursor: row-resize; }
   .lead-console.collapsed .lc-out, .lead-console.collapsed .lc-attach, .lead-console.collapsed .lc-composer { display: none; }
-  .lc-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); }
-  .lc-title { color: var(--text); text-transform: uppercase; }
+  .lc-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid rgba(45,212,191,.25); background: rgba(45,212,191,.07); }
+  body.mode-factory .lc-head { background: #ccfbf1; border-bottom-color: #99f6e4; }
+  .lc-title { color: var(--teal); text-transform: uppercase; }
+  body.mode-factory .lc-title { color: #0f766e; }
   .lc-target { font: 800 11px var(--mono); color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; text-transform: none; }
   .lc-who { color: var(--muted); text-transform: none; font-weight: 600; }
   body.mode-factory .lc-target { background: #f8fafc; color: #0f172a; }
@@ -437,7 +443,6 @@
   .lc-hint { flex: 1; color: var(--muted); font-size: 10px; }
   .lc-send { border: 1px solid rgba(45,212,191,.45); background: rgba(45,212,191,.14); color: var(--teal); border-radius: 7px; padding: 4px 12px; font-size: 11px; font-weight: 800; cursor: pointer; font-family: inherit; }
   .lc-send:disabled { opacity: .5; cursor: default; }
-  body.mode-factory .lead-console { background: #ffffff; }
   .lc-out .lc-l { display: inline-block; width: 100%; padding: 0 6px; border-left: 2px solid transparent; }
   .lc-out .lc-alt { background: rgba(148,163,184,.055); }
   .lc-out .lc-bul { border-left-color: var(--amber); color: #e2e8f0; }
@@ -447,10 +452,14 @@
   .lc-out .lc-r-tool { color: #8b98ab; border-left-color: rgba(148,163,184,.35); padding-left: 14px; }
   .lc-out .lc-r-thought { color: #b0aec4; font-style: italic; }
   .lc-out .lc-r-sys { color: var(--muted); }
+  /* 본문은 순백 대신 부드러운 회청색 — 오래 봐도 눈이 덜 아프다. 강조(굵게·링크·지시)만 채도를 유지. */
+  .lc-out .lc-l, .lc-out .lc-r-lead { color: #c4cedb; }
+  .lc-out .lc-md td { color: #c4cedb; }
+  body.mode-factory .lc-out .lc-l, body.mode-factory .lc-out .lc-r-lead { color: #1e293b; }
   /* 마크다운 표(| a | b | + |---|)는 진짜 table로 — 고정폭 폰트에서는 한글 폭이 2칸이 아니라 열이 어긋난다. */
   .lc-out .lc-md { display: block; overflow-x: auto; margin: 4px 0; padding: 4px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); white-space: normal; }
   .lc-out .lc-md table { border-collapse: collapse; font-family: var(--mono); font-size: .95em; }
-  .lc-out .lc-md th, .lc-out .lc-md td { padding: 3px 12px 3px 0; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(148,163,184,.18); white-space: normal; overflow-wrap: anywhere; }
+  .lc-out .lc-md th, .lc-out .lc-md td { padding: 3px 12px 3px 0; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(148,163,184,.18); white-space: normal; overflow-wrap: normal; word-break: keep-all; min-width: 5ch; }
   .lc-out .lc-md th { color: var(--muted); font-weight: 800; }
   body.mode-factory .lc-out .lc-md { background: #f1f5f9; border-left-color: #cbd5e1; }
   .lc-out .lc-tbl { display: block; overflow-x: auto; white-space: pre; overflow-wrap: normal; margin: 3px 0; padding: 2px 0 2px 8px; border-left: 2px solid rgba(148,163,184,.28); border-radius: 4px; background: rgba(148,163,184,.06); }
@@ -748,6 +757,9 @@
   .task-add-row select, .task-add-row input { flex: 1; min-width: 0; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 7px; padding: 5px 7px; font-size: 10.5px; font-family: var(--mono); }
   .task-add-row select { font-family: inherit; }
   .task-error { color: var(--rose); font-size: 10.5px; flex: 1; overflow-wrap: anywhere; }
+  .task-repo-git { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: -2px 0 6px; font-family: var(--mono); font-size: 9.5px; color: var(--muted); }
+  .task-repo-git .git-branch { color: var(--teal); font-weight: 800; }
+  .task-repo-git .git-head { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
   .task-repo-loc { color: var(--cyan); font-family: var(--mono); font-size: 9.5px; margin: -2px 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .task-btn.on { border-color: var(--cyan); color: var(--cyan); }
   .task-loc { margin-top: 0; margin-bottom: 8px; }
@@ -2460,26 +2472,54 @@
   // 마크다운 표 블록 — 첫 줄이 `|…|`이고 둘째 줄이 `|---|---|` 구분선인 연속 줄. 터미널 폭에서 셀이 잘려 다음 줄로
   // 넘어간 행(셀 수가 머리글보다 적은 줄)은 앞 행에 다시 붙인다. 반환: 줄 index → {start, end, html}
   function leadMdTables(lines, innerOf, roleOf) {
-    const cellsOf = l => l.trim().replace(/^\|/, '').replace(/\|\s*$/, '').split('|').map(s => s.trim());
-    const isSep = l => /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(l) && !/[A-Za-z0-9가-힣]/.test(l);
+    // 화면 열 폭(한글·한자·이모지 등 전각은 2, 그 외 1) — 터미널 정렬 기준.
+    const wide = cp => (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD);
+    const dispCols = str => { let w = 0; for (const ch of str) w += wide(ch.codePointAt(0)) ? 2 : 1; return w; };
+    const cellsOf = l => l.trim().replace(/^[|│]/, '').replace(/[|│]\s*$/, '').split(/[|│]/).map(s => s.trim());
+    // 구분선: 마크다운 `|---|---|` 또는 agy 상자 규칙선 `─────┼─────`.
+    const isSep = l => { const s = l.trim(); return s.length >= 3 && /^[\s:|│\-+_━─═┼+]+$/.test(s) && /[\-━─═]/.test(s); };
+    // 상자 표: 규칙선의 `┼`(없으면 `+`) 화면 열 = 열 경계. 조각은 시작 화면 열로 열에 배정.
+    const boundariesOf = sep => { const b = []; let col = 0; for (const ch of sep) { if (ch === '┼' || ch === '+') b.push(col); col += wide(ch.codePointAt(0)) ? 2 : 1; } return b; };
+    const colOf = (b, col) => b.filter(x => x <= col).length;
+    const segmentsOf = line => { const segs = []; let cur = '', col = dispCols(line.replace(/^(\s*).*$/, '$1')), start = col, lead = line.match(/^\s*/)[0].length, i = 0; for (const ch of line) { if (i++ < lead) continue; if (ch === '│') { segs.push({ text: cur, col: start }); cur = ''; start = col + 1; } else { cur += ch; } col += wide(ch.codePointAt(0)) ? 2 : 1; } segs.push({ text: cur, col: start }); return segs.filter(s => s.text.trim()); };
     const map = {};
     let i = 0;
     while (i < lines.length) {
-      const l0 = (lines[i] || '').trim();
-      if (!(l0.startsWith('|') && (l0.match(/\|/g) || []).length >= 2 && i + 1 < lines.length && isSep(lines[i + 1] || ''))) { i++; continue; }
+      const l0 = lines[i] || '';
+      const bars = (l0.match(/[|│]/g) || []).length;
+      if (!(bars >= 2 && i + 1 < lines.length && isSep(lines[i + 1] || '') && !isSep(l0))) { i++; continue; }
+      const sep = lines[i + 1].trim();
+      // 상자 표 판정은 머리글 줄의 `│`로 — 규칙선이 ┼여도 셀 구분이 `|`면 마크다운 방식으로 자른다.
+      const box = /│/.test(l0);
       const head = cellsOf(l0);
       const n = head.length;
+      const bounds = box ? boundariesOf(sep) : null;
       const rows = [];
+      const addTo = (row, idx, text) => { while (row.length < n) row.push(''); if (idx < n) row[idx] = row[idx] ? row[idx] + ' ' + text : text; else row[n - 1] = (row[n - 1] ? row[n - 1] + ' ' : '') + text; };
       let j = i + 2;
       for (; j < lines.length; j++) {
-        const t = (lines[j] || '').trim();
-        if (!t.startsWith('|')) break;
-        const c = cellsOf(lines[j]);
-        if (c.length === n) rows.push(c);
-        else if (rows.length && rows[rows.length - 1].length < n) {
-          const prev = rows[rows.length - 1];
-          c.forEach(cell => { if (prev.length < n) prev.push(cell); else prev[prev.length - 1] += ' ' + cell; });
-        } else rows.push(c);
+        const raw = lines[j] || '';
+        const t = raw.trim();
+        if (!/[|│]/.test(t) || isSep(raw)) break;
+        if (box && bounds && bounds.length) {
+          const segs = segmentsOf(raw);
+          // 첫 조각이 첫 열 경계보다 오른쪽에서 시작하면(첫 셀이 빈 줄) 앞 행의 이어짐 — 터미널 폭으로 셀이 넘어간 경우.
+          const isCont = rows.length > 0 && segs.length > 0 && segs[0].col > (bounds[0] || 0) + 2;
+          const row = isCont ? rows[rows.length - 1] : [];
+          segs.forEach(s => addTo(row, colOf(bounds, s.col), s.text.trim()));
+          if (!isCont) rows.push(row);
+        } else {
+          const c = cellsOf(raw);
+          // `|` 스타일의 이어짐 줄(첫 셀이 빈 줄)은 같은 열 번호에 이어 붙인다.
+          if (c.length > 1 && c[0] === '' && rows.length) {
+            // 줄이 `|`로 시작하면 그건 행의 왼쪽 테두리라 한 칸 밀린다(cellsOf가 잘라 냄) → k+1.
+            const off = /^\s*\|/.test(raw) ? 1 : 0;
+            c.forEach((cell, k) => { if (cell) addTo(rows[rows.length - 1], k + off, cell); });
+          }
+          else if (c.length === n) rows.push(c);
+          else if (rows.length && rows[rows.length - 1].length < n) rows.push(c);
+          else rows.push(c);
+        }
       }
       const html = `<div class="lc-md lc-r-${roleOf(i)}"><table><thead><tr>${head.map(x => `<th>${innerOf(x)}</th>`).join('')}</tr></thead>` +
         `<tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td>${innerOf(r[k] || '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>\n`;
@@ -2489,6 +2529,7 @@
     }
     return map;
   }
+
   function renderLeadOut(text) {
     const lines = String(text || '').split('\n');
     const tgt = leadTarget();
@@ -2789,7 +2830,7 @@
     const push = (b) => { if (b.path && !blocks.some(x => x.path === b.path)) blocks.push(b); };
     push(withLocation({ kind: 'base', name: local.name || repoBaseName(local.path) || 'local repo', path: local.path || '', tasks: local.tasks || null, todo_location: local.todo_location || null }));
     (snap?.task_repos || []).forEach(r => push(withLocation({
-      kind: 'active', name: r.repo || repoBaseName(r.path), path: r.path || '', tasks: r.tasks || null, todo_location: r.todo_location || null,
+      kind: 'active', name: r.repo || repoBaseName(r.path), path: r.path || '', tasks: r.tasks || null, todo_location: r.todo_location || null, git: r.git || null,
     })));
     pinnedTaskRepos.forEach(p => {
       const ex = extraTaskData.get(p);
@@ -2906,6 +2947,12 @@
         : `<button class="task-btn" type="button" data-task-act="pin" data-path="${esc(b.path)}" title="활동이 끝나도 계속 표시">고정</button>`;
     }
     const locLine = b.loc ? `<div class="task-repo-loc" title="${esc(b.loc)}">위치: ${esc(b.loc)}</div>` : '';
+    // branch · worktree 수 · HEAD — 기준 저장소는 local_repo, 그 밖은 task_repos[].git(60s 캐시).
+    const g0 = b.git && b.git.branch ? b.git : (b.kind === 'base' && latest && latest.local_repo ? latest.local_repo : null);
+    const g = g0 && g0.branch ? { ...g0, head: g0.head_subject ? g0.head : String(g0.head || '').split(' ')[0], head_subject: g0.head_subject || String(g0.head || '').split(' ').slice(1).join(' ') } : null;
+    const gitLine = g && g.branch
+      ? `<div class="task-repo-git" title="${esc(g.head_subject || g.head || '')}"><span class="git-branch">⎇ ${esc(g.branch)}</span><span>wt ${num(g.worktree_count)}</span>${g.head ? `<span class="git-head">${esc(String(g.head).split(' ')[0].slice(0, 8))}${g.head_subject ? ' ' + esc(String(g.head_subject).slice(0, 48)) : ''}${g.head_time ? ' · ' + esc(g.head_time) : ''}</span>` : ''}</div>`
+      : '';
     let body;
     if (b.loading) {
       body = '<div class="task-more">불러오는 중…</div>';
@@ -2928,6 +2975,7 @@
         <span style="min-width:0"><span class="task-repo-name" title="${esc(b.path)}">${esc(b.name)}</span><span class="task-repo-path">${esc(b.path)}</span></span>
         <span class="task-repo-actions">${badge}${action}</span>
       </div>
+      ${gitLine}
       ${locLine}
       ${body}
     </div>`;
