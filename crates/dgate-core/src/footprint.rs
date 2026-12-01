@@ -88,6 +88,10 @@ pub struct DbStat {
     pub count: u64,
     /// 최대 30개.
     pub paths: Vec<String>,
+    /// macOS 앱 데이터(`~/Library/**` — 메신저 캐시·지식인덱스 등)로 분류돼 집계에서 뺀 DB 수.
+    /// 워커·테스트 발자국이 아닌 앱 DB가 "누적" 경고를 못 만들게 한다.
+    #[serde(default)]
+    pub app_skipped: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -272,6 +276,13 @@ fn is_db_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// macOS 앱 데이터 경로 판정 — `<home>/Library/…` (컨테이너·Application Support·Caches 모두 포함).
+/// 경로에 `/Library/` 세그먼트가 있으면 홈 기준 정규화 없이도 앱 데이터로 본다(테스트·이식성).
+pub fn is_app_data_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains("/Library/") || s.starts_with("Library/")
+}
+
 /// 최근 5분 안에 수정된 `events.jsonl` = fswatch 러너 생존 신호.
 pub fn fswatch_alive(dir: &Path) -> bool {
     let modified = fs::metadata(dir.join("events.jsonl")).and_then(|m| m.modified()).map(to_unix).ok();
@@ -356,6 +367,8 @@ pub fn default_roots() -> Vec<PathBuf> {
 struct Walk {
     large: Vec<NewFile>,
     db: Vec<String>,
+    /// `~/Library/**` 아래 DB — 집계에서 뺀다(앱 캐시·시스템 인덱스).
+    db_app_skipped: u64,
     /// `since` 이후 수정된 전체 파일 수(크기 무관) — 10k까지만 센다.
     new_total: u64,
     by_dir: BTreeMap<String, u64>,
@@ -405,8 +418,12 @@ fn walk_root(root: &Path, since: u64) -> Walk {
             if bytes >= LARGE_FILE_BYTES {
                 w.large.push(NewFile { path: p.to_string_lossy().into_owned(), bytes, mtime });
             }
-            if is_db_file(&p) && w.db.len() < 30 {
-                w.db.push(p.to_string_lossy().into_owned());
+            if is_db_file(&p) {
+                if is_app_data_path(&p) {
+                    w.db_app_skipped += 1;
+                } else if w.db.len() < 30 {
+                    w.db.push(p.to_string_lossy().into_owned());
+                }
             }
         }
     }
@@ -489,6 +506,7 @@ pub fn scan(cfg: &FootprintConfig, prev: Option<&FootprintSnapshot>) -> Footprin
 
     let mut new_files: Vec<NewFile> = Vec::new();
     let mut db_paths: Vec<String> = Vec::new();
+    let mut db_app_skipped: u64 = 0;
     let roots_json: Vec<RootStat> = roots
         .iter()
         .map(|root| {
@@ -496,6 +514,7 @@ pub fn scan(cfg: &FootprintConfig, prev: Option<&FootprintSnapshot>) -> Footprin
             let w = walks.remove(&key).unwrap_or_default();
             new_files.extend(w.large.iter().cloned());
             db_paths.extend(w.db.iter().cloned());
+            db_app_skipped += w.db_app_skipped;
             let bytes = du_result.get(&key).copied().flatten();
             let prev_bytes = prev.and_then(|p| p.roots.iter().find(|r| r.path == key && r.ok)).map(|r| r.bytes);
             RootStat {
@@ -515,7 +534,11 @@ pub fn scan(cfg: &FootprintConfig, prev: Option<&FootprintSnapshot>) -> Footprin
     new_files.truncate(cfg.max_new_files);
     db_paths.sort();
     db_paths.dedup();
-    let db_files = DbStat { count: db_paths.len() as u64, paths: db_paths.into_iter().take(30).collect() };
+    let db_files = DbStat {
+        count: db_paths.len() as u64,
+        paths: db_paths.into_iter().take(30).collect(),
+        app_skipped: db_app_skipped,
+    };
 
     FootprintSnapshot {
         at: now,
@@ -861,6 +884,14 @@ mod tests {
         let w = walk_root(&dir, unix_now() + 10);
         assert!(w.by_dir.is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_data_db_is_not_counted_as_footprint() {
+        assert!(is_app_data_path(Path::new("/Users/x/Library/Application Support/com.example.App/memories.db")));
+        assert!(is_app_data_path(Path::new("/Users/x/Library/Containers/com.example.Messenger/Data/Library/Caches/Cache.db")));
+        assert!(!is_app_data_path(Path::new("/var/folders/ab/T/qa-receipt-1/pg_wal/x.db")));
+        assert!(!is_app_data_path(Path::new("/Users/x/Projects/sample/app.db")));
     }
 
     #[test]

@@ -850,6 +850,7 @@
   .fp-actions { display: flex; gap: 8px; flex: 0 0 auto; }
   .fp-link { color: var(--cyan); font-size: 10.5px; font-weight: 750; text-decoration: none; cursor: pointer; }
   .fp-link:hover { text-decoration: underline; }
+  .fp-link.busy { opacity: .55; pointer-events: none; }
   .fp-pre { display: none; max-height: 260px; overflow: auto; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: rgba(10,14,24,.55); font-family: var(--mono); font-size: 9.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .fp-pre.open { display: block; }
   .fp-up { color: var(--rose); font-weight: 800; }
@@ -2235,6 +2236,8 @@
     const fileLines = newFiles.length ? newFiles.map(f => fpLine(fpBytes(f.bytes), f.path)).join('') : '<div class="empty-detail">새 큰 파일 없음</div>';
     const dbCount = num(db.count);
     const dbColor = dbCount >= 5 ? 'var(--rose)' : 'var(--text)';
+    const appSkipped = num(db.app_skipped || 0);
+    const dbNote = `DB 파일 ${dbCount}개${dbCount >= 5 ? ' ⚠ 누적' : ''}${appSkipped > 0 ? ` <span class="local-link-meta" title="~/Library 앱 캐시·시스템 인덱스 DB는 집계에서 뺌">(${appSkipped}개 앱 DB 제외)</span>` : ''}`;
     const dockerLine = docker ? `docker 컨테이너 ${num(docker.containers)} (test ${num(docker.test_like)})` : 'docker 없음';
     // 워커 줄은 이상(범위 밖 변경·작업 폴더에 새 파일)이 있을 때만. 정상 워커는 흐름 화면에 있으니 한 줄로 합산.
     const flagged = workers.filter(w => num(w.out_of_scope && w.out_of_scope.length) > 0 || num(w.new_files_in_cwd) > 0);
@@ -2246,13 +2249,13 @@
       return `<div class="fp-row"${title ? ` title="${esc(title)}"` : ''}><span class="fp-path lead">${esc(w.name || w.address)}${term}</span><span class="local-link-meta">범위 안 ${num(w.in_scope)} / <span style="color:${out > 0 ? 'var(--rose)' : 'var(--text)'};font-weight:${out > 0 ? 800 : 500}">밖 ${out}</span> / 새 파일 ${num(w.new_files_in_cwd)}${esc(scope)}</span></div>`;
     }).join('') : `<div class="empty-detail">${workers.length ? `워커 ${workers.length}개 범위 밖 변경 없음` : '저장소 cwd 워커 없음'}</div>`;
     const detail = fpDetailOpen ? `<pre class="fp-pre open" id="fpPre">${esc(JSON.stringify(fpFull || fp, null, 2))}</pre>` : '';
-    return `<div class="fp-head"><div class="section-title">${inTab ? '용량 · 파일 · 범위' : '발자국 · 범위'}</div><div class="fp-actions"><a class="fp-link" href="#" data-fp-toggle>${fpDetailOpen ? '간략히' : '자세히'}</a><a class="fp-link" href="#" data-fp-refresh title="/api/footprint 다시 읽기">↻</a></div></div>
+    return `<div class="fp-head"><div class="section-title">${inTab ? '용량 · 파일 · 범위' : '발자국 · 범위'}</div><div class="fp-actions"><a class="fp-link" href="#" data-fp-toggle>${fpDetailOpen ? '간략히' : '자세히'}</a><a class="fp-link" href="#" data-fp-refresh title="지금 다시 스캔 (15분 주기 유지, 요청 시 즉시)">↻ 재스캔</a></div></div>
       <div class="fp-list">${diskLine}</div>
       <div class="local-group-label">용량 증가 (15분)</div>
       <div class="fp-list">${rootLines}</div>
       <div class="local-group-label">새 파일 (${scopeWin}분)</div>
       <div class="fp-list">${fileLines}</div>
-      <div class="fp-row"><span class="fp-path lead" style="color:${dbColor}">DB 파일 ${dbCount}개${dbCount >= 5 ? ' ⚠ 누적' : ''}</span><span class="local-link-meta">${esc(dockerLine)}</span></div>
+      <div class="fp-row"><span class="fp-path lead" style="color:${dbColor}">${dbNote}</span><span class="local-link-meta">${esc(dockerLine)}</span></div>
       <div class="local-group-label">워커 범위</div>
       <div class="fp-list">${workerLines}</div>
       ${detail}`;
@@ -2263,7 +2266,21 @@
     const refresh = target.querySelector('[data-fp-refresh]');
     if (refresh) refresh.addEventListener('click', (ev) => {
       ev.preventDefault();
-      fetch('/api/footprint').then(r => r.json()).then(d => { fpFull = d; renderInspector(); }).catch(() => {});
+      // 서버에 즉시 재스캔을 요청하고, 스캔 시각(`at`)이 바뀔 때까지 1초 간격으로 다시 읽는다(최대 90초).
+      const before = (fpFull && fpFull.at) || (latest && latest.footprint && latest.footprint.at) || null;
+      refresh.classList.add('busy'); refresh.textContent = '스캔 중…';
+      fetch('/api/footprint/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(r => r.json()).then(() => {
+          let tries = 0;
+          const poll = () => {
+            tries += 1;
+            fetch('/api/footprint').then(r => r.json()).then(d => {
+              if (d && d.at && d.at !== before) { fpFull = d; renderInspector(); return; }
+              if (tries < 90) setTimeout(poll, 1000); else { renderInspector(); }
+            }).catch(() => { if (tries < 90) setTimeout(poll, 1000); else renderInspector(); });
+          };
+          poll();
+        }).catch(() => renderInspector());
     });
   }
 
