@@ -1,0 +1,5 @@
+{
+  "_comment": "<repo>/.herdr/limits.json — dg hook --guard / dg dispatch가 읽는다. maxWorktrees: 메인 작업트리를 뺀 worktree 수 상한(기본 5, env DGATE_MAX_WORKTREES로 덮어씀). writeRoots: 셸 명령의 쓰기 대상 허용 루트(저장소 루트 기준 상대경로 또는 절대경로; 시스템 임시 디렉터리는 항상 허용). writeRoots를 아예 쓰지 않으면 쓰기 루트 검사를 끈다.",
+  "maxWorktrees": 5,
+  "writeRoots": ["."]
+}

@@ -1058,14 +1058,54 @@ pub fn cmd_dispatch(args: &ParsedArgs, json: bool) -> CmdResult {
         }
     };
 
+    // ---------- 사전 차단: worktree 상한(split = 병렬 작업트리 필요) ----------
+    // 상한 도달 시 안내를 출력하고, `--require-worktree`(엄격)면 fork 발급 결과와 무관하게 exit 2.
+    // 기본은 경고 — 실제 `git worktree add`는 `dg hook --guard`가 막는다.
+    let mut plan_json = plan_to_json(&plan);
+    let mut worktree_blocked = false;
+    if plan.ok && plan.decision.as_deref() == Some("split") && !input.dry_run {
+        let rl = dgate_core::limits::load_for_cwd(&input.repo_dir, std::env::var("DGATE_MAX_WORKTREES").ok().as_deref());
+        if let Some(current) = dgate_core::limits::count_extra_worktrees(&rl.repo_root) {
+            let at_cap = current >= rl.limits.max_worktrees as usize;
+            let info = json!({
+                "current": current,
+                "max": rl.limits.max_worktrees,
+                "atCap": at_cap,
+                "repoRoot": rl.repo_root.display().to_string(),
+                "fromFile": rl.from_file,
+            });
+            if let Some(obj) = plan_json.as_object_mut() {
+                obj.insert("worktreeCap".into(), info.clone());
+            }
+            if at_cap {
+                worktree_blocked = crate::args::bool_flag(args, "require-worktree");
+                let msg = format!(
+                    "[block] worktree 상한 도달 ({current}/{}) — 기존 worktree 정리(dg worktree remove --worktree <경로>) 뒤 병렬 배치. 같은 체크아웃에서 순차 진행하려면 그대로 진행, 상한 변경은 .herdr/limits.json maxWorktrees{}",
+                    rl.limits.max_worktrees,
+                    if worktree_blocked { " (--require-worktree: fork는 발급됐지만 이 명령은 exit 2)" } else { "" }
+                );
+                crate::util::eprint_line(&msg);
+            }
+        }
+    }
+
     if json {
         let mut so = std::io::stdout().lock();
         use std::io::Write;
-        let _ = writeln!(so, "{}", plan_to_json(&plan));
+        let _ = writeln!(so, "{plan_json}");
     } else {
         render_plan(&plan);
+        if let Some(cap) = plan_json.get("worktreeCap") {
+            let cur = cap.get("current").and_then(|v| v.as_i64()).unwrap_or(0);
+            let max = cap.get("max").and_then(|v| v.as_i64()).unwrap_or(0);
+            if cap.get("atCap").and_then(|v| v.as_bool()) == Some(true) {
+                println!("  [block] worktree 상한 도달 ({cur}/{max}) — 병렬 worktree 대신 순차 진행 또는 기존 worktree 정리(.herdr/limits.json maxWorktrees)");
+            } else {
+                println!("  worktree {cur}/{max}");
+            }
+        }
     }
-    Ok(if plan.ok { 0 } else { 2 })
+    Ok(if !plan.ok || worktree_blocked { 2 } else { 0 })
 }
 
 /// ParsedArgs(BOOL_FLAGS 경유)를 TS parseCli 결과로 변환한다.
