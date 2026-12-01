@@ -1814,6 +1814,12 @@
       el.addEventListener('click', () => {
         repoFilter = el.getAttribute('data-repo');
         notify.counts[repoFilter] = 0;   // 탭을 열면 그 저장소 알림은 읽은 것으로
+        // 저장소 탭 = 그 저장소 리드와 대화하러 온 것 — 인스펙터 선택을 리드로 바꿔 채팅이 바로 열리게 한다.
+        // (모바일은 채팅 탭으로 전환, 전체 탭은 콘솔 비활성이라 선택을 건드리지 않는다)
+        if (repoFilter !== 'all') {
+          selectedId = 'lead';
+          if (isMobile() && mobileTab !== 'chat') setMobileTab('chat');
+        }
         applyScope(); render();
       });
     });
