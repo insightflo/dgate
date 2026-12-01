@@ -4,6 +4,9 @@
 //! - `GET /` — 임베드된 실시간 Obsidian Signal 토폴로지 HTML
 //! - `GET /api/snapshot` — 현재 스냅숏 JSON
 //! - `GET /api/stream` — `text/event-stream` (SSE) 주기적 스냅숏 스트리밍
+//! - `GET /api/footprint` — 최신 파일시스템 발자국(전체). `/api/snapshot.footprint`은 new_files 30개로 축약한 같은 데이터.
+//!   파일시스템 스캔(`du`)은 전용 스레드가 15분마다(시작 10초 후 1회) 돌리고, 워커 범위 감사는
+//!   스냅숏 빌드마다 최신 로스터로 다시 계산한다(워커당 git 2회, 60초 캐시). HTTP 루프 안에서 `du`는 절대 안 돈다.
 //! - `GET /api/tasks?repo=<절대경로>[&todo=<위치규칙>]` — 저장소 하나의 할 일. `todo`가 없으면
 //!   `<저장소>/.herdr/todo-path` 파일(한 줄, 위치규칙)을, 그것도 없으면 기본 후보를 읽는다.
 //! - `POST /api/tasks/location` (JSON `{"repo","todo"}`) — 위 파일을 쓰거나(`todo` 빈 값이면) 지운다.
@@ -21,7 +24,12 @@ use serde_json::{json, Value};
 
 use crate::args::{optional_flag, ParsedArgs};
 use crate::util::prelude::*;
+use crate::commands::footprint::PipelineScopeLookup;
 use dgate_core::db::{open_db_safe, resolve_project_identity, OpenDbOptions};
+use dgate_core::footprint::{
+    audit_workers, compact, load_latest, save_snapshot, scan, FootprintConfig, FootprintSnapshot,
+    WorkerAudit, SERVE_SCAN_INTERVAL,
+};
 use dgate_core::engine::{get_posterior, RouteId};
 use dgate_core::live_sync::{
     matches_repo_scope, LiveSyncOptions, LiveSyncSnapshotter, LiveWorkerInfo, LiveWorkerSlot,
@@ -724,6 +732,72 @@ impl SystemTelemetryCache {
     }
 }
 
+/// 발자국 상태 — `scanned`은 스캔 스레드가(파일시스템만), `audited`는 스냅숏 빌드가(워커 감사 포함) 쓴다.
+/// 워커별 감사 결과는 60초 캐시(워커 주소 기준) — 1.5초 폴링마다 git을 돌리지 않는다.
+#[derive(Default)]
+struct FootprintState {
+    scanned: Arc<Mutex<Option<FootprintSnapshot>>>,
+    audited: Arc<Mutex<Option<FootprintSnapshot>>>,
+    audit_cache: HashMap<String, (Instant, WorkerAudit)>,
+}
+
+impl FootprintState {
+    /// 스캔 스레드 전용 — 10초 뒤 1회, 이후 15분마다. 결과는 `scanned`와 `latest.json`에 쓴다.
+    fn run_scan_loop(scanned: Arc<Mutex<Option<FootprintSnapshot>>>) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            loop {
+                let prev = scanned.lock().ok().and_then(|g| g.clone()).or_else(load_latest);
+                let cfg = FootprintConfig {
+                    prev_marker: prev.as_ref().map(|p| std::time::UNIX_EPOCH + Duration::from_secs(p.at)),
+                    ..FootprintConfig::default()
+                };
+                let snap = scan(&cfg, prev.as_ref());
+                if let Ok(mut g) = scanned.lock() {
+                    *g = Some(snap.clone());
+                }
+                let _ = save_snapshot(&dgate_core::footprint::footprint_dir(), &snap);
+                std::thread::sleep(SERVE_SCAN_INTERVAL);
+            }
+        });
+    }
+
+    /// `/api/snapshot.footprint`(new_files 30개 축약 + 워커 감사). 전체 JSON은 `/api/footprint`.
+    fn snapshot(&mut self, workers: &[LiveWorkerInfo]) -> Value {
+        let Some(fs) = self.scanned.lock().ok().and_then(|g| g.clone()) else {
+            return Value::Null;
+        };
+        let mut audits = Vec::new();
+        let lookup = PipelineScopeLookup::default();
+        for w in workers {
+            if w.slot == LiveWorkerSlot::Lead || w.cwd.is_none() {
+                continue;
+            }
+            let fresh = self.audit_cache.get(&w.address).filter(|(at, _)| at.elapsed() < Duration::from_secs(60));
+            let audit = match fresh {
+                Some((_, a)) => Some(a.clone()),
+                None => {
+                    let a = audit_workers(&fs, std::slice::from_ref(w), |w| lookup.lookup(w)).into_iter().next();
+                    if let Some(a) = &a {
+                        self.audit_cache.insert(w.address.clone(), (Instant::now(), a.clone()));
+                    }
+                    a
+                }
+            };
+            if let Some(a) = audit {
+                audits.push(a);
+            }
+        }
+        self.audit_cache.retain(|addr, _| workers.iter().any(|w| &w.address == addr));
+        let mut full = fs.clone();
+        full.workers = audits;
+        if let Ok(mut g) = self.audited.lock() {
+            *g = Some(full.clone());
+        }
+        serde_json::to_value(compact(&full, 30)).unwrap_or(Value::Null)
+    }
+}
+
 fn build_web_snapshot(
     db_path: Option<&str>,
     repo_filter: Option<&PathBuf>,
@@ -732,6 +806,7 @@ fn build_web_snapshot(
     local_repo_cache: &mut LocalRepoCache,
     task_repo_cache: &mut TaskRepoCache,
     system_cache: &mut SystemTelemetryCache,
+    footprint: &mut FootprintState,
     scope_tab_max: usize,
 ) -> Value {
     let mut merged = snapshotter.tick_now();
@@ -986,6 +1061,7 @@ fn build_web_snapshot(
     let failure_pressure = outcomes.rework + outcomes.fail > 0;
     let local_repo_data = local_repo_cache.snapshot(repo_dir);
     let system_data = system_cache.snapshot();
+    let footprint_data = footprint.snapshot(&merged.workers);
     let base_root = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
     let (task_repos, task_repos_seen) = task_repo_cache.collect(
         merged.workers.iter().map(|w| (w.cwd.as_deref(), w.repo_tag.as_str())),
@@ -1058,6 +1134,7 @@ fn build_web_snapshot(
         "task_repos": task_repos,
         "task_repos_seen": task_repos_seen,
         "system": system_data,
+        "footprint": footprint_data,
         "host_process_count": host_process_count,
         "mapped_count": mapped_count,
     })
@@ -1406,7 +1483,13 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: String) {
     let _ = stream.write_all(body.as_bytes());
 }
 
-fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms: u64, port: u16) {
+fn handle_client(
+    mut stream: TcpStream,
+    shared_json: Arc<Mutex<String>>,
+    footprint_full: Arc<Mutex<Option<FootprintSnapshot>>>,
+    poll_ms: u64,
+    port: u16,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let Some((req, mut reader)) = read_request_target(&mut stream) else {
         let _ = stream.write_all(
@@ -1504,6 +1587,14 @@ fn handle_client(mut stream: TcpStream, shared_json: Arc<Mutex<String>>, poll_ms
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "{}".to_string());
+            write_json_response(&mut stream, "200 OK", body);
+        }
+        "/api/footprint" => {
+            let snap = footprint_full.lock().ok().and_then(|g| g.clone());
+            let body = match snap {
+                Some(s) => serde_json::to_string(&s).unwrap_or_else(|_| "{}".to_string()),
+                None => json!({ "error": "footprint scan not ready" }).to_string(),
+            };
             write_json_response(&mut stream, "200 OK", body);
         }
         "/api/tasks" => {
@@ -1605,6 +1696,14 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let mut system_cache = SystemTelemetryCache::new();
     let mut local_repo_cache = LocalRepoCache::new();
     let mut task_repo_cache = TaskRepoCache::default();
+    // 발자국: 첫 스냅숏은 저장된 latest.json으로 즉시 채우고(없으면 null), 새 스캔은 10초 뒤 스레드에서.
+    let mut footprint = FootprintState::default();
+    if let Ok(mut guard) = footprint.scanned.lock() {
+        *guard = load_latest();
+    }
+    FootprintState::run_scan_loop(footprint.scanned.clone());
+    // HTTP 핸들러가 읽는 전체 JSON(감사 포함) — 폴러 스레드가 footprint 상태를 가져가므로 Arc를 먼저 복제한다.
+    let footprint_full = Arc::clone(&footprint.audited);
 
     let initial = build_web_snapshot(
         db_path.as_deref(),
@@ -1614,6 +1713,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         &mut local_repo_cache,
         &mut task_repo_cache,
         &mut system_cache,
+        &mut footprint,
         scope_tab_max,
     );
     let shared_json = Arc::new(Mutex::new(
@@ -1635,6 +1735,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
             &mut local_repo_cache,
             &mut task_repo_cache,
             &mut system_cache,
+            &mut footprint,
             scope_tab_max,
         );
         if let Ok(text) = serde_json::to_string(&snap) {
@@ -1647,7 +1748,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     println!("[dg serve] live SSE dashboard → http://{addr} (poll {poll_ms}ms, scope tabs {})", if scope_tab_max == 0 { "unlimited".to_string() } else { scope_tab_max.to_string() });
     for incoming in listener.incoming().flatten() {
         let s = Arc::clone(&shared_json);
-        std::thread::spawn(move || handle_client(incoming, s, poll_ms, port));
+        let fp = Arc::clone(&footprint_full);
+        std::thread::spawn(move || handle_client(incoming, s, fp, poll_ms, port));
     }
     Ok(0)
 }
@@ -1661,6 +1763,14 @@ mod tests {
         assert_eq!(parse_pid_from_address("pid:35307"), Some(35307));
         assert_eq!(parse_pid_from_address("t3m1"), None);
         assert_eq!(parse_pid_from_address("herdr:seat-01"), None);
+    }
+
+    #[test]
+    fn embedded_web_html_contains_footprint_panel_contract() {
+        assert!(WEB_HTML.contains("/api/footprint"));
+        assert!(WEB_HTML.contains("발자국 · 범위"));
+        assert!(WEB_HTML.contains("data-fp-toggle"));
+        assert!(WEB_HTML.contains("data-fp-refresh"));
     }
 
     #[test]
