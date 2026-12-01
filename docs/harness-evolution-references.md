@@ -22,7 +22,7 @@ github.com/google-research/harness2 (paper 2610.14224) — 둘 다 "모델 고�
 
 ## Harness² — 열린 세계 재귀 하네싱
 
-- **과제 수준 재귀 (Propose–Probe–Compose)**: 정답 없이 같은 과제에서 편집 효과를 탐침(probe)하고, **실행 간 행동 대조(contrast)** 로 개선 하네스를 합성. 정답 라벨이 없는 운영 환경(paperwork)에서 하네스 변경을 검증하는 패턴.
+- **과제 수준 재귀 (Propose–Probe–Compose)**: 정답 없이 같은 과제에서 편집 효과를 탐침(probe)하고, **실행 간 행동 대조(contrast)** 로 개선 하네스를 합성. 정답 라벨이 없는 운영 환경(샘플 프로젝트)에서 하네스 변경을 검증하는 패턴.
 - **하네싱 수준 재귀**: 채택된 하네스 + **증거가 붙은 교훈(lesson)** 으로 상시 '개선 하네스'를 갱신해 다음 과제의 정제를 안내 — LESSONS.md·ICM·mistology가 지향하는 것의 학술적 형식화.
 - 한 단계만으로 GLM-5·Gemini 3.5 Flash 기준 +4.5~11.8pt — 재귀 예산을 늘리면 추가 이득.
 

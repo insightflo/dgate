@@ -675,7 +675,7 @@ pub fn smooth_pulse_opacity(
 }
 
 /// 워커 세션의 역할별 분할 — 동일 프로젝트에서도 역할별로 여러 독립 세션이
-/// 떠 있을 수 있다(예: paperwork-operations에 lead 2 + coder 3). 표시·카운트는
+/// 떠 있을 수 있다(예: sample-ops에 lead 2 + coder 3). 표시·카운트는
 /// 모두 이 분할을 기준으로 해서 리드/검증/자문 세션이 Workers 그리드로
 /// 중복 배치되지 않게 한다.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2376,7 +2376,7 @@ mod tests {
         // 전체 뷰는 로그를 그대로 유지
         assert_eq!(filter_snapshot_by_repo(&snap, None).recent_log.len(), 2);
 
-        // DB 이벤트가 0건인 레포(예: paperwork-operations)도 라이브 세션이 있으면 활동 로그를 표시
+        // DB 이벤트가 0건인 레포(예: sample-ops)도 라이브 세션이 있으면 활동 로그를 표시
         let mut snap2 = snapshot_fixture();
         snap2.recent_log.clear();
         let live_only = filter_snapshot_by_repo(&snap2, Some("alpha"));
@@ -3080,7 +3080,7 @@ mod tests {
 
     #[test]
     fn partition_sessions_by_role_buckets_all_slots() {
-        // 동일 레포(paperwork)에 lead 2 · verifier 1 · advisor 1 · sub 3이 섞여 있어도
+        // 동일 레포(샘플 프로젝트)에 lead 2 · verifier 1 · advisor 1 · sub 3이 섞여 있어도
         // 주소 기준으로 정확히 4역할로 분할된다(입력 순서 보존).
         let mk = |addr: &str, slot: LiveWorkerSlot, repo: &str| LiveWorkerInfo {
             slot,
@@ -3089,14 +3089,14 @@ mod tests {
             ..worker(addr, addr, repo, None)
         };
         let workers = vec![
-            mk("t155", LiveWorkerSlot::Lead, "paperwork-operations"),
-            mk("t900", LiveWorkerSlot::Coder, "paperwork-operations"),
-            mk("t182", LiveWorkerSlot::Verifier, "paperwork-operations"),
+            mk("t155", LiveWorkerSlot::Lead, "sample-ops"),
+            mk("t900", LiveWorkerSlot::Coder, "sample-ops"),
+            mk("t182", LiveWorkerSlot::Verifier, "sample-ops"),
             mk("t901", LiveWorkerSlot::Explore, "other-repo"),
-            mk("tSub1", LiveWorkerSlot::Sublead, "paperwork-operations"),
-            mk("t165", LiveWorkerSlot::Lead, "paperwork-operations"),
+            mk("tSub1", LiveWorkerSlot::Sublead, "sample-ops"),
+            mk("t165", LiveWorkerSlot::Lead, "sample-ops"),
             mk("t902", LiveWorkerSlot::Advisor, "other-repo"),
-            mk("t903", LiveWorkerSlot::Coder, "paperwork-operations"),
+            mk("t903", LiveWorkerSlot::Coder, "sample-ops"),
         ];
         let parts = partition_sessions_by_role(&workers);
         assert_eq!(

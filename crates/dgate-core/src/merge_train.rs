@@ -1,7 +1,7 @@
 //! 직렬 머지 트레인 엔진 — `update-branch → ci-full 라벨 → CI 대기(실패 시 rerun) →
 //! merge state 확인 → squash merge → worktree 정리` 순서를 결정적으로 구동한다.
 //!
-//! `dgate-sublead-pipeline-spec.md` §1.3의 직렬 머지 트레인(paperwork-runtime 실전
+//! `dgate-sublead-pipeline-spec.md` §1.3의 직렬 머지 트레인(sample-main 실전
 //! 피드백)을 구현한다. 실행 레이어는 `MergeTrainRunner` 트레이트로 추상화해 모의 러너로
 //! 전체 시나리오를 결정적 단위 테스트로 고정한다.
 //!

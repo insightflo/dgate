@@ -1119,7 +1119,7 @@ mod tests {
             .collect();
         let input = RetroInput {
             fork_id: "fk_abc123def456".to_string(),
-            project_label: Some("Gemini_trick"),
+            project_label: Some("Sample_repo"),
             route: "tool_select",
             tool_class: "shell_exec",
             status: "fail",
@@ -1133,7 +1133,7 @@ mod tests {
         };
         let md = build_retro_markdown(&input);
         assert!(md.starts_with("# Loop Retro — fk_abc123def456\n"));
-        assert!(md.contains("- 프로젝트: Gemini-trick") || md.contains("- 프로젝트: Gemini_trick"));
+        assert!(md.contains("- 프로젝트: Gemini-trick") || md.contains("- 프로젝트: Sample_repo"));
         assert!(md.contains("- 라우트 / 도구 클래스: tool_select / shell_exec"));
         assert!(md.contains("| 상태 | fail |"));
         assert!(md.contains("| 원인 | tool_error |"));

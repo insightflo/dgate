@@ -1,6 +1,6 @@
 //! 결정적 sublead 파이프라인 상태머신 — `coder → verifier → rework/advisor-g3 → READY_PR`
 //! 전이를 상주 LLM 없이(0토큰) 순수 함수로 계산하고, 상태를 `.herdr/pipelines/<run_id>.json`
-//! 파일로 영속화한다(paperwork-runtime 실전 피드백: 기계적 전이에 ~70% 토큰 낭비).
+//! 파일로 영속화한다(sample-main 실전 피드백: 기계적 전이에 ~70% 토큰 낭비).
 //!
 //! 외부 연결:
 //! - `dg pipeline init|step|status`(`crates/dgate-cli`)가 이 모듈의 상태 파일을 읽고

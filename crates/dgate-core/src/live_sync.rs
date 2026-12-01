@@ -3347,7 +3347,7 @@ mod tests {
         ] {
             for status in [Some("working"), Some("idle"), Some("done")] {
                 let t = top_summary(
-                    &format!("paperwork-{}", agent),
+                    &format!("sample-{}", agent),
                     agent,
                     status,
                 );
@@ -3355,8 +3355,8 @@ mod tests {
                 assert!(is_observable_terminal(&t), "{}", agent);
             }
         }
-        // kakao-manual-bot pi 예시 — 워커가 아니여도 관측된다
-        let pi = top_summary("kakao-manual-bot", "pi", Some("working"));
+        // sample-bot pi 예시 — 워커가 아니여도 관측된다
+        let pi = top_summary("sample-bot", "pi", Some("working"));
         assert!(!is_worker_terminal(&pi));
         assert!(is_observable_terminal(&pi));
         // is_worker_terminal 동작 불변 — 관측 확장이 워커 판정을 바꾸지 않는다
@@ -3406,13 +3406,13 @@ mod tests {
 
     #[test]
     fn top_level_worker_normalized_to_lead_card() {
-        // 이름·slot·shortModel 폴백 — 렌더 카드 '[paperwork-operations] lead · antigravity'
-        let sum = top_summary("paperwork-operations", "antigravity", Some("working"));
+        // 이름·slot·shortModel 폴백 — 렌더 카드 '[sample-ops] lead · antigravity'
+        let sum = top_summary("sample-ops", "antigravity", Some("working"));
         let mut w = worker(LiveWorkerSlot::Coder, "custom", None);
         w.name = "t155".to_string();
         normalize_top_level_worker(&mut w, &sum);
         assert_eq!(w.slot, LiveWorkerSlot::Lead);
-        assert_eq!(w.name, "paperwork-operations");
+        assert_eq!(w.name, "sample-ops");
         assert_eq!(w.short_model, "antigravity");
         assert_eq!(w.badge, "antigravity (실행 중)");
         assert_eq!(w.model_name, "antigravity");
@@ -3506,7 +3506,7 @@ mod tests {
     fn repo_scope_unknown_worker_cwd_is_excluded_when_scoped() {
         assert!(!matches_repo_scope(
             None,
-            Some("/Users/tester/Projects/Gemini_trick")
+            Some("/Users/tester/Projects/Sample_repo")
         ));
         assert!(!matches_repo_scope(Some(""), Some("/repo")));
     }
@@ -3720,7 +3720,7 @@ mod tests {
         let parent = HcTerminalSummary {
             address: "t155".into(),
             agent: Some("antigravity".into()),
-            cwd: Some("/tmp/paperwork-operations".into()),
+            cwd: Some("/tmp/sample-ops".into()),
             state: Some("live".into()),
             ..Default::default()
         };
@@ -3728,7 +3728,7 @@ mod tests {
         assert_eq!(w.slot, LiveWorkerSlot::Coder);
         assert_eq!(w.address, "pid:700");
         assert_eq!(w.name, "pi-cli-manager");
-        assert_eq!(w.repo_tag, "paperwork-operations");
+        assert_eq!(w.repo_tag, "sample-ops");
         assert_eq!(w.cli, "devin");
         assert_eq!(w.status.as_deref(), Some("working"));
 
@@ -3758,8 +3758,8 @@ mod tests {
         // `ps eww` — 커맨드 뒤에 환경변수. nohup 고아도 띄운 터미널·PWD가 남아 있다.
         // PWD는 연결 워크트리(임시 생성)라 저장소 이름으로 환원된다.
         let tmp = temp_dir("standalone-env-wt");
-        let main = tmp.join("paperwork-runtime");
-        let wt = tmp.join("paperwork-runtime-worktrees").join("fix-p08-phase");
+        let main = tmp.join("sample-main");
+        let wt = tmp.join("sample-main-worktrees").join("fix-p08-phase");
         std::fs::create_dir_all(main.join(".git").join("worktrees").join("fix-p08-phase")).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(
@@ -3773,7 +3773,7 @@ mod tests {
         );
         assert!(enrich_standalone_worker_from_ps_env(&mut w, &env));
         assert_eq!(w.owner_address.as_deref(), Some("t5xj"));
-        assert_eq!(w.repo_tag, "paperwork-runtime");
+        assert_eq!(w.repo_tag, "sample-main");
         assert_eq!(w.name, "devin-pr-sublead-p09-r");
         assert_eq!(w.slot, LiveWorkerSlot::Sublead);
         assert_eq!(w.activity, "OS 프로세스 실행 중 · 상위 t5xj");
@@ -4433,7 +4433,7 @@ mod tests {
         // (idle 리드가 사라지지 않고 'antigravity (대기 중)'로 유지되는 근거)
         let ls = serde_json::json!({
             "terminals": [
-                {"address": "t155", "agent": "antigravity", "name": "paperwork-operations",
+                {"address": "t155", "agent": "antigravity", "name": "sample-ops",
                  "state": "live", "status": "working", "cwd": "/tmp/ops", "parent": null},
                 {"address": "t156", "agent": "antigravity", "name": "idle-session",
                  "state": "live", "status": "idle", "cwd": "/tmp/ops"},
@@ -4444,7 +4444,7 @@ mod tests {
         .to_string();
         let details = HashMap::from([(
             "t155".to_string(),
-            serde_json::json!({"address": "t155", "agent": "antigravity", "name": "paperwork-operations", "argv": ["antigravity"]}).to_string(),
+            serde_json::json!({"address": "t155", "agent": "antigravity", "name": "sample-ops", "argv": ["antigravity"]}).to_string(),
         )]);
         let mock = Arc::new(MockHc::new(vec![ls], details, HashMap::new()));
         let mut snap = snapshot_with_mock(mock, &tmp);
@@ -4453,7 +4453,7 @@ mod tests {
         assert_eq!(merged.active_worker_count, 2);
         let w = &merged.workers[0];
         assert_eq!(w.slot, LiveWorkerSlot::Lead);
-        assert_eq!(w.name, "paperwork-operations");
+        assert_eq!(w.name, "sample-ops");
         assert_eq!(w.short_model, "antigravity");
         let w2 = &merged.workers[1];
         assert_eq!(w2.slot, LiveWorkerSlot::Lead);
@@ -5266,9 +5266,9 @@ mod tests {
     #[test]
     fn matches_repo_scope_includes_external_linked_git_worktrees() {
         let base = temp_dir("linked-wt-scope");
-        let main_repo = base.join("peers_bridge");
+        let main_repo = base.join("sample_bridge");
         let other_repo = base.join("other_repo");
-        let ext_wt = base.join(".worktrees").join("peers_bridge").join("track-a");
+        let ext_wt = base.join(".worktrees").join("sample_bridge").join("track-a");
         let ext_wt_sub = ext_wt.join("src").join("server");
         let other_wt = base.join(".worktrees").join("other_repo").join("w1");
 
@@ -5312,18 +5312,18 @@ mod tests {
             "argv": ["/bin/zsh", "-l"],
             "foreground": {
                 "argv": ["agy", "--dangerously-skip-permissions"],
-                "cwd": "/Users/tester/Projects/skills/peers_bridge",
+                "cwd": "/Users/tester/Projects/skills/sample_bridge",
                 "pid": 38121
             }
         }"#;
         let detail = parse_hc_get_json(raw).expect("valid hc get json");
         assert_eq!(
             detail.foreground_cwd.as_deref(),
-            Some("/Users/tester/Projects/skills/peers_bridge")
+            Some("/Users/tester/Projects/skills/sample_bridge")
         );
         assert_eq!(
             detail.cwd.as_deref(),
-            Some("/Users/tester/Projects/skills/peers_bridge")
+            Some("/Users/tester/Projects/skills/sample_bridge")
         );
     }
 

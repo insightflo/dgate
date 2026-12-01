@@ -1,7 +1,7 @@
 # Sublead 파이프라인 설계 — 결정적 상태머신(0토큰) + 단발 LLM 에스컬레이션
 
 상태: 구현됨(2026-11-24, `crates/dgate-core/src/pipeline.rs` + `dg pipeline` CLI).
-근거: `paperwork-runtime` Phase 2A–2E 실전 피드백 — 상주 sublead LLM이 60–90분 동안
+근거: `sample-main` Phase 2A–2E 실전 피드백 — 상주 sublead LLM이 60–90분 동안
 `hc wait → exit 판독 → verifier 스폰 → verdict 판독 → rework/advisor-g3 → PR` 같은
 기계적 상태 전이에 ~70%의 토큰을 쓰고, `--max-ms` 벽시계 타임아웃·고아 워커 위험도 컸다.
 
