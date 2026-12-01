@@ -1129,7 +1129,7 @@
         <pre class="lc-out" id="lcOut" aria-live="polite"></pre>
         <div class="lc-attach" id="lcAttach"></div>
         <div class="lc-composer">
-          <textarea id="lcText" rows="3" placeholder="리드에게 지시… (Enter 전송 · Shift+Enter 줄바꿈 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
+          <textarea id="lcText" rows="3" placeholder="리드에게 지시… (Enter 전송 · Shift+Enter 줄바꿈 · ↑/↓ 이전 입력 · 이미지·파일는 붙여넣기·드래그·📎)"></textarea>
           <div class="lc-bar">
             <label class="task-btn lc-pick" title="파일·이미지 첨부">📎<input type="file" id="lcFile" multiple hidden></label>
             <span class="lc-hint" id="lcHint"></span>
@@ -2198,7 +2198,9 @@
   // 리드 콘솔 — Lead 카드를 고르면 인스펙터 하단에 돈다. 출력은 2초마다 `hc read`, 전송은 `hc send`,
   // 첨부는 `hc put`(herdr 상태 디렉터리에 착륙 → 경로를 메시지 끝에 붙인다). 서버는 리드 주소만 받는다.
   let savedSent = []; try { savedSent = JSON.parse(readRawPref('dgate.lead.sent') || '[]'); } catch (_) { savedSent = []; }
-  const lc = { attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: Array.isArray(savedSent) ? savedSent.slice(-60) : [], paused: readWirePref('dgate.lead.paused', 'off', ['on', 'off']) === 'on', fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || (window.matchMedia('(max-width: 1024px), (pointer: coarse) and (hover: none)').matches ? 12 : 10.5))) };
+  // 입력 이력(herdr처럼 ↑/↓) — 브라우저에 최근 100건 저장. histIdx=null은 새 입력 중.
+  let savedHist = []; try { savedHist = JSON.parse(readRawPref('dgate.lead.history') || '[]'); } catch (_) { savedHist = []; }
+  const lc = { history: Array.isArray(savedHist) ? savedHist.slice(-100) : [], histIdx: null, histDraft: '', attachments: [], collapsed: readRawPref('dgate.lead.console') === 'collapsed', busy: false, timer: null, lastAddr: null, sent: Array.isArray(savedSent) ? savedSent.slice(-60) : [], paused: readWirePref('dgate.lead.paused', 'off', ['on', 'off']) === 'on', fontSize: Math.max(8, Math.min(18, parseFloat(readRawPref('dgate.lead.fontSize')) || (window.matchMedia('(max-width: 1024px), (pointer: coarse) and (hover: none)').matches ? 12 : 10.5))) };
   function leadConsoleVisible() { return Boolean(latest && latest.lead) && (isMobile() ? mobileTab === 'chat' : selectedId === 'lead'); }
   function syncLeadConsole() {
     const el = $('leadConsole');
@@ -2391,6 +2393,8 @@
       const d = await r.json();
       if (!d.ok) { hint.textContent = '전송 안 됨: ' + (d.error || ''); return; }
       $('lcText').value = '';
+      lc.histIdx = null;
+      if (text && lc.history[lc.history.length - 1] !== text) { lc.history.push(text); lc.history = lc.history.slice(-100); writeWirePref('dgate.lead.history', JSON.stringify(lc.history)); }
       lc.sent = [...lc.sent, ...msg.split('\n').map(s => s.trim()).filter(Boolean)].slice(-60);
       writeWirePref('dgate.lead.sent', JSON.stringify(lc.sent));  // 새로고침 뒤에도 지시 줄 색 유지
       lc.attachments.forEach(a => a.preview && URL.revokeObjectURL(a.preview));
@@ -2409,7 +2413,25 @@
     const ta = $('lcText');
     ta.addEventListener('keydown', (e) => {
       // Enter = 전송, Shift+Enter = 줄바꿈. ⌘/Ctrl+Enter도 전송으로 둔다(기존 습관 호환).
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendLeadMessage(); }
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendLeadMessage(); return; }
+      // ↑/↓ = 이전·다음 입력. 여러 줄일 때는 첫 줄에서 ↑, 마지막 줄에서 ↓일 때만 동작(그 밖에는 커서 이동).
+      if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const pos = ta.selectionStart;
+        if (e.key === 'ArrowUp' && ta.value.slice(0, pos).includes('\n')) return;
+        if (e.key === 'ArrowDown' && ta.value.slice(pos).includes('\n')) return;
+        if (!lc.history.length) return;
+        e.preventDefault();
+        if (lc.histIdx === null) {
+          if (e.key === 'ArrowDown') return;
+          lc.histDraft = ta.value; lc.histIdx = lc.history.length - 1;
+        } else {
+          lc.histIdx += e.key === 'ArrowUp' ? -1 : 1;
+          if (lc.histIdx >= lc.history.length) { lc.histIdx = null; ta.value = lc.histDraft; ta.setSelectionRange(ta.value.length, ta.value.length); return; }
+          if (lc.histIdx < 0) lc.histIdx = 0;
+        }
+        ta.value = lc.history[lc.histIdx];
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
     });
     // 클립보드에 파일(스크린샷 등)이 있으면 첨부로 올리고, 텍스트는 그대로 입력창에 붙는다.
     ta.addEventListener('paste', (e) => {
