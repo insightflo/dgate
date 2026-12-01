@@ -1,0 +1,805 @@
+//! 워커 CLI(pi·devin·agy)의 토큰 사용량 수집과 단가표 기반 비용 추정.
+//!
+//! `dg wrap`이 자식 종료 뒤 호출한다. 세 CLI 모두 **호출 단위** 사용량만 남기고 누계·
+//! 비용이 없어서(pi의 `usage.cost.total`은 항상 0) 이 모듈이 합산·단가 적용을 맡는다.
+//! 단가표(`~/.config/herdr-quad/pricing.json`, env `DGATE_PRICING_FILE`)가 없으면 토큰만
+//! 기록하고 비용은 비워 둔다(`cost_status=estimated`, `cost_usd=NULL`).
+//!
+//! 수집 원천(모두 종료 뒤 읽기 전용 조회, 외부 프로세스 없음):
+//! - pi: `<agentDir>/sessions/-<cwd를 '-'로>-/<ts>_<id>.jsonl`의 `message.role=assistant`
+//!   `usage{input,output,cacheRead,cacheWrite}` — `message.timestamp`(epoch ms)로 창 필터.
+//! - devin: `~/.local/share/devin/cli/sessions.db` — 같은 cwd·기동 시각의 세션을 골라
+//!   `message_nodes.chat_message.metadata.metrics`를 합산. `input_tokens`는 캐시 읽기 제외
+//!   (실측: input + cache_read = context_input).
+//! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db`의 `workspace_uris`로 대화
+//!   id를 찾고 `brain/<id>/.system_generated/logs/transcript.jsonl`의 `PLANNER_RESPONSE`를
+//!   `created_at`(ISO)으로 걸러 합산.
+//!
+//! 주의: 창 판정은 같은 호스트 시계를 가정한다. 창 밖 메시지(이어가기 세션의 과거분)는
+//! 세지 않으므로 under-count가 날 수 있고, 같은 cwd에서 워커가 동시에 돌면 합산될 수 있다.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// 사용량을 수집할 워커 CLI 종류 — `dg wrap`의 자식 argv[0]에서 판별.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageCli {
+    Pi,
+    Devin,
+    Agy,
+}
+
+impl UsageCli {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "pi" => Some(UsageCli::Pi),
+            "devin" => Some(UsageCli::Devin),
+            "agy" | "antigravity" => Some(UsageCli::Agy),
+            _ => None,
+        }
+    }
+
+    /// argv[0] 경로의 마지막 이름으로 판별(`bash -c`는 판별 불가 → `--usage-source` 명시).
+    pub fn detect(command0: &str) -> Option<Self> {
+        let base = Path::new(command0).file_name()?.to_str()?;
+        Self::parse(base)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UsageCli::Pi => "pi",
+            UsageCli::Devin => "devin",
+            UsageCli::Agy => "agy",
+        }
+    }
+}
+
+/// 합산된 사용량 1건 — 창 안 호출 수(`calls`)와 마지막 호출의 모델 id를 함께 둔다.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageTotals {
+    pub cli: Option<UsageCli>,
+    pub calls: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    /// `provider/model` 원문 — 단가표 조회에 쓴다
+    pub model: Option<String>,
+    /// 원천이 금액을 직접 보고한 경우(pi `cost.totalFromProvider`)
+    pub reported_usd: Option<f64>,
+}
+
+impl UsageTotals {
+    fn is_empty(&self) -> bool {
+        self.calls == 0
+            && self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+    }
+}
+
+/// 수집 창 — `[started_ms, ended_ms]` (epoch ms). 종료 직후 비동기 기록 여유.
+pub struct UsageWindow<'a> {
+    pub cli: UsageCli,
+    pub cwd: &'a Path,
+    pub started_ms: i64,
+    pub ended_ms: i64,
+}
+
+/// 원천 루트 — 기본값은 홈 기반, 테스트는 임시 디렉터리를 넣는다.
+#[derive(Debug, Clone, Default)]
+pub struct UsageRoots {
+    pub pi_sessions: Option<PathBuf>,
+    pub devin_root: Option<PathBuf>,
+    pub agy_root: Option<PathBuf>,
+}
+
+const END_SLACK_MS: i64 = 5_000;
+const START_SLACK_MS: i64 = 2_000;
+
+impl UsageRoots {
+    fn home() -> Option<PathBuf> {
+        dirs::home_dir()
+    }
+    fn pi_sessions(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.pi_sessions {
+            return Some(p.clone());
+        }
+        std::env::var("PI_CODING_AGENT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| PathBuf::from(d).join("sessions"))
+            .or_else(|| Self::home().map(|h| h.join(".pi/agent/sessions")))
+    }
+    fn devin_root(&self) -> Option<PathBuf> {
+        self.devin_root
+            .clone()
+            .or_else(|| Self::home().map(|h| h.join(".local/share/devin/cli")))
+    }
+    fn agy_root(&self) -> Option<PathBuf> {
+        self.agy_root
+            .clone()
+            .or_else(|| Self::home().map(|h| h.join(".gemini/antigravity-cli")))
+    }
+}
+
+/// `dg wrap` 종료 시 진입점. 원천을 못 찾거나 창 안 기록이 없으면 `None`(unknown 유지).
+pub fn collect_usage(win: &UsageWindow<'_>) -> Option<UsageTotals> {
+    collect_usage_with_roots(win, &UsageRoots::default())
+}
+
+pub fn collect_usage_with_roots(win: &UsageWindow<'_>, roots: &UsageRoots) -> Option<UsageTotals> {
+    let t = match win.cli {
+        UsageCli::Pi => collect_pi(win, roots.pi_sessions()?.as_path()),
+        UsageCli::Devin => collect_devin(win, roots.devin_root()?.as_path()),
+        UsageCli::Agy => collect_agy(win, roots.agy_root()?.as_path()),
+    }?;
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+// ---------- ISO-8601 → epoch ms (UTC, 소수 초·Z·±HH:MM) ----------
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn iso_to_epoch_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    let num = |a: usize, z: usize| String::from_utf8_lossy(&b[a..z]).parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let mut ms = days_from_civil(y, mo, d) * 86_400_000 + h * 3_600_000 + mi * 60_000 + sec * 1_000;
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        let start = i + 1;
+        let mut end = start;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+        }
+        let frac = String::from_utf8_lossy(&b[start..end]).to_string();
+        let frac = format!("{:0<3}", &frac[..frac.len().min(3)]);
+        ms += frac.parse::<i64>().ok()?;
+        i = end;
+    }
+    if i < b.len() && b[i] != b'Z' && b[i] != b'z' {
+        let sign = match b[i] {
+            b'+' => -1,
+            b'-' => 1,
+            _ => return None,
+        };
+        if i + 6 <= b.len() && b[i + 3] == b':' {
+            let oh = num(i + 1, i + 3)?;
+            let om = num(i + 4, i + 6)?;
+            ms += sign * (oh * 3_600_000 + om * 60_000);
+        }
+    }
+    Some(ms)
+}
+
+// ---------- pi ----------
+
+/// pi 세션 디렉터리 이름 — 선행 `/`를 떼고 `/`,`\`,`:`를 `-`로, 앞뒤 `--`
+/// (session-manager `getDefaultSessionDirPath`와 동일 규칙).
+pub fn pi_session_dir_name(cwd: &Path) -> String {
+    let s = cwd.display().to_string();
+    let s = s.strip_prefix(['/', '\\']).unwrap_or(&s);
+    format!("--{}--", s.replace(['/', '\\', ':'], "-"))
+}
+
+fn collect_pi(win: &UsageWindow<'_>, sessions_root: &Path) -> Option<UsageTotals> {
+    let dir = sessions_root.join(pi_session_dir_name(win.cwd));
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let Ok(e) = entry else { continue };
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let modified = md.modified().ok()?;
+        let modified_ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as i64;
+        if modified_ms + 1_000 >= win.started_ms {
+            candidates.push((modified, p));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    // 창 시작 뒤에 수정된 세션이 하나도 없으면 종료(이어가기 세션의 과거분을 세지 않는다)
+    let (_, path) = candidates.into_iter().next()?;
+
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut t = UsageTotals {
+        cli: Some(UsageCli::Pi),
+        ..Default::default()
+    };
+    let lo = win.started_ms - START_SLACK_MS;
+    let hi = win.ended_ms + END_SLACK_MS;
+    let mut reported = 0.0;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let ts = msg.get("timestamp").and_then(Value::as_i64).or_else(|| {
+            v.get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(iso_to_epoch_ms)
+        });
+        let Some(ts) = ts else { continue };
+        if ts < lo || ts > hi {
+            continue;
+        }
+        let Some(usage) = msg.get("usage") else {
+            continue;
+        };
+        t.calls += 1;
+        t.input_tokens += usage.get("input").and_then(Value::as_i64).unwrap_or(0);
+        t.output_tokens += usage.get("output").and_then(Value::as_i64).unwrap_or(0);
+        t.cache_read_tokens += usage.get("cacheRead").and_then(Value::as_i64).unwrap_or(0);
+        t.cache_write_tokens += usage.get("cacheWrite").and_then(Value::as_i64).unwrap_or(0);
+        if let (Some(p), Some(m)) = (
+            msg.get("provider").and_then(Value::as_str),
+            msg.get("model").and_then(Value::as_str),
+        ) {
+            t.model = Some(format!("{p}/{m}"));
+        }
+        if let Some(cost) = usage.get("cost") {
+            if cost.get("totalFromProvider").and_then(Value::as_bool) == Some(true) {
+                reported += cost.get("total").and_then(Value::as_f64).unwrap_or(0.0);
+            }
+        }
+    }
+    if reported > 0.0 {
+        t.reported_usd = Some(reported);
+    }
+    Some(t)
+}
+
+// ---------- devin ----------
+
+fn collect_devin(win: &UsageWindow<'_>, root: &Path) -> Option<UsageTotals> {
+    let db_path = root.join("sessions.db");
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let cwd_s = win.cwd.display().to_string();
+    let started_s = (win.started_ms - START_SLACK_MS).div_euclid(1_000);
+    let ended_s = (win.ended_ms + END_SLACK_MS).div_euclid(1_000);
+    // 기동 시각 이후에 같은 cwd에서 만들어진 세션 중 가장 최근 것 — pid 락은 stale이 많아 쓰지 않는다
+    let (session_id, model): (String, Option<String>) = conn
+        .query_row(
+            "SELECT id, model FROM sessions WHERE working_directory = ?1 \
+             AND created_at >= ?2 AND created_at <= ?3 ORDER BY created_at DESC, last_activity_at DESC LIMIT 1",
+            rusqlite::params![cwd_s, started_s, ended_s],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let (inp, out, cr, cw, calls): (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64) = conn
+        .query_row(
+            "SELECT SUM(json_extract(chat_message,'$.metadata.metrics.input_tokens')), \
+                    SUM(json_extract(chat_message,'$.metadata.metrics.output_tokens')), \
+                    SUM(json_extract(chat_message,'$.metadata.metrics.cache_read_tokens')), \
+                    SUM(json_extract(chat_message,'$.metadata.metrics.cache_creation_tokens')), \
+                    COUNT(*) \
+             FROM message_nodes WHERE session_id = ?1 \
+               AND json_extract(chat_message,'$.role') = 'assistant' \
+               AND json_extract(chat_message,'$.metadata.metrics.input_tokens') IS NOT NULL",
+            rusqlite::params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .ok()?;
+    Some(UsageTotals {
+        cli: Some(UsageCli::Devin),
+        calls: calls as usize,
+        input_tokens: inp.unwrap_or(0),
+        output_tokens: out.unwrap_or(0),
+        cache_read_tokens: cr.unwrap_or(0),
+        cache_write_tokens: cw.unwrap_or(0),
+        model,
+        reported_usd: None,
+    })
+}
+
+// ---------- agy ----------
+
+fn collect_agy(win: &UsageWindow<'_>, root: &Path) -> Option<UsageTotals> {
+    let summaries = root.join("conversation_summaries.db");
+    if !summaries.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &summaries,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let uri = format!(
+        "file://{}",
+        win.cwd.display().to_string().trim_end_matches('/')
+    );
+    let mut stmt = conn
+        .prepare("SELECT conversation_id FROM conversation_summaries WHERE workspace_uris LIKE ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![format!("%{uri}%")], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()?;
+    let ids: Vec<String> = rows.filter_map(Result::ok).collect();
+    let mut t = UsageTotals {
+        cli: Some(UsageCli::Agy),
+        ..Default::default()
+    };
+    let lo = win.started_ms - START_SLACK_MS;
+    let hi = win.ended_ms + END_SLACK_MS;
+    let mut newest_model: Option<(i64, String)> = None;
+    for id in &ids {
+        let path = root.join(format!(
+            "brain/{id}/.system_generated/logs/transcript.jsonl"
+        ));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+                continue;
+            }
+            let Some(ts) = v
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(iso_to_epoch_ms)
+            else {
+                continue;
+            };
+            if ts < lo || ts > hi {
+                continue;
+            }
+            t.calls += 1;
+            t.input_tokens += v.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            t.output_tokens += v.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+            t.cache_read_tokens += v
+                .get("cache_read_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if let Some(m) = v.get("model").and_then(Value::as_str) {
+                if newest_model.as_ref().map(|(n, _)| ts >= *n).unwrap_or(true) {
+                    newest_model = Some((ts, m.to_string()));
+                }
+            }
+        }
+    }
+    t.model = newest_model.map(|(_, m)| m);
+    Some(t)
+}
+
+// ---------- 단가표 ----------
+
+/// 모델 1건 단가 — 1M 토큰당 USD. 비어 있는 칸은 0달러로 계산하지 않고 그 모델을
+/// 단가 미상으로 본다(`None`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ModelPrice {
+    #[serde(default, alias = "inputPer1m")]
+    pub input: Option<f64>,
+    #[serde(default, alias = "outputPer1m")]
+    pub output: Option<f64>,
+    #[serde(default, alias = "cacheReadPer1m")]
+    pub cache_read: Option<f64>,
+    #[serde(default, alias = "cacheWritePer1m")]
+    pub cache_write: Option<f64>,
+}
+
+/// `pricing.json` — `{"currency":"USD","models":{"<model>":{input,output,cache_read,cache_write}}}`.
+/// 키는 모델 id 전체(`zai/glm-5.3`) 또는 `/` 뒤 이름(`glm-5.3`)이고, 사고 강도 접미사
+/// (`-high`·`-medium`·`-low`·`-max`·`--fast`)는 떼고 조회한다.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct PricingTable {
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelPrice>,
+}
+
+const LEVEL_SUFFIXES: [&str; 6] = ["-high", "-medium", "-low", "-max", "-minimal", "--fast"];
+
+impl PricingTable {
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var("DGATE_PRICING_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(PathBuf::from(p));
+        }
+        dirs::home_dir().map(|h| h.join(".config/herdr-quad/pricing.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Option<PricingTable> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn load_default() -> Option<(PathBuf, PricingTable)> {
+        let p = Self::default_path()?;
+        let t = Self::load_from(&p)?;
+        Some((p, t))
+    }
+
+    /// 모델 id → 단가. `custom-provider/glm-zcode/glm-5.4`는 전체 → `glm-zcode/glm-5.4` →
+    /// `glm-5.4` 순으로, 각각 강도 접미사를 뗀 이름으로도 찾는다.
+    pub fn lookup(&self, model: &str) -> Option<ModelPrice> {
+        let m = model.trim().to_ascii_lowercase();
+        let stripped = |s: &str| -> String {
+            for suf in LEVEL_SUFFIXES {
+                if let Some(x) = s.strip_suffix(suf) {
+                    return x.to_string();
+                }
+            }
+            s.to_string()
+        };
+        let mut candidates: Vec<String> = vec![m.clone(), stripped(&m)];
+        let parts: Vec<&str> = m.split('/').collect();
+        for i in 1..parts.len() {
+            let suffix = parts[i..].join("/");
+            candidates.push(suffix.clone());
+            candidates.push(stripped(&suffix));
+        }
+        for c in candidates {
+            if let Some(p) = self.models.get(&c) {
+                return Some(*p);
+            }
+        }
+        None
+    }
+
+    /// 토큰 합계 → USD. 입력·출력 단가가 없으면 `None`(금액 추정 불가).
+    pub fn estimate_usd(&self, t: &UsageTotals) -> Option<f64> {
+        let model = t.model.as_deref()?;
+        let p = self.lookup(model)?;
+        let per = |tokens: i64, price: Option<f64>| -> Option<f64> {
+            if tokens <= 0 {
+                return Some(0.0);
+            }
+            price.map(|u| tokens as f64 * u / 1_000_000.0)
+        };
+        let usd = per(t.input_tokens, p.input)?
+            + per(t.output_tokens, p.output)?
+            + per(t.cache_read_tokens, p.cache_read)?
+            + per(t.cache_write_tokens, p.cache_write)?;
+        Some((usd * 1e8).round() / 1e8)
+    }
+}
+
+/// 수집 결과를 `decision_events` 칸으로 옮긴 값.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageRecord {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cost_usd: Option<f64>,
+    /// `reported` | `estimated` — 원천 금액이 있으면 reported, 단가 적용이면 estimated,
+    /// 토큰은 있지만 단가가 없으면 estimated(cost_usd=None)
+    pub cost_status: &'static str,
+    pub cli: Option<&'static str>,
+    pub model: Option<String>,
+    pub calls: usize,
+    /// 단가표 경로 — 없었으면 None
+    pub pricing_file: Option<PathBuf>,
+}
+
+pub fn to_record(t: &UsageTotals, pricing: Option<&(PathBuf, PricingTable)>) -> UsageRecord {
+    let (cost_usd, status) = if let Some(r) = t.reported_usd {
+        (Some(r), "reported")
+    } else if let Some((_, table)) = pricing {
+        match table.estimate_usd(t) {
+            Some(u) => (Some(u), "estimated"),
+            None => (None, "estimated"),
+        }
+    } else {
+        (None, "estimated")
+    };
+    UsageRecord {
+        input_tokens: t.input_tokens,
+        output_tokens: t.output_tokens,
+        cache_read_tokens: t.cache_read_tokens,
+        cache_write_tokens: t.cache_write_tokens,
+        cost_usd,
+        cost_status: status,
+        cli: t.cli.map(|c| c.as_str()),
+        model: t.model.clone(),
+        calls: t.calls,
+        pricing_file: pricing.map(|(p, _)| p.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(p: &Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dg-usage-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn iso_parsing_covers_fraction_and_offset() {
+        assert_eq!(iso_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            iso_to_epoch_ms("2026-12-01T06:24:56Z"),
+            Some(1_796_106_296_000)
+        );
+        assert_eq!(
+            iso_to_epoch_ms("2026-11-29T20-27-01.346Z"),
+            Some(1_795_984_021_346)
+        );
+        assert_eq!(
+            iso_to_epoch_ms("2026-12-01T09:00:00+09:00"),
+            iso_to_epoch_ms("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(iso_to_epoch_ms("garbage"), None);
+    }
+
+    #[test]
+    fn detect_cli_from_argv0_only() {
+        assert_eq!(UsageCli::detect("/usr/local/bin/pi"), Some(UsageCli::Pi));
+        assert_eq!(UsageCli::detect("devin"), Some(UsageCli::Devin));
+        assert_eq!(UsageCli::detect("agy"), Some(UsageCli::Agy));
+        assert_eq!(
+            UsageCli::detect("bash"),
+            None,
+            "`bash -c`는 자동 판별 대상 아님"
+        );
+        assert_eq!(UsageCli::parse("antigravity"), Some(UsageCli::Agy));
+    }
+
+    #[test]
+    fn pi_session_dir_name_matches_real_layout() {
+        assert_eq!(
+            pi_session_dir_name(Path::new("/Users/x/proj")),
+            "--Users-x-proj--"
+        );
+        assert_eq!(pi_session_dir_name(Path::new("/a/b/c")), "--a-b-c--");
+    }
+
+    #[test]
+    fn pi_sums_assistant_usage_inside_window_only() {
+        let home = tmp("pi");
+        let cwd = Path::new("/sample/proj");
+        let sessions = home.join("sessions").join(pi_session_dir_name(cwd));
+        // 창: 1000..5000. 세션 헤더와 두 assistant(창 안 1, 창 밖 1), user 1, toolResult 1
+        let line = |ts: i64, role: &str, input: i64, provider: &str, model: &str| {
+            format!(
+                r#"{{"type":"message","timestamp":"x","message":{{"role":"{role}","timestamp":{ts},"provider":"{provider}","model":"{model}","usage":{{"input":{input},"output":10,"cacheRead":2,"cacheWrite":1,"cost":{{"total":0,"totalFromProvider":false}}}}}}}}"#
+            )
+        };
+        let body = vec![
+            r#"{"type":"session","version":3,"id":"s1","cwd":"/sample/proj"}"#.to_string(),
+            line(900, "assistant", 111, "zai", "glm-5.3"), // 창 시작 2초 여유 안 → 포함
+            line(4_000, "assistant", 500, "zai", "glm-5.3"),
+            r#"{"type":"message","message":{"role":"user","timestamp":4200}}"#.to_string(),
+            line(20_000, "assistant", 999, "zai", "glm-5.3"), // 창 밖 → 제외
+        ]
+        .join("\n");
+        write(&sessions.join("2026-12-01T00-00-00.000Z_s1.jsonl"), &body);
+        let roots = UsageRoots {
+            pi_sessions: Some(home.join("sessions")),
+            ..Default::default()
+        };
+        let win = UsageWindow {
+            cli: UsageCli::Pi,
+            cwd,
+            started_ms: 1_000,
+            ended_ms: 5_000,
+        };
+        let t = collect_usage_with_roots(&win, &roots).unwrap();
+        assert_eq!(t.calls, 2);
+        assert_eq!(t.input_tokens, 611);
+        assert_eq!(t.output_tokens, 20);
+        assert_eq!(t.cache_read_tokens, 4);
+        assert_eq!(t.model.as_deref(), Some("zai/glm-5.3"));
+        assert!(
+            t.reported_usd.is_none(),
+            "pi cost.totalFromProvider=false → reported 아님"
+        );
+    }
+
+    #[test]
+    fn pi_file_older_than_window_is_ignored() {
+        let home = tmp("pi-old");
+        let cwd = Path::new("/sample/old");
+        let sessions = home.join("sessions").join(pi_session_dir_name(cwd));
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_000);
+        write(
+            &sessions.join("old.jsonl"),
+            r#"{"type":"message","message":{"role":"assistant","timestamp":1100,"usage":{"input":5}}}"#,
+        );
+        let p = sessions.join("old.jsonl");
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(old).unwrap();
+        let roots = UsageRoots {
+            pi_sessions: Some(home.join("sessions")),
+            ..Default::default()
+        };
+        let win = UsageWindow {
+            cli: UsageCli::Pi,
+            cwd,
+            started_ms: 10_000_000,
+            ended_ms: 10_001_000,
+        };
+        assert!(collect_usage_with_roots(&win, &roots).is_none());
+    }
+
+    #[test]
+    fn devin_sums_metrics_for_session_created_in_window() {
+        let home = tmp("devin");
+        let db = home.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(id TEXT, working_directory TEXT, model TEXT, created_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE message_nodes(session_id TEXT, chat_message TEXT);
+             INSERT INTO sessions VALUES('old','/sample/proj','swe-2-1-max',0,5);
+             INSERT INTO sessions VALUES('new','/sample/proj','swe-2-1-max',4,5);
+             INSERT INTO message_nodes VALUES('old','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":9999}}}');
+             INSERT INTO message_nodes VALUES('new','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":100,\"output_tokens\":7,\"cache_read_tokens\":40,\"cache_creation_tokens\":5}}}');
+             INSERT INTO message_nodes VALUES('new','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":10,\"output_tokens\":1}}}');
+             INSERT INTO message_nodes VALUES('new','{\"role\":\"user\"}');",
+        )
+        .unwrap();
+        drop(conn);
+        let roots = UsageRoots {
+            devin_root: Some(home.clone()),
+            ..Default::default()
+        };
+        let win = UsageWindow {
+            cli: UsageCli::Devin,
+            cwd: Path::new("/sample/proj"),
+            started_ms: 1_000,
+            ended_ms: 5_000,
+        };
+        let t = collect_usage_with_roots(&win, &roots).unwrap();
+        assert_eq!(t.calls, 2);
+        assert_eq!(t.input_tokens, 110);
+        assert_eq!(t.output_tokens, 8);
+        assert_eq!(t.cache_read_tokens, 40);
+        assert_eq!(t.cache_write_tokens, 5);
+        assert_eq!(t.model.as_deref(), Some("swe-2-1-max"));
+    }
+
+    #[test]
+    fn agy_sums_planner_responses_for_workspace_in_window() {
+        let home = tmp("agy");
+        let db = home.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+             INSERT INTO conversation_summaries VALUES('c1','[\"file:///sample/proj\"]');
+             INSERT INTO conversation_summaries VALUES('c2','[\"file:///other\"]');",
+        )
+        .unwrap();
+        drop(conn);
+        // 2026-12-01T06:24:56Z = 1_796_106_296_000 ms ; 창 = 그 시각 -1s ~ +10s
+        let rec = |ts: &str, inp: i64| {
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","created_at":"{ts}","model":"gemini-4-neon-high","input_tokens":{inp},"cache_read_tokens":3,"output_tokens":2}}"#
+            )
+        };
+        write(
+            &home.join("brain/c1/.system_generated/logs/transcript.jsonl"),
+            &vec![
+                rec("2026-12-01T06:24:50Z", 9999),
+                r#"{"type":"USER_INPUT"}"#.to_string(),
+                rec("2026-12-01T06:24:56Z", 100),
+            ]
+            .join("\n"),
+        );
+        write(
+            &home.join("brain/c2/.system_generated/logs/transcript.jsonl"),
+            &rec("2026-12-01T06:24:56Z", 7777),
+        );
+        let roots = UsageRoots {
+            agy_root: Some(home),
+            ..Default::default()
+        };
+        let win = UsageWindow {
+            cli: UsageCli::Agy,
+            cwd: Path::new("/sample/proj"),
+            started_ms: 1_796_106_295_000,
+            ended_ms: 1_796_106_306_000,
+        };
+        let t = collect_usage_with_roots(&win, &roots).unwrap();
+        assert_eq!(t.calls, 1);
+        assert_eq!(t.input_tokens, 100);
+        assert_eq!(t.model.as_deref(), Some("gemini-4-neon-high"));
+    }
+
+    #[test]
+    fn pricing_lookup_strips_provider_and_level_and_prices_per_1m() {
+        let table: PricingTable = serde_json::from_str(
+            r#"{"currency":"USD","models":{"glm-5.3":{"input":1.0,"output":2.0,"cache_read":0.1,"cache_write":1.0},"swe-2-1":{"input":0.5,"output":1.0}}}"#,
+        )
+        .unwrap();
+        assert_eq!(table.lookup("zai/glm-5.3").unwrap().input, Some(1.0));
+        assert_eq!(
+            table
+                .lookup("custom-provider/vendor/model-pro-high")
+                .unwrap()
+                .output,
+            Some(2.0)
+        );
+        assert_eq!(table.lookup("swe-2-1-max").unwrap().input, Some(0.5));
+        assert!(table.lookup("gpt-6-astra").is_none());
+        let mut t = UsageTotals {
+            model: Some("custom-provider/vendor/model-pro-high".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+            cache_read_tokens: 2_000_000,
+            cache_write_tokens: 0,
+            ..Default::default()
+        };
+        let usd = table.estimate_usd(&t).unwrap();
+        assert!((usd - 2.2).abs() < 1e-9, "{usd}");
+        // 입력 단가가 없는 모델 → 금액 None(0달러로 위장하지 않음)
+        t.model = Some("swe-2-1-max".into());
+        assert!(
+            table.estimate_usd(&t).is_none(),
+            "cache_read 단가 없는데 캐시 읽기 토큰이 있으면 미상"
+        );
+        t.cache_read_tokens = 0;
+        assert!((table.estimate_usd(&t).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn to_record_status_matrix() {
+        let mut t = UsageTotals {
+            input_tokens: 10,
+            model: Some("zai/glm-5.3".into()),
+            ..Default::default()
+        };
+        let none = to_record(&t, None);
+        assert_eq!(none.cost_status, "estimated");
+        assert!(none.cost_usd.is_none(), "단가표 없음 → 금액 비움");
+        let pricing = (PathBuf::from("/p/pricing.json"), PricingTable::default());
+        assert!(to_record(&t, Some(&pricing)).cost_usd.is_none());
+        t.reported_usd = Some(0.5);
+        assert_eq!(to_record(&t, None).cost_status, "reported");
+    }
+}

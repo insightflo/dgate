@@ -36,6 +36,7 @@ fn cost_json(c: &dgate_core::stats::CostStatsResult) -> Value {
         "estimated_usd": c.estimated_usd,
         "known_usd": c.known_usd,
         "unknown_events": c.unknown_events,
+        "unknown_ratio": if c.total_events > 0 { Some(c.unknown_events as f64 / c.total_events as f64) } else { None },
         "total_usd_display": c.total_usd_display,
         "tokens": {
             "input": c.tokens.input,
@@ -106,10 +107,20 @@ pub fn cmd_stats(args: &ParsedArgs, json: bool) -> CmdResult {
                 Some(v) => format!("${v:.4}"),
                 None => "unavailable".to_string(),
             };
+            let ratio = (c.total_events > 0).then(|| c.unknown_events as f64 / c.total_events as f64);
+            let unknown = match ratio {
+                Some(r) if r < 0.10 => format!("{} ({:.1}%)", c.unknown_events, r * 100.0),
+                Some(r) => format!("{} ({:.1}%, goal <10% unmet)", c.unknown_events, r * 100.0),
+                None => c.unknown_events.to_string(),
+            };
             parts.push(format!(
-                "cost events={} known_usd={usd} unknown={}{}",
+                "cost events={} known_usd={usd} unknown={} tokens(in/out/cr/cw)={}/{}/{}/{}{}",
                 c.total_events,
-                c.unknown_events,
+                unknown,
+                c.tokens.input,
+                c.tokens.output,
+                c.tokens.cache_read,
+                c.tokens.cache_write,
                 if c.schema_v1 { " (schema_v1)" } else { "" },
             ));
         }

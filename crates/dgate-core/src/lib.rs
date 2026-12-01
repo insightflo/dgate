@@ -22,6 +22,7 @@ pub mod stats;
 pub mod suggest_sublead;
 pub mod task_progress;
 pub mod telemetry;
+pub mod usage;
 pub mod verdict;
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ use dgate_core::engine::{
     ForkIntervalPhase, IssueForkInput, RecordInput,
 };
 use dgate_core::redact::{build_sanitized_child_env, redact_secrets};
+use dgate_core::usage::{self, UsageCli};
 
 /// TS `SIGNAL_EXIT_OFFSET` — 시그널 종료 시 exit code 매핑(Unix 전용 신호 상수).
 #[cfg(unix)]
@@ -159,6 +160,46 @@ fn default_stall_ms() -> i64 {
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v >= 0)
         .unwrap_or(300_000)
+}
+
+/// `--usage-source` — `auto`(기본, argv[0] 판별) | `pi|devin|agy` | `none`(수집 끔).
+/// 플래그가 없으면 env `DGATE_USAGE_SOURCE`를 본다.
+type UsageSource = Option<Option<UsageCli>>;
+
+fn parse_usage_source(args: &ParsedArgs) -> Result<UsageSource, DgError> {
+    let raw = optional_flag(args, "usage-source")
+        .or_else(|| std::env::var("DGATE_USAGE_SOURCE").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "auto".into());
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "" => Ok(None),
+        "none" | "off" => Ok(Some(None)),
+        other => UsageCli::parse(other)
+            .map(|c| Some(Some(c)))
+            .ok_or_else(|| {
+                DgError::Usage(crate::args::UsageError(format!(
+                    "invalid --usage-source \"{other}\" (expected auto|pi|devin|agy|none)"
+                )))
+            }),
+    }
+}
+
+/// 자식 종료 뒤 사용량 수집 — 원천이 비동기 기록일 수 있어 비어 있으면 최대 3회 재시도.
+/// 단가표는 기본 경로에서만 읽는다(없으면 토큰만 기록, cost_usd=None).
+fn collect_usage_after_exit(cli: UsageCli, started_ms: i64, ended_ms: i64) -> Option<usage::UsageRecord> {
+    let cwd = std::env::current_dir().ok()?;
+    let win = usage::UsageWindow { cli, cwd: cwd.as_path(), started_ms, ended_ms: ended_ms.max(started_ms) };
+    let mut totals = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if let Some(t) = usage::collect_usage(&win) {
+            totals = Some(t);
+            break;
+        }
+    }
+    let pricing = usage::PricingTable::load_default();
+    totals.map(|t| usage::to_record(&t, pricing.as_ref()))
 }
 
 fn run_wrapped_child(
@@ -476,6 +517,8 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    // 토큰 사용량 수집 원천 — auto는 자식 argv[0]에서 판별(pi·devin·agy), `bash -c`는 명시 필요
+    let usage_source = parse_usage_source(args)?;
 
     // ---------- fork 확보(DB 오류 → 폴백 fork) ----------
     let mut fork_id: Option<String> = None;
@@ -640,6 +683,21 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
         }
     });
 
+    // ---------- 토큰 사용량 수집(자식 종료 뒤, 원천별 읽기 전용 조회) ----------
+    let usage_rec: Option<dgate_core::usage::UsageRecord> = if run.spawn_error.is_some() {
+        None
+    } else {
+        match usage_source {
+            Some(explicit) => explicit,
+            None => UsageCli::detect(&command[0]),
+        }
+        .and_then(|cli| collect_usage_after_exit(cli, started_epoch_ms, now_ms()))
+    };
+    let pricing_path: Option<String> = usage_rec
+        .as_ref()
+        .and_then(|u| u.pricing_file.as_ref())
+        .map(|p| p.display().to_string());
+
     // ---------- AND 게이트 출력 계약(§2.5): clean exit에서만 계약 평가 ----------
     let clean_exit =
         run.exit_code == Some(0) && !run.stalled && !run.timed_out && run.spawn_error.is_none();
@@ -720,6 +778,14 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
                             source: Some(source),
                             expected_gen,
                             expected_attempt,
+                            input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
+                            output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
+                            cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
+                            cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
+                            cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
+                            cost_status: usage_rec
+                                .as_ref()
+                                .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
                             ..Default::default()
                         },
                     )
@@ -740,6 +806,14 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
                             fork_id: Some(&effective_fork),
                             command_line: Some(&command.join(" ")),
                             cause: Some(cause),
+                            input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
+                            output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
+                            cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
+                            cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
+                            cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
+                            cost_status: usage_rec
+                                .as_ref()
+                                .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
                             ..Default::default()
                         },
                     )
@@ -793,6 +867,20 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
     if let Some(r) = reject_reason {
         summary.insert("reason".into(), json!(r));
     }
+    if let Some(u) = &usage_rec {
+        let mut usage = Map::new();
+        usage.insert("cli".into(), json!(u.cli));
+        usage.insert("model".into(), json!(u.model));
+        usage.insert("calls".into(), json!(u.calls));
+        usage.insert("input_tokens".into(), json!(u.input_tokens));
+        usage.insert("output_tokens".into(), json!(u.output_tokens));
+        usage.insert("cache_read_tokens".into(), json!(u.cache_read_tokens));
+        usage.insert("cache_write_tokens".into(), json!(u.cache_write_tokens));
+        usage.insert("cost_usd".into(), json!(u.cost_usd));
+        usage.insert("cost_status".into(), json!(u.cost_status));
+        usage.insert("pricing".into(), json!(pricing_path));
+        summary.insert("usage".into(), Value::Object(usage));
+    }
     let summary_value = Value::Object(summary);
     {
         let mut se = std::io::stderr().lock();
@@ -808,6 +896,27 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_source_parsing() {
+        let mk = |s: &str| {
+            let mut a = ParsedArgs::default();
+            a.flags.insert("usage-source".into(), s.into());
+            a
+        };
+        assert_eq!(parse_usage_source(&mk("auto")).unwrap(), None);
+        assert_eq!(parse_usage_source(&mk("none")).unwrap(), Some(None));
+        assert_eq!(parse_usage_source(&mk("devin")).unwrap(), Some(Some(UsageCli::Devin)));
+        assert!(parse_usage_source(&mk("bogus")).is_err());
+        let no_flag = ParsedArgs::default();
+        let saved = std::env::var("DGATE_USAGE_SOURCE").ok();
+        std::env::set_var("DGATE_USAGE_SOURCE", "pi");
+        assert_eq!(parse_usage_source(&no_flag).unwrap(), Some(Some(UsageCli::Pi)));
+        match saved {
+            Some(v) => std::env::set_var("DGATE_USAGE_SOURCE", v),
+            None => std::env::remove_var("DGATE_USAGE_SOURCE"),
+        }
+    }
 
     #[test]
     fn fork_context_env_handles_owned_standalone_fallback_and_none() {
