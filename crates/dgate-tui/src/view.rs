@@ -229,7 +229,7 @@ fn ordered_card_views(snap: &TuiSnapshot) -> Vec<CardView<'_>> {
                 worker: w,
                 owner_badge: Some(badge.clone()),
                 owner_address: owner_address.clone(),
-                cluster_size: None,
+                    cluster_size: None,
             });
         }
     }
@@ -1857,7 +1857,9 @@ fn render_swarm_section(
         // 이름줄/소유 배지줄은 활동줄과 같이 보더 안쪽 1칸(x+1, w-2)까지 쓴다 — 주소를 위한 폭 확보.
         let nx = card_rect.x as i32 + 1;
         let nw = (card_rect.width - 2) as usize;
-        let name_addr = live_address(Some(w.address.as_str()), snap.demo);
+        // wrap 워커는 자기 hc 터미널(t610)을 먼저, 없으면 pid:/os: 주소.
+        let own_addr = w.terminal_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(w.address.as_str());
+        let name_addr = live_address(Some(own_addr), snap.demo);
         let name_prefix = if card_selected { "▶ " } else { "" };
         // 클러스터 헤더 `name · N`이 주소와 한 줄에 안 들어가면 `· N`을 먼저 포기한다(이름·주소 보존 우선).
         let name_line = if name_addr.is_some()

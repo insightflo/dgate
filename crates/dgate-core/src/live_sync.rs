@@ -265,6 +265,8 @@ pub struct LiveWorkerInfo {
     pub address: String,
     /// pid:N(wrap) 워커를 소유한 hc 터미널 주소 — sublead 클러스터 그룹핑용(고아·직속 워커는 None).
     pub owner_address: Option<String>,
+    /// `hc run --bg`로 띄운 wrap 워커의 **자기** 터미널 주소(예 t610). 소유 리드(owner)와 다르다. 없으면 None.
+    pub terminal_address: Option<String>,
     pub name: String,
     pub cwd: Option<String>,
     /// 레포 basename — `.herdr/worktrees/<wt>`는 소속 레포명으로 환원
@@ -1681,6 +1683,7 @@ pub fn infer_live_worker_slot(
             .parent
             .clone()
             .filter(|p| !p.trim().is_empty()),
+        terminal_address: None,
         name: if name.is_empty() {
             detail.address.clone()
         } else {
@@ -1815,6 +1818,7 @@ pub fn herdr_seat_to_worker(seat: &HerdrAgentSeat) -> Option<LiveWorkerInfo> {
         model_name,
         address: format!("herdr:{}", seat.id),
         owner_address: seat.parent.clone(),
+        terminal_address: None,
         name: seat.name.clone(),
         cwd: seat.cwd.clone(),
         repo_tag: extract_repo_tag(seat.cwd.as_deref()),
@@ -2156,6 +2160,7 @@ pub fn find_standalone_ai_processes(
             model_name: model.clone().unwrap_or_else(|| cli.clone()),
             address: format!("os:{}", row.pid),
             owner_address: None,
+            terminal_address: None,
             name: format!("{}-{}", cli, row.pid),
             cwd: None,
             repo_tag: "unknown".to_string(),
@@ -2284,6 +2289,7 @@ pub fn wrap_proc_to_worker_with_log_dir(
         short_model,
         address: format!("pid:{}", p.wrap_pid),
         owner_address: Some(parent.address.clone()),
+        terminal_address: None,
         name: p
             .project
             .clone()
@@ -2333,6 +2339,7 @@ pub fn wrap_proc_to_unowned_worker_with_log_dir(
         short_model,
         address: format!("pid:{}", p.wrap_pid),
         owner_address: None,
+        terminal_address: None,
         name: p
             .project
             .clone()
@@ -3041,6 +3048,8 @@ impl LiveSyncSnapshotter {
                         continue;
                     }
                     let mut worker = wrap_proc_to_worker(p, owner);
+                    // `hc run --bg` 전용 터미널이면 그 주소(t610 등)가 워커의 자기 id다.
+                    worker.terminal_address = Some(owner.address.clone());
                     // `hc run --bg -- dg wrap` 전용 터미널은 카드가 억제되는
                     // 실행 껍데기다. 비-sublead 자식 워커는 이 껍데기 주소가 아니라
                     // hc parent(보통 해당 껍데기를 만든 sublead 터미널)에 귀속시켜
@@ -4173,6 +4182,7 @@ mod tests {
                 .unwrap_or_else(|| short.to_string()),
             address: format!("addr-{}", short),
             owner_address: None,
+            terminal_address: None,
             name: short.to_string(),
             cwd: None,
             repo_tag: "r".into(),

@@ -1826,7 +1826,8 @@ impl DashboardView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(WORKER_BLUE)
                                 .truncate()
-                                .child(w.address.clone()),
+                                // 자기 hc 터미널(t610)이 있으면 그걸, 없으면 pid:/os: 주소.
+                                .child(w.terminal_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| w.address.clone())),
                         )
                     })
                     // 부모 리드 표시 — 어느 Lead 세션이 이 워커를 스폰했는지(미상 생략).
@@ -2732,7 +2733,7 @@ fn role_session_row(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
                 .truncate()
-                .child(w.address.clone()),
+                .child(w.terminal_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| w.address.clone())),
         )
         // [레포 태그] — 고정 폭 truncate
         .child(
@@ -3732,6 +3733,7 @@ mod tests {
             model_name: String::new(),
             address: addr.to_string(),
             owner_address: None,
+            terminal_address: None,
             name: String::new(),
             cwd: None,
             repo_tag: String::new(),
