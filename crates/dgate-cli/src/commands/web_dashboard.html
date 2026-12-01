@@ -396,15 +396,19 @@
   .insp-body { min-height: 0; flex: 1; overflow-y: auto; padding: 14px; }
   /* 리드 콘솔 — Lead 선택 시 인스펙터 하단에 독. 출력(hc read) + 입력(hc send) + 첨부(hc put). */
   /* 채팅 독 — 인스펙터와 톤·경계·헤더 띠로 확실히 구분 */
-  .lead-console { flex: 0 0 auto; display: flex; flex-direction: column; height: var(--lc-h, 46%); min-height: 230px; border-top: 2px solid rgba(45,212,191,.55); background: linear-gradient(180deg, rgba(2,6,23,.98), rgba(6,12,26,.98)); box-shadow: inset 0 14px 24px -18px rgba(45,212,191,.35), 0 -10px 30px rgba(0,0,0,.35); position: relative; }
+  .lead-console { flex: 0 0 auto; display: flex; flex-direction: column; height: var(--lc-h, 46%); min-height: 230px; border-top: 2px solid rgba(45,212,191,.55); background: linear-gradient(180deg, rgba(2,6,23,.98), rgba(6,12,26,.98)); box-shadow: inset 0 14px 24px -18px rgba(45,212,191,.35); position: relative; }
   .lead-console::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: linear-gradient(90deg, var(--teal), rgba(45,212,191,.15)); pointer-events: none; }
   body.mode-factory .lead-console { background: #f8fafc; border-top-color: #0f766e; box-shadow: inset 0 14px 24px -18px rgba(15,118,110,.35); }
   body.mode-factory .lead-console::before { background: linear-gradient(90deg, #0f766e, rgba(15,118,110,.1)); }
   .lead-console.collapsed { height: auto !important; min-height: 0; }
   /* 인스펙터 본문(구성 요소 탐색) ↔ 리드 콘솔 가로 디바이더 — 드래그로 위/아래 영역 너비(높이) 조절 */
-  .lc-resizer { flex: 0 0 10px; position: relative; cursor: row-resize; background: rgba(148,163,184,.06); border-top: 1px solid rgba(148,163,184,.25); touch-action: none; }
-  .lc-resizer::before { content: ""; position: absolute; left: 10px; right: 10px; top: 4px; height: 3px; border-radius: 2px; background: rgba(148,163,184,.35); transition: background .15s; }
-  .lc-resizer:hover::before, .lc-resizer.dragging::before { background: var(--cyan); }
+  /* 채팅 영역 높이 조절 손잡이 — 두껍게, 그립 바, 호버 강조. 더블클릭 기본(46%). */
+  .lc-resizer { flex: 0 0 16px; position: relative; cursor: row-resize; background: rgba(148,163,184,.10); border-top: 1px solid rgba(148,163,184,.35); border-bottom: 1px solid rgba(45,212,191,.55); touch-action: none; z-index: 3; transition: background .12s; }
+  .lc-resizer::after { content: ""; position: absolute; left: 50%; top: 6px; width: 56px; height: 4px; margin-left: -28px; border-radius: 2px; background: repeating-linear-gradient(90deg, rgba(148,163,184,.9) 0 3px, transparent 3px 7px); transition: background .12s; }
+  .lc-resizer:hover, .lc-resizer.dragging { background: rgba(45,212,191,.22); }
+  .lc-resizer:hover::after, .lc-resizer.dragging::after { background: repeating-linear-gradient(90deg, var(--teal) 0 3px, transparent 3px 7px); }
+  body.mode-factory .lc-resizer { background: #e2e8f0; border-top-color: #cbd5e1; }
+  body.mode-factory .lc-resizer:hover, body.mode-factory .lc-resizer.dragging { background: #99f6e4; }
   .inspector.lc-dragging { user-select: none; cursor: row-resize; }
   .lead-console.collapsed .lc-out, .lead-console.collapsed .lc-attach, .lead-console.collapsed .lc-composer { display: none; }
   .lc-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; font-size: 10px; font-weight: 850; letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid rgba(45,212,191,.25); background: rgba(45,212,191,.07); }
