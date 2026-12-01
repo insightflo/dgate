@@ -294,7 +294,8 @@ fn tasks_json_of(tp: Option<&dgate_core::task_progress::TaskProgress>) -> Value 
             "done": tp.done,
             "total": tp.total,
             "pct": tp.pct,
-            "items": tp.items.iter().map(|item| json!({"text": item.text, "done": item.done})).collect::<Vec<_>>(),
+            // 등급·번호 순(P0-1, P0-2 … P1-1)으로 — 파일 순서가 뒤섞여 있어도 등급별로 묶여 보인다.
+            "items": tp.sorted_items().iter().map(|item| json!({"text": item.text, "done": item.done})).collect::<Vec<_>>(),
         }),
         None => Value::Null,
     }
