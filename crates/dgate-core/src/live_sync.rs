@@ -3347,7 +3347,7 @@ mod tests {
         ] {
             for status in [Some("working"), Some("idle"), Some("done")] {
                 let t = top_summary(
-                    &format!("paperwork-{}", agent),
+                    &format!("sample-{}", agent),
                     agent,
                     status,
                 );
@@ -3506,7 +3506,7 @@ mod tests {
     fn repo_scope_unknown_worker_cwd_is_excluded_when_scoped() {
         assert!(!matches_repo_scope(
             None,
-            Some("/Users/tester/Projects/Gemini_trick")
+            Some("/Users/tester/Projects/Sample_repo")
         ));
         assert!(!matches_repo_scope(Some(""), Some("/repo")));
     }
@@ -3758,8 +3758,8 @@ mod tests {
         // `ps eww` — 커맨드 뒤에 환경변수. nohup 고아도 띄운 터미널·PWD가 남아 있다.
         // PWD는 연결 워크트리(임시 생성)라 저장소 이름으로 환원된다.
         let tmp = temp_dir("standalone-env-wt");
-        let main = tmp.join("sample-runtime");
-        let wt = tmp.join("sample-runtime-worktrees").join("fix-p08-phase");
+        let main = tmp.join("sample-main");
+        let wt = tmp.join("sample-main-worktrees").join("fix-p08-phase");
         std::fs::create_dir_all(main.join(".git").join("worktrees").join("fix-p08-phase")).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(
@@ -3773,7 +3773,7 @@ mod tests {
         );
         assert!(enrich_standalone_worker_from_ps_env(&mut w, &env));
         assert_eq!(w.owner_address.as_deref(), Some("t5xj"));
-        assert_eq!(w.repo_tag, "sample-runtime");
+        assert_eq!(w.repo_tag, "sample-main");
         assert_eq!(w.name, "devin-pr-sublead-p09-r");
         assert_eq!(w.slot, LiveWorkerSlot::Sublead);
         assert_eq!(w.activity, "OS 프로세스 실행 중 · 상위 t5xj");

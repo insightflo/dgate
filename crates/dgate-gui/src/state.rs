@@ -3080,7 +3080,7 @@ mod tests {
 
     #[test]
     fn partition_sessions_by_role_buckets_all_slots() {
-        // 동일 레포(paperwork)에 lead 2 · verifier 1 · advisor 1 · sub 3이 섞여 있어도
+        // 동일 레포(샘플 프로젝트)에 lead 2 · verifier 1 · advisor 1 · sub 3이 섞여 있어도
         // 주소 기준으로 정확히 4역할로 분할된다(입력 순서 보존).
         let mk = |addr: &str, slot: LiveWorkerSlot, repo: &str| LiveWorkerInfo {
             slot,

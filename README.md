@@ -422,6 +422,6 @@ cargo run -p dgate-gui -- [--repo <dir>] [--db <path>] [--roster <path>] [--watc
 ## 라이선스·크레딧
 
 - **라이선스** — [MIT License](LICENSE)
-- **TUI 원조** — 관제 TUI는 [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick)에서 출발해 Decision Gate·roster·읽기전용 격리 계약을 통합·일반화했습니다.
+- **TUI 원조** — 관제 TUI는 [leecg39/Sample_repo](https://github.com/leecg39/Sample_repo)에서 출발해 Decision Gate·roster·읽기전용 격리 계약을 통합·일반화했습니다.
 - **설계 영감** — LoopForge의 실행 가드레일·체크포인트·텔레메트리 패턴.
 - **선택 동반 스킬** *(각 저장소 라이선스 적용)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)
