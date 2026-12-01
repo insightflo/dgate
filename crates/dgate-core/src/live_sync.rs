@@ -3506,7 +3506,7 @@ mod tests {
     fn repo_scope_unknown_worker_cwd_is_excluded_when_scoped() {
         assert!(!matches_repo_scope(
             None,
-            Some("/Users/kwak/Projects/Gemini_trick")
+            Some("/Users/tester/Projects/Gemini_trick")
         ));
         assert!(!matches_repo_scope(Some(""), Some("/repo")));
     }
@@ -5306,24 +5306,24 @@ mod tests {
         let raw = r#"{
             "address": "t4kw",
             "agent": "antigravity",
-            "cwd": "/Users/kwak/Projects/skills/dgate",
+            "cwd": "/Users/tester/Projects/skills/dgate",
             "state": "live",
             "status": {"app": "antigravity", "state": "working"},
             "argv": ["/bin/zsh", "-l"],
             "foreground": {
                 "argv": ["agy", "--dangerously-skip-permissions"],
-                "cwd": "/Users/kwak/Projects/skills/peers_bridge",
+                "cwd": "/Users/tester/Projects/skills/peers_bridge",
                 "pid": 38121
             }
         }"#;
         let detail = parse_hc_get_json(raw).expect("valid hc get json");
         assert_eq!(
             detail.foreground_cwd.as_deref(),
-            Some("/Users/kwak/Projects/skills/peers_bridge")
+            Some("/Users/tester/Projects/skills/peers_bridge")
         );
         assert_eq!(
             detail.cwd.as_deref(),
-            Some("/Users/kwak/Projects/skills/peers_bridge")
+            Some("/Users/tester/Projects/skills/peers_bridge")
         );
     }
 

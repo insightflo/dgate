@@ -374,7 +374,7 @@ mod tests {
     fn child_env_strips_sensitive_and_keeps_safe() {
         let base = vec![
             ("PATH".to_string(), "/usr/bin".to_string()),
-            ("HOME".to_string(), "/Users/kwak".to_string()),
+            ("HOME".to_string(), "/Users/tester".to_string()),
             ("LANG".to_string(), "ko_KR.UTF-8".to_string()),
             ("LC_ALL".to_string(), "C".to_string()),
             ("XDG_STATE_HOME".to_string(), "/tmp/xdg".to_string()),

@@ -1427,7 +1427,7 @@ fn handle_lead_attach(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>,
     }
 }
 
-/// 외부 공개 오리진(`--public-origin`, 예 `https://dg.insightflo.si`) — Cloudflare Tunnel처럼 역방향 프록시로
+/// 외부 공개 오리진(`--public-origin`, 예 `https://dg.example.com`) — Cloudflare Tunnel처럼 역방향 프록시로
 /// 들어올 때 Host/Origin이 localhost가 아니다. 이 목록의 Host·Origin은 localhost와 동등하게 쓰기를 허용한다.
 /// JSON 본문 요구는 그대로라 다른 사이트의 폼/단순 요청으로는 보낼 수 없다(프리플라이트에 CORS 응답 없음).
 static PUBLIC_ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
@@ -2107,14 +2107,14 @@ mod tests {
         assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example:4747"), None), 4747));
         assert!(!is_local_json_write(&mk(None, Some("127.0.0.1:4747"), None), 4747));
         // 공개 오리진이 지정돼 있으면 그 Host+Origin의 JSON 쓰기도 허용, 다른 Host는 여전히 거부.
-        let _ = PUBLIC_ORIGINS.get_or_init(|| vec!["https://dg.insightflo.si".to_string(), "https://x.example:8443".to_string()]);
-        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("https://dg.insightflo.si")), 4747));
+        let _ = PUBLIC_ORIGINS.get_or_init(|| vec!["https://dg.example.com".to_string(), "https://x.example:8443".to_string()]);
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.example.com"), Some("https://dg.example.com")), 4747));
         assert!(is_local_json_write(&mk(Some("application/json"), Some("x.example:8443"), Some("https://x.example:8443")), 4747));
         // 로컬 오리진은 종전대로 신뢰(같은 대시보드의 localhost 탭) — 공개 Host로도 허용.
-        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("http://127.0.0.1:4747")), 4747));
-        assert!(!is_local_json_write(&mk(Some("application/json"), Some("dg.insightflo.si"), Some("https://evil.example")), 4747));
-        assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example"), Some("https://dg.insightflo.si")), 4747));
-        assert!(!is_local_json_write(&mk(Some("text/plain"), Some("dg.insightflo.si"), Some("https://dg.insightflo.si")), 4747));
+        assert!(is_local_json_write(&mk(Some("application/json"), Some("dg.example.com"), Some("http://127.0.0.1:4747")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("dg.example.com"), Some("https://evil.example")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example"), Some("https://dg.example.com")), 4747));
+        assert!(!is_local_json_write(&mk(Some("text/plain"), Some("dg.example.com"), Some("https://dg.example.com")), 4747));
     }
 
     #[test]
