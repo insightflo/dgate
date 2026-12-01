@@ -553,11 +553,25 @@ mod tests {
         std::fs::write(p, s).unwrap();
     }
 
-    fn tmp(name: &str) -> PathBuf {
+    /// 테스트 끝나면 지우는 임시 홈 — 발자국(footprint) 스캔에 테스트 DB가 남지 않게 한다.
+    struct TmpHome(PathBuf);
+    impl Drop for TmpHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for TmpHome {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    fn tmp(name: &str) -> TmpHome {
         let d = std::env::temp_dir().join(format!("dg-usage-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpHome(d)
     }
 
     #[test]
@@ -602,7 +616,7 @@ mod tests {
 
     #[test]
     fn pi_sums_assistant_usage_inside_window_only() {
-        let home = tmp("pi");
+        let _home = tmp("pi"); let home = &_home;
         let cwd = Path::new("/sample/proj");
         let sessions = home.join("sessions").join(pi_session_dir_name(cwd));
         // 창: 1000..5000. 세션 헤더와 두 assistant(창 안 1, 창 밖 1), user 1, toolResult 1
@@ -644,7 +658,7 @@ mod tests {
 
     #[test]
     fn pi_file_older_than_window_is_ignored() {
-        let home = tmp("pi-old");
+        let _home = tmp("pi-old"); let home = &_home;
         let cwd = Path::new("/sample/old");
         let sessions = home.join("sessions").join(pi_session_dir_name(cwd));
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_000);
@@ -670,7 +684,7 @@ mod tests {
 
     #[test]
     fn devin_sums_metrics_for_session_created_in_window() {
-        let home = tmp("devin");
+        let _home = tmp("devin"); let home = &_home;
         let db = home.join("sessions.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -686,7 +700,7 @@ mod tests {
         .unwrap();
         drop(conn);
         let roots = UsageRoots {
-            devin_root: Some(home.clone()),
+            devin_root: Some(home.to_path_buf()),
             ..Default::default()
         };
         let win = UsageWindow {
@@ -706,7 +720,7 @@ mod tests {
 
     #[test]
     fn agy_sums_planner_responses_for_workspace_in_window() {
-        let home = tmp("agy");
+        let _home = tmp("agy"); let home = &_home;
         let db = home.join("conversation_summaries.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -736,7 +750,7 @@ mod tests {
             &rec("2026-12-01T06:24:56Z", 7777),
         );
         let roots = UsageRoots {
-            agy_root: Some(home),
+            agy_root: Some(home.to_path_buf()),
             ..Default::default()
         };
         let win = UsageWindow {

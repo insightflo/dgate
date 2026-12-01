@@ -797,6 +797,9 @@ impl SystemTelemetryCache {
 
 /// 발자국 상태 — `scanned`은 스캔 스레드가(파일시스템만), `audited`는 스냅숏 빌드가(워커 감사 포함) 쓴다.
 /// 워커별 감사 결과는 60초 캐시(워커 주소 기준) — 1.5초 폴링마다 git을 돌리지 않는다.
+/// 발자국 즉시 재스캔 요청 플래그 — `POST /api/footprint/scan`이 세우고 스캔 스레드가 소비한다.
+type ScanKick = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 #[derive(Default)]
 struct FootprintState {
     scanned: Arc<Mutex<Option<FootprintSnapshot>>>,
@@ -806,7 +809,8 @@ struct FootprintState {
 
 impl FootprintState {
     /// 스캔 스레드 전용 — 10초 뒤 1회, 이후 15분마다. 결과는 `scanned`와 `latest.json`에 쓴다.
-    fn run_scan_loop(scanned: Arc<Mutex<Option<FootprintSnapshot>>>) {
+    /// `kick` 플래그가 서 있으면 대기를 건너뛰고 바로 다시 스캔한다(웹의 재스캔 버튼).
+    fn run_scan_loop(scanned: Arc<Mutex<Option<FootprintSnapshot>>>, kick: ScanKick) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(10));
             loop {
@@ -820,7 +824,17 @@ impl FootprintState {
                     *g = Some(snap.clone());
                 }
                 let _ = save_snapshot(&dgate_core::footprint::footprint_dir(), &snap);
-                std::thread::sleep(SERVE_SCAN_INTERVAL);
+                // 주기 대기 — 재스캔 요청이 들어오면 즉시 깬다(주기 자체는 15분을 유지)
+                let (lock, cv) = (&kick.0, &kick.1);
+                if let Ok(g) = lock.lock() {
+                    if !*g {
+                        let (mut g, _) = cv.wait_timeout(g, SERVE_SCAN_INTERVAL).unwrap_or_else(|e| e.into_inner());
+                        let _ = &mut g;
+                    }
+                }
+                if let Ok(mut g) = lock.lock() {
+                    *g = false;
+                }
             }
         });
     }
@@ -1596,6 +1610,7 @@ fn handle_client(
     mut stream: TcpStream,
     shared_json: Arc<Mutex<String>>,
     footprint_full: Arc<Mutex<Option<FootprintSnapshot>>>,
+    scan_kick: ScanKick,
     poll_ms: u64,
     port: u16,
 ) {
@@ -1665,6 +1680,18 @@ fn handle_client(
     }
     if req.method == "POST" && path == "/api/lead/send" {
         handle_lead_send(&mut stream, &mut reader, &req, port, &shared_json);
+        return;
+    }
+    if req.method == "POST" && path == "/api/footprint/scan" {
+        // 발자국 즉시 재스캔 — 스캔은 읽기 전용이라 로컬/공개 오리진 쓰기 검증만 한다. 응답은 "요청 접수"이고
+        // 결과는 클라이언트가 `/api/footprint`의 `at`이 바뀔 때까지 다시 읽는다.
+        if !is_local_write(&req, port) {
+            write_json_response(&mut stream, "403 Forbidden", json!({"error": "local request required"}).to_string());
+            return;
+        }
+        let requested = scan_kick.0.lock().map(|mut g| { *g = true; true }).unwrap_or(false);
+        scan_kick.1.notify_all();
+        write_json_response(&mut stream, "200 OK", json!({"requested": requested}).to_string());
         return;
     }
     if req.method == "POST" && path == "/api/lead/attach" {
@@ -1814,7 +1841,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     if let Ok(mut guard) = footprint.scanned.lock() {
         *guard = load_latest();
     }
-    FootprintState::run_scan_loop(footprint.scanned.clone());
+    let scan_kick: ScanKick = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    FootprintState::run_scan_loop(footprint.scanned.clone(), Arc::clone(&scan_kick));
     // HTTP 핸들러가 읽는 전체 JSON(감사 포함) — 폴러 스레드가 footprint 상태를 가져가므로 Arc를 먼저 복제한다.
     let footprint_full = Arc::clone(&footprint.audited);
 
@@ -1862,7 +1890,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     for incoming in listener.incoming().flatten() {
         let s = Arc::clone(&shared_json);
         let fp = Arc::clone(&footprint_full);
-        std::thread::spawn(move || handle_client(incoming, s, fp, poll_ms, port));
+        let kick = Arc::clone(&scan_kick);
+        std::thread::spawn(move || handle_client(incoming, s, fp, kick, poll_ms, port));
     }
     Ok(0)
 }

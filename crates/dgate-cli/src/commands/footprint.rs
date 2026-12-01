@@ -330,7 +330,7 @@ mod tests {
             since: 400,
             roots: vec![RootStat { path: "/tmp".into(), bytes: 2 * 1024 * 1024, delta: Some(1024 * 1024), ok: true, ..Default::default() }],
             new_files: vec![dgate_core::footprint::NewFile { path: "/tmp/big.bin".into(), bytes: 1024 * 1024, mtime: 0 }],
-            db_files: dgate_core::footprint::DbStat { count: 7, paths: vec!["/tmp/a.db".into()] },
+            db_files: dgate_core::footprint::DbStat { count: 7, paths: vec!["/tmp/a.db".into()], app_skipped: 0 },
             docker: Some(dgate_core::footprint::DockerStat { containers: 2, test_like: 1, test_names: vec!["t".into()] }),
             disk: Some(dgate_core::footprint::DiskStat { total: 100, used: 60, avail: 40 }),
             workers: vec![],
