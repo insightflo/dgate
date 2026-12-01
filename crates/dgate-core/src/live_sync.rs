@@ -3048,8 +3048,11 @@ impl LiveSyncSnapshotter {
                         continue;
                     }
                     let mut worker = wrap_proc_to_worker(p, owner);
-                    // `hc run --bg` 전용 터미널이면 그 주소(t610 등)가 워커의 자기 id다.
-                    worker.terminal_address = Some(owner.address.clone());
+                    // `hc run --bg` 전용 터미널이면 그 주소(t610 등)가 워커의 자기 id다. 기존 터미널 안에서 돌린 wrap은
+                    // 그 터미널이 부모의 것이므로 자기 주소로 세지 않는다.
+                    if owner_dedicated_wrap_host {
+                        worker.terminal_address = Some(owner.address.clone());
+                    }
                     // `hc run --bg -- dg wrap` 전용 터미널은 카드가 억제되는
                     // 실행 껍데기다. 비-sublead 자식 워커는 이 껍데기 주소가 아니라
                     // hc parent(보통 해당 껍데기를 만든 sublead 터미널)에 귀속시켜
