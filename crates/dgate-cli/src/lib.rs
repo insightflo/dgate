@@ -23,11 +23,11 @@ use args::ParsedArgs;
 use util::{eprint_line, CmdResult, DgError};
 
 /// 인식 가능한 명령 15종 + v2 신규 명령.
-pub const COMMANDS: [&str; 27] = [
+pub const COMMANDS: [&str; 28] = [
     "route", "gate", "close", "touch", "record", "backprop", "attempt", "retro",
     "settle-orphans", "wrap", "compact", "stats", "checkpoint", "worktree", "report",
     "hook", "setup", "dispatch", "dispatch-mode", "send", "reap", "suggest-sublead",
-    "suggest-session", "pipeline", "merge-train", "serve", "footprint",
+    "suggest-session", "pipeline", "merge-train", "serve", "footprint", "todo-location",
 ];
 
 const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
@@ -43,6 +43,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg attempt --fork <id> [--bump-gen] [--json]
   dg retro --fork <id> [--out <path>] [--json]
   dg settle-orphans [--json]
+  dg todo-location [show | clear | <위치규칙>] [--repo <dir>] [--json]   (프로젝트 TODO 위치를 <repo>/.herdr/todo-path에 등록 — 웹 할 일 패널이 바로 읽음)
   dg wrap --route <r> --tool-class <c> [--fork <id>] [--source wrap] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms 300000] [--stall-action kill|warn] [--max-ms 1200000] [--heartbeat-ms 60000] [--kill-grace-ms 1000] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env K1,K2] [--json] -- <cmd…>
   dg compact [--max-events 50000] [--days 30] [--json]
   dg stats [--cost] [--timing] [--project <dir>] [--fork <id>] [--days 14] [--db <path>] [--json]
@@ -146,6 +147,7 @@ where
         "dispatch-mode" => commands::dispatch_mode::cmd_dispatch_mode(&parsed, json),
         "send" => commands::send::cmd_send(&parsed, json),
         "reap" => commands::reap::cmd_reap(&parsed, json),
+        "todo-location" => commands::todo_location::cmd_todo_location(&parsed, json),
         "suggest-sublead" => commands::suggest_sublead::cmd_suggest_sublead(&parsed, json),
         "suggest-session" => commands::suggest_session::cmd_suggest_session(&parsed, json),
         "pipeline" => commands::pipeline::cmd_pipeline(sub.as_deref(), &parsed, json),

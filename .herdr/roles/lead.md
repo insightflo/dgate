@@ -49,3 +49,12 @@
 - 코딩 워커 `git worktree`는 **동시 최대 2개**, 탐색 스웜은 동시 최대 4개다.
 - `hc wait` 180s 타임아웃은 체크인이다. 최대 3회 재대기 후 무진행이면 `hc interrupt` + `dg close --fork <id> --outcome fail --by lead` + `hc kill; hc rm` 정리.
 - `git commit`·`git push`는 별도 사용자 승인 없이 실행하지 않는다.
+
+## 8. TODO 위치 등록 (dgate 웹 대시보드 연결)
+
+- 프로젝트 TODO 파일을 **새로 만들었거나 위치를 바꿨으면** 바로 `dg todo-location <위치규칙> --repo <프로젝트 루트>`로 등록한다
+  (예: `dg todo-location doc/plans/*todo.md --repo ~/Projects/sample-org/sample-runtime`). 웹 대시보드(`dg serve`)의
+  할 일 패널이 그 위치를 바로 읽어 사람이 위치를 일일이 물어보지 않게 한다.
+- 등록은 `<repo>/.herdr/todo-path` 한 줄이다. 이미 등록된 저장소면 규칙을 덮어쓰지 말고 **TODO 파일을 그 위치에** 만든다.
+- `dg todo-location --repo <root>`으로 현재 등록·진행률을 확인할 수 있다. TODO 자체를 dgate가 만들게 하는 것이 아니라,
+  원래 만들던 TODO 파일의 위치만 등록하는 것이다.
