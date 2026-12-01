@@ -113,8 +113,65 @@ struct CardView<'a> {
     worker: &'a LiveWorkerInfo,
     /// 소유 sublead 짧은 배지(`↳ sublead-auth`) — 미소속·sublead 본인은 None.
     owner_badge: Option<String>,
+    /// 소유 sublead의 세션 주소(hc 터미널 id) — 배지 옆에 함께 표기. 미소속·sublead 본인은 None.
+    owner_address: Option<String>,
     /// 클러스터 헤더 카드(sublead 본인)면 소속 워커 수 — `sublead-auth · 2` 표기용.
     cluster_size: Option<usize>,
+}
+
+/// 역할 카드 제목 세그먼트 — 역할명(역할색 bold) 뒤에 세션 주소(`LiveWorkerInfo::address`,
+/// hc 터미널 id)를 흐린 색으로 붙인다. 주소는 비어 있지 않을 때만 보이며, 데모 스냅숏의
+/// 가짜 `demo-*` 주소는 실제 식별자가 아니므로 생략한다.
+fn role_title_segments(
+    role: &str,
+    color: ratatui::style::Color,
+    addr: Option<&str>,
+    bg: ratatui::style::Color,
+    demo: bool,
+) -> Vec<Seg> {
+    let mut segs = vec![Seg::new(role, color).bg(bg).bold()];
+    if let Some(a) = live_address(addr, demo) {
+        segs.push(Seg::new(format!("  {}", a), theme::MUTED).bg(bg));
+    }
+    segs
+}
+/// 표시 가능한 세션 주소 — 비어 있지 않은 문자열만(데모 제외).
+fn live_address(addr: Option<&str>, demo: bool) -> Option<&str> {
+    addr.map(str::trim)
+        .filter(|a| !a.is_empty() && !demo)
+}
+
+/// 카드 한 줄 세그먼트 — 본문(지정색) + 세션 주소(`  t155`, MUTED). 폭(`width`)이 모자라면
+/// 본문을 `…`로 잘라 주소는 끝까지 보존한다(주소는 카드 식별 목적이므로 본문보다 우선).
+fn line_with_address(
+    main: &str,
+    fg: ratatui::style::Color,
+    bold: bool,
+    addr: Option<&str>,
+    width: usize,
+    bg: ratatui::style::Color,
+) -> Vec<Seg> {
+    let Some(a) = addr else {
+        let mut seg = Seg::new(main, fg).bg(bg);
+        if bold {
+            seg = seg.bold();
+        }
+        return vec![seg];
+    };
+    let addr_text = truncate_width(&format!("  {}", a), width, "…");
+    let main_w = width.saturating_sub(string_width(&addr_text));
+    let mut main_seg = Seg::new(truncate_width(main, main_w, "…"), fg).bg(bg);
+    if bold {
+        main_seg = main_seg.bold();
+    }
+    vec![main_seg, Seg::new(addr_text, theme::MUTED).bg(bg)]
+}
+
+/// 컴팩트 탭 라벨용 주소 꼬리표 — `[t155]`, 주소가 없으면 빈 문자열.
+fn address_tag(addr: Option<&str>, demo: bool) -> String {
+    live_address(addr, demo)
+        .map(|a| format!("[{}]", a))
+        .unwrap_or_default()
 }
 
 /// Workers 가로 오버플로 창 — 전체 카드 중 현재 보이는 구간과 그 안의 선택 위치.
@@ -159,15 +216,19 @@ fn ordered_card_views(snap: &TuiSnapshot) -> Vec<CardView<'_>> {
         .filter(|c| !c.workers.is_empty())
     {
         let badge = format_sublead_owner_badge(&cluster.sublead.name);
+        let owner_address = (!cluster.sublead.address.trim().is_empty())
+            .then(|| cluster.sublead.address.clone());
         out.push(CardView {
             worker: cluster.sublead,
             owner_badge: None,
+            owner_address: None,
             cluster_size: Some(cluster.workers.len()),
         });
         for w in &cluster.workers {
             out.push(CardView {
                 worker: w,
                 owner_badge: Some(badge.clone()),
+                owner_address: owner_address.clone(),
                 cluster_size: None,
             });
         }
@@ -176,6 +237,7 @@ fn ordered_card_views(snap: &TuiSnapshot) -> Vec<CardView<'_>> {
         out.push(CardView {
             worker: w,
             owner_badge: None,
+            owner_address: None,
             cluster_size: None,
         });
     }
@@ -187,6 +249,7 @@ fn ordered_card_views(snap: &TuiSnapshot) -> Vec<CardView<'_>> {
         out.push(CardView {
             worker: cluster.sublead,
             owner_badge: None,
+            owner_address: None,
             cluster_size: Some(0),
         });
     }
@@ -931,7 +994,12 @@ fn render_advisor_panel(
     // 상단 헤더 영역 (R.y + 1 ~ tr0Row - 1)
     let mut hy = r.y as i32 + 1;
     if hy < l.tr0_row as i32 {
-        cv.write_centered(ix, hy, iw, "Advisor", theme::PURPLE, Some(theme::BG), true);
+        cv.write_segments_centered(
+            ix,
+            hy,
+            iw,
+            &role_title_segments("Advisor", theme::PURPLE, ctx.advisor.map(|w| w.address.as_str()), theme::BG, snap.demo),
+        );
         hy += 1;
     }
     if hy < l.tr0_row as i32 {
@@ -1161,7 +1229,7 @@ fn render_advisor_panel(
 /// Lead 메인 패널 — `renderMainPanel` 미러(effort 게이지·스피너·텔레메트리).
 fn render_main_panel(
     cv: &mut Canvas,
-    _snap: &TuiSnapshot,
+    snap: &TuiSnapshot,
     ui: &UiState,
     ctx: &RoleCtx,
     sim_time: f64,
@@ -1240,7 +1308,12 @@ fn render_main_panel(
     let mut cy = r.y as i32 + 1;
     let y_max = (r.y + r.height - 1) as i32;
 
-    cv.write_centered(ix, cy, iw, "Lead", theme::ORANGE, Some(panel_bg), true);
+    cv.write_segments_centered(
+        ix,
+        cy,
+        iw,
+        &role_title_segments("Lead", theme::ORANGE, ctx.lead.map(|w| w.address.as_str()), panel_bg, snap.demo),
+    );
     cy += 1;
     if let Some(warn_text) = warn {
         if cy < y_max {
@@ -1386,19 +1459,18 @@ fn render_neon_panel(
     let y_max = (r.y + r.height - 1) as i32;
 
     // 1) 제목 — watch 관측은 역할명('Verifier')만 표시
-    cv.write_centered(
-        ix,
-        cy,
-        iw,
+    let title_segs = role_title_segments(
         "Verifier",
         if active || focused {
             theme::NEON
         } else {
             lerp_color(theme::NEON, theme::MUTED, 0.2)
         },
-        Some(panel_bg),
-        true,
+        ctx.verifier.map(|w| w.address.as_str()),
+        panel_bg,
+        snap.demo,
     );
+    cv.write_segments_centered(ix, cy, iw, &title_segs);
     cy += 1;
 
     // 2) 프로그레스 바 — 데모면 슬라이딩 필+RUN, 실측 실행이면 스피너 상태 한 줄
@@ -1781,26 +1853,47 @@ fn render_swarm_section(
         } else {
             String::new()
         };
-        cv.write_centered(
-            ix,
-            cy,
-            iw,
-            &format!(
-                "{}{}{}",
-                if card_selected { "▶ " } else { "" },
-                name_text,
-                inline_owner
-            ),
+        let inline_owner_w = string_width(&inline_owner);
+        // 이름줄/소유 배지줄은 활동줄과 같이 보더 안쪽 1칸(x+1, w-2)까지 쓴다 — 주소를 위한 폭 확보.
+        let nx = card_rect.x as i32 + 1;
+        let nw = (card_rect.width - 2) as usize;
+        let name_addr = live_address(Some(w.address.as_str()), snap.demo);
+        let name_prefix = if card_selected { "▶ " } else { "" };
+        // 클러스터 헤더 `name · N`이 주소와 한 줄에 안 들어가면 `· N`을 먼저 포기한다(이름·주소 보존 우선).
+        let name_line = if name_addr.is_some()
+            && string_width(&name_text) + name_addr.map_or(0, |a| string_width(a) + 2) > nw.saturating_sub(inline_owner_w)
+        {
+            format!("{}{}", name_prefix, w.name)
+        } else {
+            format!("{}{}", name_prefix, name_text)
+        };
+        let mut name_segs = line_with_address(
+            &name_line,
             theme::FG,
-            Some(card_bg),
             true,
+            name_addr,
+            nw.saturating_sub(inline_owner_w),
+            card_bg,
         );
+        if !inline_owner.is_empty() {
+            name_segs.push(Seg::new(inline_owner, theme::FG).bg(card_bg).bold());
+        }
+        cv.write_segments_centered(nx, cy, nw, &name_segs);
         cy += 1;
 
         // 소유 sublead 배지 — 소속 워커 카드에만 표시(sublead 본인과 미소속은 줄 추가 없음).
+        // 배지 옆에 소유 sublead의 세션 주소(hc 터미널 id)를 함께 표기한다.
         if let Some(badge) = &entry.owner_badge {
             if card_rect.height >= 6 && cy < y_max.saturating_sub(1) {
-                cv.write_centered(ix, cy, iw, badge, theme::ORANGE, Some(card_bg), false);
+                let badge_segs = line_with_address(
+                    badge,
+                    theme::ORANGE,
+                    false,
+                    live_address(entry.owner_address.as_deref(), snap.demo),
+                    nw,
+                    card_bg,
+                );
+                cv.write_segments_centered(nx, cy, nw, &badge_segs);
                 cy += 1;
             }
         }
@@ -2236,7 +2329,13 @@ fn render_compact_pipeline_tab(
     cv.write_text(
         ix,
         cy,
-        &format!("Lead 메인: {}{}{}", summary, effort_suffix, spin),
+        &format!(
+            "Lead 메인{}: {}{}{}",
+            address_tag(ctx.lead.map(|w| w.address.as_str()), snap.demo),
+            summary,
+            effort_suffix,
+            spin
+        ),
         theme::ORANGE,
         Some(theme::BG),
         true,
@@ -2303,7 +2402,7 @@ fn render_compact_pipeline_tab(
             NeonState::Fail => ("✕ 검증 주의".to_string(), theme::TRAFFIC_RED),
             NeonState::Idle => ("○ 대기 · 호출 시 독립 검증".to_string(), theme::MUTED),
         };
-        cv.write_text(ix, cy, &format!("Verifier: {}", text), fg, Some(theme::BG), ctx.neon != NeonState::Idle, Some(iw));
+        cv.write_text(ix, cy, &format!("Verifier{}: {}", address_tag(ctx.verifier.map(|w| w.address.as_str()), snap.demo), text), fg, Some(theme::BG), ctx.neon != NeonState::Idle, Some(iw));
         cy += 1;
     }
     if cy < y_max {
@@ -2315,10 +2414,13 @@ fn render_compact_pipeline_tab(
             .advisor
             .and_then(|w| w.status.clone())
             .unwrap_or_else(|| "대기".to_string());
+        let addr_tail = live_address(ctx.advisor.map(|w| w.address.as_str()), snap.demo)
+            .map(|a| format!(" · {}", a))
+            .unwrap_or_default();
         cv.write_text(
             ix,
             cy,
-            &format!("Advisor({}): {}", status, advice),
+            &format!("Advisor({}{}): {}", status, addr_tail, advice),
             theme::PURPLE,
             Some(theme::BG),
             false,
@@ -2394,6 +2496,17 @@ fn render_compact_swarm_tab(
             true,
             None,
         );
+        if let Some(a) = live_address(Some(c.address.as_str()), snap.demo) {
+            cv.write_text(
+                ix + 11,
+                cy,
+                a,
+                theme::MUTED,
+                Some(theme::BG),
+                false,
+                Some(14),
+            );
+        }
         let status = c.status.as_deref().unwrap_or("live");
         let is_done = status == "done";
         let is_idle = matches!(status, "idle" | "error");
@@ -2682,6 +2795,52 @@ mod tests {
         ui.worker_select = 0;
         let text = render_to_text(&snap, &ui, &WorkerClock::default(), 140, 40, 10.0);
         assert!(text.contains('▶'), "선택 마커:\n{}", text);
+    }
+
+    #[test]
+    fn live_addresses_show_on_role_and_worker_cards() {
+        // 라이브 watch: 역할 카드 제목 옆·워커 카드 이름줄·소유 배지 옆에 세션 주소(hc 터미널 id)가 보인다.
+        let mut snap = demo_snapshot();
+        snap.demo = false;
+        let addr_of = |name: &str| match name {
+            "w-lead-1" => "t155",
+            "sublead-auth" => "t4kw",
+            "w-coder-1" => "pid:30056",
+            "w-coder-2" => "os:22938",
+            "w-explore-1" => "t5xs",
+            "w-verify-1" => "t9vd",
+            "w-advisor-1" => "t7ad",
+            _ => "t0un",
+        };
+        for w in &mut snap.roster.workers {
+            w.address = addr_of(&w.name).to_string();
+            if w.owner_address.is_some() {
+                w.owner_address = Some("t4kw".to_string());
+            }
+        }
+        let text = render_to_text(&snap, &UiState::default(), &WorkerClock::default(), 140, 40, 10.0);
+        for needle in [
+            "Lead  t155",
+            "Verifier  t9vd",
+            "Advisor  t7ad",
+            "sublead-auth  t4kw",
+            "↳ sublead-auth  t4kw",
+            "w-coder-1  pid:30056",
+            "os:22938",
+            "t5xs",
+        ] {
+            assert!(text.contains(needle), "주소 {} 없음:\n{}", needle, text);
+        }
+        // 컴팩트 탭에서도 라벨에 주소가 붙는다.
+        let mut ui = UiState::default();
+        let compact = render_to_text(&snap, &ui, &WorkerClock::default(), 80, 20, 10.0);
+        assert!(compact.contains("Lead 메인[t155]:"), "컴팩트 리드 주소:\n{}", compact);
+        ui.compact_tab = 1;
+        let swarm = render_to_text(&snap, &ui, &WorkerClock::default(), 80, 20, 10.0);
+        assert!(swarm.contains("pid:30056"), "컴팩트 워커 주소:\n{}", swarm);
+        // 데모 스냅숏의 가짜 `demo-*` 주소는 표시하지 않는다.
+        let demo = render_demo(140, 40);
+        assert!(!demo.contains("demo-sublead") && !demo.contains("demo-w-"), "데모 주소 노출:\n{}", demo);
     }
 
     fn card_worker(
