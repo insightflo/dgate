@@ -161,6 +161,31 @@ fn parse_recent_commits_output(output: &str) -> Vec<Value> {
         .collect()
 }
 
+/// `git worktree list --porcelain` → [{path, head, branch}] (최대 60개, detached는 "(detached)").
+fn parse_git_worktree_list(out: &str) -> Vec<Value> {
+    let mut list: Vec<Value> = Vec::new();
+    let mut cur: Option<(String, String, String)> = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if let Some((p, h, b)) = cur.take() {
+                list.push(json!({"path": p, "head": h, "branch": b}));
+            }
+            cur = Some((p.to_string(), String::new(), String::new()));
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            if let Some(c) = cur.as_mut() { c.1 = h.to_string(); }
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            if let Some(c) = cur.as_mut() { c.2 = b.to_string(); }
+        } else if line.trim() == "detached" {
+            if let Some(c) = cur.as_mut() { c.2 = "(detached)".to_string(); }
+        }
+    }
+    if let Some((p, h, b)) = cur.take() {
+        list.push(json!({"path": p, "head": h, "branch": b}));
+    }
+    list.truncate(60);
+    list
+}
+
 fn git_output(repo_dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let dir = repo_dir.to_str()?;
     let mut full_args = vec!["-C", dir];
@@ -352,6 +377,9 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
     )
     .map(|out| parse_git_worktree_count(&out))
     .unwrap_or(0);
+    let worktrees = git_output(repo_dir, &["worktree", "list", "--porcelain"], Duration::from_secs(2))
+        .map(|out| parse_git_worktree_list(&out))
+        .unwrap_or_default();
     let recent_commits = git_output(
         repo_dir,
         &["log", "-6", "--format=%h%x1f%s%x1f%cr"],
@@ -366,6 +394,7 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
         "branch": branch,
         "head": head,
         "worktree_count": worktree_count,
+        "worktrees": worktrees,
         "recent_commits": recent_commits,
         "pipelines": pipelines,
         "tasks": read_repo_tasks(repo_dir),
@@ -475,16 +504,17 @@ impl TaskRepoCache {
         let v = match git_output(root, &["rev-parse", "--abbrev-ref", "HEAD"], Duration::from_secs(2)) {
             Some(b) => {
                 let head = git_output(root, &["log", "-1", "--format=%h%x1f%s%x1f%cr"], Duration::from_secs(2));
-                let worktrees = git_output(root, &["worktree", "list", "--porcelain"], Duration::from_secs(2))
-                    .map(|o| parse_git_worktree_count(&o))
-                    .unwrap_or(0);
+                let wt_out = git_output(root, &["worktree", "list", "--porcelain"], Duration::from_secs(2));
+                let worktrees = wt_out.as_deref().map(parse_git_worktree_count).unwrap_or(0);
+                // worktree 목록(경로·HEAD·브랜치) — 최대 60개. 대시보드에서 'wt N'을 누르면 펼쳐 보인다.
+                let wt_list = wt_out.as_deref().map(parse_git_worktree_list).unwrap_or_default();
                 let (hx, s, t) = head
                     .map(|x| {
                         let mut it = x.split('\x1f');
                         (it.next().unwrap_or("").trim().to_string(), it.next().unwrap_or("").trim().to_string(), it.next().unwrap_or("").trim().to_string())
                     })
                     .unwrap_or_default();
-                json!({"branch": b.trim(), "head": hx, "head_subject": s, "head_time": t, "worktree_count": worktrees})
+                json!({"branch": b.trim(), "head": hx, "head_subject": s, "head_time": t, "worktree_count": worktrees, "worktrees": wt_list})
             }
             None => json!({}),
         };
