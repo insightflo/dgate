@@ -22,6 +22,41 @@ pub struct TaskItem {
     pub done: bool,
 }
 
+/// 할 일 항목 정렬 키 — `P0-1`·`P1-12` 같은 ID는 (그룹 접두, 그룹 번호, 항목 번호)로, ID가 없는 항목은
+/// 파일 순서 그대로 뒤로 보낸다(첫 원소 1). 대시보드 목록이 파일의 뒤섞인 순서 대신 등급·번호 순으로 보이게 한다.
+pub fn task_sort_key(text: &str, file_idx: usize) -> (u8, String, u32, u32, usize) {
+    let t = text.trim_start_matches(['⬜', '✅', '☑', '☐', '🔄', '-']).trim_start();
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
+        i += 1;
+    }
+    let (group, rest) = t.split_at(i);
+    let mut j = 0;
+    let gnum: u32 = rest[..]
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .map(|b| (b - b'0') as u32)
+        .fold(0, |acc, d| acc.saturating_mul(10).saturating_add(d));
+    while j < rest.len() && rest.as_bytes()[j].is_ascii_digit() {
+        j += 1;
+    }
+    let after = &rest[j..];
+    let item_digits: Vec<u8> = after
+        .trim_start_matches(['-', '_', '.', ':', ')'])
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .collect();
+    let item_num: u32 = item_digits.iter().fold(0, |acc, &b| acc.saturating_mul(10).saturating_add((b - b'0') as u32));
+    // ID로 인정하려면 그룹 접두 뒤에 번호가 있어야 한다(`P0-1`, `P-2`, `A3`). `메모: 확인` 같은 줄은 아니다.
+    let has_id = !group.is_empty() && (j > 0 || !item_digits.is_empty());
+    if has_id {
+        (0, group.to_lowercase(), gnum, item_num, file_idx)
+    } else {
+        (1, String::new(), 0, 0, file_idx)
+    }
+}
+
 /// 단일 레포의 태스크 진행률 — 어느 파일에서 왔는지까지 보존.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProgress {
@@ -32,6 +67,15 @@ pub struct TaskProgress {
     /// 파일에 나온 순서대로의 항목. 개수는 `total`까지 세지만 목록은
     /// [`MAX_ITEMS`]까지만 담아 대시보드 페이로드를 막는다.
     pub items: Vec<TaskItem>,
+}
+
+impl TaskProgress {
+    /// 목록용 항목 — 등급·번호 순(`P0-1, P0-2, … P1-1`), ID 없는 항목은 파일 순서로 뒤에.
+    pub fn sorted_items(&self) -> Vec<&TaskItem> {
+        let mut idx: Vec<usize> = (0..self.items.len()).collect();
+        idx.sort_by_key(|&i| task_sort_key(&self.items[i].text, i));
+        idx.into_iter().map(|i| &self.items[i]).collect()
+    }
 }
 
 /// 읽기전용 파일 읽기 상한(바이트) — 대용량 마크다운의 전부를 읽지 않는다.
@@ -629,6 +673,25 @@ mod tests {
         let long = "가".repeat(MAX_ITEM_TEXT_CHARS + 10);
         assert_eq!(item_text(&long).chars().count(), MAX_ITEM_TEXT_CHARS);
         assert_eq!(item_text("  짧음  "), "짧음");
+    }
+
+    #[test]
+    fn sort_key_groups_by_prefix_and_number() {
+        let k = |t: &str, i| task_sort_key(t, i);
+        assert_eq!(k("P0-2  b", 1), (0, "p".to_string(), 0, 2, 1));
+        assert_eq!(k("P1-12 c", 2), (0, "p".to_string(), 1, 12, 2));
+        assert!(k("P0-10 x", 0) > k("P0-9 x", 0));
+        assert!(k("P0-10 x", 0) < k("P1-1 x", 0));
+        // ID 없는 항목은 뒤, 파일 순서 유지
+        assert_eq!(k("메모: 확인", 5), (1, String::new(), 0, 0, 5));
+        let tp = TaskProgress { source_name: "x".into(), done: 0, total: 4, pct: 0, items: vec![
+            TaskItem { text: "P1-1 c".into(), done: false },
+            TaskItem { text: "메모".into(), done: false },
+            TaskItem { text: "P0-10 b".into(), done: false },
+            TaskItem { text: "P0-2 a".into(), done: false },
+        ] };
+        let texts: Vec<&str> = tp.sorted_items().iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, vec!["P0-2 a", "P0-10 b", "P1-1 c", "메모"]);
     }
 
     #[test]
