@@ -2026,7 +2026,8 @@ mod tests {
             "id=\"inspResizer\"",
             "task_repos_seen",
             "data-task-act=\"unpin\"",
-            "target.replaceChildren(card)",
+            "body.replaceChildren(card)",
+            "todo-wt-dock",
             "repeat(4, minmax(0, 1fr))",
         ] {
             assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");

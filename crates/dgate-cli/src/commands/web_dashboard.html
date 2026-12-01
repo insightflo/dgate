@@ -2992,7 +2992,8 @@
     dock.hidden = !open;
     rz.hidden = !open;
     if (!open) return;
-    const blocks = taskBlocks(latest);
+    // 범위는 할 일과 같다 — 전체 탭이면 전체 저장소, repo 탭이면 그 저장소만.
+    const blocks = visibleTaskBlocks(latest);
     const parts = blocks.map(b => {
       const g = (b.git && b.git.branch) ? b.git : (b.kind === 'base' && latest && latest.local_repo ? latest.local_repo : null);
       const wts = (g && Array.isArray(g.worktrees)) ? g.worktrees : [];
