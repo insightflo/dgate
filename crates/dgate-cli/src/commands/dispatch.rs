@@ -657,6 +657,8 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // 모든 세션(워커·리드, CLI·저장소 무관)에 공통으로 주입하는 규칙 — 브리프 문장 앞에 둔다(브리프가 끝에 와야 하는 테스트 유지).
+    const SESSION_COMMON_NOTES: &str = " 공통 규칙: 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 dg todo-location <위치규칙> --repo <프로젝트 루트> 로 등록하라(웹 대시보드가 바로 읽는다). 이미 등록된 저장소는 그 위치에 만든다.";
     let brief_note = if brief_path.is_some() {
         " 브리프 파일을 먼저 읽고 두 축(Standards/Spec)과 Merge Danger을 따르라: {brief}"
     } else {
@@ -666,7 +668,7 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     if !deferred && decision == "sharp" {
         session_name = Some(expected_session.clone());
         let prompt = format!(
-            "임무파일 {} 를 읽고 조사 결과를 최종 메시지로 출력하라{brief_note}",
+            "임무파일 {} 를 읽고 조사 결과를 최종 메시지로 출력하라.{SESSION_COMMON_NOTES}{brief_note}",
             input.task_file.clone().unwrap_or_else(|| "TASK.md".into())
         );
         // 네이티브 디스패처 — wrap은 node dg.ts 대신 자기 자신(네이티브 dg)을 쓴다
@@ -707,7 +709,7 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         session_name = Some(expected_session.clone());
         let lead_contract = resolve_role_contract_path(&input.repo_dir, &orch_root, "lead")
             .unwrap_or_else(|| ".herdr/roles/lead.md".to_string());
-        let prompt = format!("역할계약서 {lead_contract} 를 읽고 대기/수행하라{brief_note}");
+        let prompt = format!("역할계약서 {lead_contract} 를 읽고 대기/수행하라.{SESSION_COMMON_NOTES}{brief_note}");
         // TODO 위치 미등록 저장소면 등록 안내 — TODO 파일을 만들 때 `dg todo-location`으로 등록하게 한다.
         if !input.repo_dir.join(".herdr/todo-path").exists() {
             use std::io::Write;
