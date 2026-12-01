@@ -204,12 +204,10 @@ pub fn cluster_workers_by_sublead<'a>(
                 index_by_addr.entry(w.address.as_str()).or_insert(idx);
             }
             if w.address.starts_with("pid:") {
-                if let Some(owner) = w
-                    .owner_address
-                    .as_deref()
-                    .filter(|addr| !addr.is_empty())
-                {
-                    index_by_addr.entry(owner).or_insert(idx);
+                // 자식 워커는 sublead의 터미널 주소(전용 호스트)를 owner로 가리킨다. 소속(owner_address=리드)으로는
+                // 색인하지 않는다 — 리드 직속 워커까지 이 클러스터로 묶인다.
+                if let Some(term) = w.terminal_address.as_deref().filter(|addr| !addr.is_empty()) {
+                    index_by_addr.entry(term).or_insert(idx);
                 }
             }
             clusters.push(SubleadCluster {
@@ -852,7 +850,9 @@ mod tests {
             model_name: "dev".to_string(),
             address: addr.to_string(),
             owner_address: owner.map(str::to_string),
-            terminal_address: None,
+            // 테스트 목(mock): pid 서브리드의 owner는 곧 자기 전용 호스팅 터미널이었다는 기존 설정을 유지하기 위해
+            // 서브리드만 terminal_address=owner로 둔다(실제 코드는 소속=리드, terminal=자기 터미널).
+            terminal_address: if slot == LiveWorkerSlot::Sublead { owner.map(str::to_string) } else { None },
             name: name.to_string(),
             cwd: Some("/repo/app".to_string()),
             repo_tag: "app".to_string(),

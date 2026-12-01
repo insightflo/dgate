@@ -2860,6 +2860,8 @@ mod tests {
         w.slot = slot;
         w.address = addr.to_string();
         w.owner_address = owner.map(str::to_string);
+        // 목(mock): pid 서브리드는 자기 호스팅 터미널을 terminal_address로 갖는다(state 테스트의 mk_worker와 동일).
+        w.terminal_address = if slot == LiveWorkerSlot::Sublead { owner.map(str::to_string) } else { None };
         w.name = name.to_string();
         w
     }
