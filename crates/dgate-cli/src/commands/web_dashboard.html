@@ -742,6 +742,20 @@
   body.mode-factory .task-repo-loc { color: #2563eb; }
   .local-group-label { margin-top: 2px; color: var(--soft); font-size: 10px; font-weight: 850; letter-spacing: .7px; text-transform: uppercase; }
   .local-metrics { margin-bottom: 2px; }
+  .fp-list { display: flex; flex-direction: column; gap: 4px; }
+  .fp-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 11px; line-height: 1.4; min-width: 0; }
+  .fp-row .fp-size { flex: 0 0 auto; min-width: 64px; text-align: right; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .fp-row .fp-path { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10px; }
+  .fp-row .fp-path.lead { color: var(--text); font-weight: 750; }
+  .fp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .fp-head .section-title { margin-bottom: 0; }
+  .fp-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+  .fp-link { color: var(--cyan); font-size: 10.5px; font-weight: 750; text-decoration: none; cursor: pointer; }
+  .fp-link:hover { text-decoration: underline; }
+  .fp-pre { display: none; max-height: 260px; overflow: auto; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: rgba(10,14,24,.55); font-family: var(--mono); font-size: 9.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fp-pre.open { display: block; }
+  .fp-up { color: var(--rose); font-weight: 800; }
+  .fp-down { color: var(--teal); font-weight: 800; }
   .local-error { border: 1px solid rgba(239,68,68,.32); background: rgba(239,68,68,.08); color: var(--rose); border-radius: 10px; padding: 8px 10px; font-size: 11px; line-height: 1.35; }
   .usage-stack { display: flex; flex-direction: column; gap: 9px; }
   .usage-row { display: grid; grid-template-columns: 56px 1fr 86px; align-items: center; gap: 8px; font-size: 11px; }
@@ -2014,6 +2028,71 @@
     }).join('');
   }
 
+  // 발자국 · 범위 패널 상태 — 개요 탭이 매 스냅숏마다 다시 그려지므로 토글·전체 JSON은 모듈 변수로 유지한다.
+  let fpDetailOpen = false;
+  let fpFull = null;
+  function fpBytes(n) {
+    const v = num(n);
+    if (!v) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let x = v, i = 0;
+    while (x >= 1024 && i < units.length - 1) { x /= 1024; i += 1; }
+    return (i === 0 ? String(v) : x.toFixed(1)) + ' ' + units[i];
+  }
+  function fpDelta(n) {
+    const v = Number(n || 0);
+    const sign = v >= 0 ? '+' : '-';
+    return { text: sign + fpBytes(Math.abs(v)), cls: v < 0 ? 'fp-down' : (v > 200 * 1024 * 1024 ? 'fp-up' : '') };
+  }
+  function fpLine(size, path, sizeCls, title, tail) {
+    return `<div class="fp-row"><span class="fp-size${sizeCls ? ' ' + sizeCls : ''}">${esc(size)}</span><span class="fp-path"${title ? ` title="${esc(title)}"` : ''}>${esc(path)}</span>${tail ? `<span class="local-link-meta">${esc(tail)}</span>` : ''}</div>`;
+  }
+  function footprintHtml() {
+    const fp = latest && latest.footprint;
+    if (!fp) return '<div class="fp-head"><div class="section-title">발자국 · 범위</div></div><div class="empty-detail">발자국 스캔 대기 중 — 서버 시작 10초 뒤 첫 스캔.</div>';
+    const disk = fp.disk || {};
+    const scopeWin = Math.max(1, Math.round((num(fp.at) - num(fp.since)) / 60));
+    const roots = (fp.roots || []).filter(r => r.delta !== null && r.delta !== undefined).slice().sort((a, b) => num(b.delta) - num(a.delta)).slice(0, 5);
+    const newFiles = (fp.new_files || []).slice(0, 8);
+    const db = fp.db_files || {};
+    const docker = fp.docker;
+    const watch = fp.fswatch_running ? '감시 중' : '꺼짐';
+    const workers = fp.workers || [];
+    const diskLine = `<div class="fp-row"><span class="fp-path lead">디스크 사용 ${esc(fpBytes(disk.used))} / 여유 ${esc(fpBytes(disk.avail))}</span><span class="local-link-meta">fswatch: <span style="color:${fp.fswatch_running ? 'var(--teal)' : 'var(--muted)'}">${watch}</span></span></div>`;
+    const rootLines = roots.length ? roots.map(r => { const d = fpDelta(r.delta); return fpLine(d.text, r.path, d.cls, fpBytes(r.bytes) + ' 전체', fpBytes(r.bytes)); }).join('') : '<div class="empty-detail">이전 스캔이 없어 증감을 못 셉니다 (다음 스캔부터).</div>';
+    const fileLines = newFiles.length ? newFiles.map(f => fpLine(fpBytes(f.bytes), f.path)).join('') : '<div class="empty-detail">새 큰 파일 없음</div>';
+    const dbCount = num(db.count);
+    const dbColor = dbCount >= 5 ? 'var(--rose)' : 'var(--text)';
+    const dockerLine = docker ? `docker 컨테이너 ${num(docker.containers)} (test ${num(docker.test_like)})` : 'docker 없음';
+    const workerLines = workers.length ? workers.map(w => {
+      const out = num(w.out_of_scope && w.out_of_scope.length);
+      const term = w.terminal ? ` [${esc(w.terminal)}]` : '';
+      const scope = (w.scope && w.scope.length) ? '' : ' · scope 없음';
+      const title = (w.out_of_scope || []).join(' · ');
+      return `<div class="fp-row"${title ? ` title="${esc(title)}"` : ''}><span class="fp-path lead">${esc(w.name || w.address)}${term}</span><span class="local-link-meta">범위 안 ${num(w.in_scope)} / <span style="color:${out > 0 ? 'var(--rose)' : 'var(--text)'};font-weight:${out > 0 ? 800 : 500}">밖 ${out}</span> / 새 파일 ${num(w.new_files_in_cwd)}${esc(scope)}</span></div>`;
+    }).join('') : '<div class="empty-detail">저장소 cwd 워커 없음</div>';
+    const detail = fpDetailOpen ? `<pre class="fp-pre open" id="fpPre">${esc(JSON.stringify(fpFull || fp, null, 2))}</pre>` : '';
+    return `<div class="fp-head"><div class="section-title">발자국 · 범위</div><div class="fp-actions"><a class="fp-link" href="#" data-fp-toggle>${fpDetailOpen ? '간략히' : '자세히'}</a><a class="fp-link" href="#" data-fp-refresh title="/api/footprint 다시 읽기">↻</a></div></div>
+      <div class="fp-list">${diskLine}</div>
+      <div class="local-group-label">용량 증가 (15분)</div>
+      <div class="fp-list">${rootLines}</div>
+      <div class="local-group-label">새 파일 (${scopeWin}분)</div>
+      <div class="fp-list">${fileLines}</div>
+      <div class="fp-row"><span class="fp-path lead" style="color:${dbColor}">DB 파일 ${dbCount}개${dbCount >= 5 ? ' ⚠ 누적' : ''}</span><span class="local-link-meta">${esc(dockerLine)}</span></div>
+      <div class="local-group-label">워커 범위</div>
+      <div class="fp-list">${workerLines}</div>
+      ${detail}`;
+  }
+  function bindFootprintActions(target) {
+    const toggle = target.querySelector('[data-fp-toggle]');
+    if (toggle) toggle.addEventListener('click', (ev) => { ev.preventDefault(); fpDetailOpen = !fpDetailOpen; renderInspector(); });
+    const refresh = target.querySelector('[data-fp-refresh]');
+    if (refresh) refresh.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      fetch('/api/footprint').then(r => r.json()).then(d => { fpFull = d; renderInspector(); }).catch(() => {});
+    });
+  }
+
   function renderOverviewTab(target) {
     const local = localRepoData(latest);
     const pipelines = localPipelineData(latest);
@@ -2055,6 +2134,7 @@
         ${usageBarHtml('여유 공간', diskFreePct, `${num(disk.free_gb).toFixed(1)} GB free`, 'var(--teal)')}
         ${usageBarHtml('RAM', ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`, 'var(--violet)')}
       </div>
+      ${footprintHtml()}
       <div class="local-group-label">로컬 저장소</div>
       <div class="repo-card"><b>${esc(local.name || 'local repo')}</b><br/>branch ${esc(local.branch || '—')} · worktrees ${num(local.worktree_count)}<div class="repo-anchor">anchor ${esc(local.head || 'commit —')}</div></div>
       <div class="local-group-label">로컬 흐름 시뮬레이션</div>
@@ -2074,6 +2154,7 @@
         `<div class="local-link"><span class="local-link-title"><b>${esc(commit.hash || '')}</b> ${esc(commit.subject || '')}</span><span class="local-link-meta">${esc(commit.rel_time || '')}</span></div>`
       ).join('') : '<div class="empty-detail">최근 로컬 커밋을 읽지 못했습니다.</div>'}</div>
     </div>`;
+    bindFootprintActions(target);
   }
 
   function liveSelectionFor(node, index) {
