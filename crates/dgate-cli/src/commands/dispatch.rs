@@ -683,6 +683,9 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
             expected_session.clone(),
             "--cwd".to_string(),
             input.repo_dir.display().to_string(),
+            // reconcile 단서 — wrap 프로세스가 커밋 전에 죽어도 `dg reconcile`이 이 라벨로 fork를 닫는다
+            "--label".to_string(),
+            format!("dg.fork={fork_id}"),
             "--".to_string(),
             dg_exe,
             "wrap".to_string(),
@@ -880,6 +883,12 @@ fn render_plan(plan: &DispatchPlan) {
         let _ = writeln!(
             out,
             "  [hint] 브리프에 파일·줄번호 앵커가 없습니다 — 경량 explore 선행(dg pipeline init --with-explore 또는 dg dispatch --task-kind code_search) 권장"
+        );
+    }
+    if !plan.hc_commands.is_empty() && plan.fork_id.as_deref().is_some_and(|f| f.starts_with("fk_")) {
+        let _ = writeln!(
+            out,
+            "  [hint] dg wrap 없이 워커를 띄울 때는 hc run에 --label dg.fork=<fork_id>를 붙여라 — 종료 뒤 dg reconcile이 exit 코드로 fork를 닫는다(TTL 고아 방지)."
         );
     }
     if let Some(a) = &plan.decision_api {

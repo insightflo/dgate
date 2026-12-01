@@ -267,7 +267,8 @@ dg <command> [flags]
 | `backprop` | 검증 `[FAIL]`을 원본 fork에 역전파 — 수동 또는 `--verdict-file` 구조화 판정 적용(fail-closed) |
 | `attempt` | fork `generation`·`attempt` 펜스 조회·증가 (`--bump-gen`, DDL v2) |
 | `retro` | fork 회고 마크다운(상태·원인·실패 도구·권고)을 다음 워커 브리프용으로 생성 |
-| `settle-orphans` | TTL 만료 fork 일괄 정산 |
+| `reconcile` | hc 종료 터미널 ↔ 열린 fork 대조, exit 코드로 닫기 |
+| `settle-orphans` | reconcile 뒤 TTL 만료 fork 일괄 정산(`--no-hc`) |
 | `wrap` | 워커 커맨드 래핑 — 워치독 감시·산출물 계약·원자 커밋으로 SSOT 기록 (§5). `--stall-action warn`은 무출력 임계 초과 시 킬 대신 경고만 출력 |
 | `serve` | `--port 4747` · `--repo <dir>` · `--poll-ms 1500` · `--scope-tabs 4` (범위 탭에 보이는 저장소 수 상한, `0`=무제한) — localhost 전용 실시간 SSE 웹 대시보드 (Dark 토폴로지 · Light 팩토리 듀얼 뷰, §6) |
 | `stats` | 비용·실행/대기 시간 통계 (`--cost`·`--timing`·`--days`·`--db`) — 완전 읽기전용, 구간 합집합으로 병렬 중복 제거 |
@@ -307,6 +308,8 @@ dg <command> [flags]
 - **산출물·출력 계약** — `--require-artifact <path>`, `--require-nonempty`, `--require-stdout-nonempty`를 clean exit(0) 시 AND 게이트로 검사. stdout 첫 비공백 줄이 `rerouted`면 리드 승격 신호로 닫힘.
 - **워치독** — `--stall-ms`(기본 300s, `DGATE_STALL_MS` 오버라이드) 무출력 스톨 시 `--stall-action kill`(기본, 프로세스 그룹 SIGTERM→SIGKILL + 리덕션 20줄 tail 보존) 또는 `--stall-action warn`(킬 없이 경고만 출력, `DGATE_STALL_ACTION`), `--max-ms`(기본 20분) 총 시간 상한, `--heartbeat-ms`(기본 60s) TTL 갱신.
 - **토큰·비용 수집** — 자식 종료 뒤 워커 CLI의 세션 기록에서 창 안(`[기동, 종료]`) 사용량을 합산해 `decision_events`의 토큰·비용 칸에 기록한다. `--usage-source auto`(기본)는 자식 argv[0]으로 판별하고 `bash -c`로 감싼 명령은 `--usage-source pi|devin|agy`로 명시한다(`DGATE_USAGE_SOURCE` env 가능, `none`은 끔). 원천: pi `~/.pi/agent/sessions/--<cwd>--/*.jsonl`의 assistant `usage`, devin `~/.local/share/devin/cli/sessions.db`의 `message_nodes.metrics`(같은 cwd·기동 시각의 세션), agy `conversation_summaries.db`+`brain/<id>/…/transcript.jsonl`의 `PLANNER_RESPONSE`. 단가표 `~/.config/herdr-quad/pricing.json`(`DGATE_PRICING_FILE`, 형식은 `docs/pricing.sample.json`)이 있으면 `cost_status=estimated`+`cost_usd`, 없으면 토큰만 기록하고 금액은 비워 둔다. 원천이 금액을 보고한 경우만 `reported`. `dg record`도 `--input-tokens … --cost-status` 플래그로 직접 기록할 수 있고, 요약 JSON의 `"usage"`에 같은 값이 실린다. `dg stats --cost`는 unknown 비율(목표 <10%)을, `dg report`는 "워커 토큰·비용" 절을 함께 낸다.
+- **자동 재시도** — 실패 원인이 재시도 대상(`--retry-causes`, 기본 `transient_network,no_result`; env `DGATE_WRAP_RETRY_CAUSES`)이고 `--retry`(기본 1, 0..=5; env `DGATE_WRAP_RETRY`) 예산이 남으면 `dg attempt`(attempt+1) 범프 뒤 같은 커맨드를 한 번 더 돌린다. 이전 시도는 `dg_wrap_retry` 표본(source=wrap, step=시도 번호, 토큰 포함)으로 남고 사용량은 시도 합산. 스톨·타임아웃은 기본 제외(긴 작업을 두 번 죽이지 않는다). 폴백 fork·DB 없음이면 재시도 없이 커밋.
+- **`dg reconcile`** — `hc ls --all --json`의 finished 터미널에서 fork id를 찾아(① `hc run --label dg.fork=<id>` ② argv `--fork <id>` ③ `lease_owner`=터미널 이름) 아직 `open`인 fork를 exit 코드로 닫는다(0→ok, 신호·>128→rerouted, 그 외 fail). `dg settle-orphans`가 먼저 실행하므로 wrap 없이 띄운 워커·커밋 전에 죽은 wrap도 TTL 고아(`abandoned`)로 가지 않는다. `--no-hc`로 건너뛴다.
 - **`FailureCause` 11종** — `ok_pass`·`transient_network`·`tool_error`·`max_turns`·`no_result`·`artifact_missing`·`gate_fail`·`stall`·`timeout`·`config_error`·`interrupted`. `config_error`·`interrupted`·환경류 오류는 EWMA 오염에서 격리되고 `ttl_orphan` 정산은 w=1.0 실패 표본을 강제합니다.
 
 </details>

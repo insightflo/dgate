@@ -13,6 +13,7 @@ pub mod hook;
 pub mod live_sync;
 pub mod merge_train;
 pub mod pipeline;
+pub mod reconcile;
 pub mod redact;
 pub mod report;
 pub mod roster;

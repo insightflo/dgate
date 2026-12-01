@@ -23,9 +23,9 @@ use args::ParsedArgs;
 use util::{eprint_line, CmdResult, DgError};
 
 /// 인식 가능한 명령 15종 + v2 신규 명령.
-pub const COMMANDS: [&str; 28] = [
+pub const COMMANDS: [&str; 29] = [
     "route", "gate", "close", "touch", "record", "backprop", "attempt", "retro",
-    "settle-orphans", "wrap", "compact", "stats", "checkpoint", "worktree", "report",
+    "reconcile", "settle-orphans", "wrap", "compact", "stats", "checkpoint", "worktree", "report",
     "hook", "setup", "dispatch", "dispatch-mode", "send", "reap", "suggest-sublead",
     "suggest-session", "pipeline", "merge-train", "serve", "footprint", "todo-location",
 ];
@@ -42,9 +42,10 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg backprop --fork <id> --verdict-file <p> [--expected-head <sha>] [--max-reworks 2] [--json]
   dg attempt --fork <id> [--bump-gen] [--json]
   dg retro --fork <id> [--out <path>] [--json]
-  dg settle-orphans [--json]
+  dg reconcile [--db <path>] [--json]                      # hc finished 터미널 ↔ 열린 fork 대조, exit 코드로 닫기
+  dg settle-orphans [--no-hc] [--json]                    # reconcile 뒤 TTL 초과분 abandoned 정산
   dg todo-location [show | clear | <위치규칙>] [--repo <dir>] [--json]   (프로젝트 TODO 위치를 <repo>/.herdr/todo-path에 등록 — 웹 할 일 패널이 바로 읽음)
-  dg wrap --route <r> --tool-class <c> [--fork <id>] [--source wrap] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms 300000] [--stall-action kill|warn] [--max-ms 1200000] [--heartbeat-ms 60000] [--kill-grace-ms 1000] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env K1,K2] [--usage-source auto|pi|devin|agy|none] [--json] -- <cmd…>
+  dg wrap --route <r> --tool-class <c> [--fork <id>] [--source wrap] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms 300000] [--stall-action kill|warn] [--max-ms 1200000] [--heartbeat-ms 60000] [--kill-grace-ms 1000] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env K1,K2] [--usage-source auto|pi|devin|agy|none] [--retry 1] [--retry-causes transient_network,no_result] [--json] -- <cmd…>
   dg compact [--max-events 50000] [--days 30] [--json]
   dg stats [--cost] [--timing] [--project <dir>] [--fork <id>] [--days 14] [--db <path>] [--json]
   dg checkpoint create --worktree <path> --run-id <id> [--repo <dir>] [--name <wtName>] [--checkpoint-root <dir>] [--json]
@@ -134,6 +135,7 @@ where
         "backprop" => commands::backprop::cmd_backprop(&parsed, json),
         "attempt" => commands::attempt::cmd_attempt(&parsed, json),
         "retro" => commands::retro::cmd_retro(&parsed, json),
+        "reconcile" => commands::settle_orphans::cmd_reconcile(&parsed, json),
         "settle-orphans" => commands::settle_orphans::cmd_settle_orphans(&parsed, json),
         "wrap" => commands::wrap::cmd_wrap(&parsed, json),
         "compact" => commands::compact::cmd_compact(&parsed, json),
