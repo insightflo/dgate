@@ -13,6 +13,78 @@ pub fn parse_source(v: &str) -> Result<EventSource, DgError> {
     })
 }
 
+/// `--input-tokens/--output-tokens/--cache-read-tokens/--cache-write-tokens`(음이 아닌 정수)·
+/// `--cost-usd`(≥0)·`--cost-status(reported|estimated)`. 토큰 없이 `--cost-status`만 주면
+/// 거부한다(금액·상태만으로 unknown을 덮어쓰는 것을 막는다).
+#[derive(Default)]
+pub struct UsageFlags {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+    pub cost_status: Option<dgate_core::roster::CostStatus>,
+}
+
+pub fn parse_usage_flags(args: &ParsedArgs) -> Result<UsageFlags, DgError> {
+    let nonneg_int = |name: &str| -> Result<Option<i64>, DgError> {
+        match optional_flag(args, name) {
+            None => Ok(None),
+            Some(raw) => {
+                let v = raw.trim().parse::<i64>().map_err(|_| {
+                    DgError::Usage(crate::args::UsageError(format!("invalid --{name} \"{raw}\" (integer)")))
+                })?;
+                if v < 0 {
+                    return Err(DgError::Usage(crate::args::UsageError(format!(
+                        "invalid --{name} \"{raw}\" (must be >= 0)"
+                    ))));
+                }
+                Ok(Some(v))
+            }
+        }
+    };
+    let mut f = UsageFlags {
+        input_tokens: nonneg_int("input-tokens")?,
+        output_tokens: nonneg_int("output-tokens")?,
+        cache_read_tokens: nonneg_int("cache-read-tokens")?,
+        cache_write_tokens: nonneg_int("cache-write-tokens")?,
+        cost_usd: None,
+        cost_status: None,
+    };
+    if let Some(raw) = optional_flag(args, "cost-usd") {
+        let v = raw.trim().parse::<f64>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!("invalid --cost-usd \"{raw}\" (number)")))
+        })?;
+        if !(v >= 0.0) {
+            return Err(DgError::Usage(crate::args::UsageError(format!(
+                "invalid --cost-usd \"{raw}\" (must be >= 0)"
+            ))));
+        }
+        f.cost_usd = Some(v);
+    }
+    if let Some(raw) = optional_flag(args, "cost-status") {
+        let status = match raw.trim() {
+            "reported" => dgate_core::roster::CostStatus::Reported,
+            "estimated" => dgate_core::roster::CostStatus::Estimated,
+            other => {
+                return Err(DgError::Usage(crate::args::UsageError(format!(
+                    "invalid --cost-status \"{other}\" (allowed: reported|estimated)"
+                ))))
+            }
+        };
+        if f.input_tokens.is_none() && f.output_tokens.is_none() {
+            return Err(DgError::Usage(crate::args::UsageError(
+                "--cost-status requires --input-tokens or --output-tokens".into(),
+            )));
+        }
+        f.cost_status = Some(status);
+    } else if f.input_tokens.is_some() || f.output_tokens.is_some() {
+        // 토큰만 준 경우 — 금액 유무와 무관하게 estimated(reported는 명시해야 한다)
+        f.cost_status = Some(dgate_core::roster::CostStatus::Estimated);
+    }
+    Ok(f)
+}
+
 pub fn cmd_record(args: &ParsedArgs, json: bool) -> CmdResult {
     let route = parse_route(&require_flag(args, "route")?, "route")?;
     let tool_class = require_flag(args, "tool-class")?;
@@ -36,6 +108,8 @@ pub fn cmd_record(args: &ParsedArgs, json: bool) -> CmdResult {
         None
     };
     let command_line = optional_flag(args, "command");
+    // 토큰·비용(선택) — 플래그가 있을 때만 채운다(없으면 unknown 유지)
+    let tokens = parse_usage_flags(args)?;
     let dedupe_key = optional_flag(args, "dedupe");
     let fork_id = optional_flag(args, "fork");
     let identity = resolve_identity(optional_flag(args, "project").as_deref())?;
@@ -60,6 +134,12 @@ pub fn cmd_record(args: &ParsedArgs, json: bool) -> CmdResult {
             dedupe_key: dedupe_key.as_deref(),
             fork_id: fork_id.as_deref(),
             command_line: command_line.as_deref(),
+            input_tokens: tokens.input_tokens,
+            output_tokens: tokens.output_tokens,
+            cache_read_tokens: tokens.cache_read_tokens,
+            cache_write_tokens: tokens.cache_write_tokens,
+            cost_usd: tokens.cost_usd,
+            cost_status: tokens.cost_status,
             ..Default::default()
         },
     )
@@ -75,6 +155,19 @@ pub fn cmd_record(args: &ParsedArgs, json: bool) -> CmdResult {
     data.insert("session_consec_err".into(), json!(res.session_consec_err));
     if let Some(k) = &dedupe_key {
         data.insert("dedupe_key".into(), json!(k));
+    }
+    if let Some(status) = tokens.cost_status {
+        data.insert(
+            "cost".into(),
+            json!({
+                "input_tokens": tokens.input_tokens,
+                "output_tokens": tokens.output_tokens,
+                "cache_read_tokens": tokens.cache_read_tokens,
+                "cache_write_tokens": tokens.cache_write_tokens,
+                "cost_usd": tokens.cost_usd,
+                "cost_status": status.as_str(),
+            }),
+        );
     }
     let human = format!(
         "[record] {}/{} ok={} → {}{} p_after={:.3}",

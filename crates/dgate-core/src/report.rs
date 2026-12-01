@@ -178,6 +178,26 @@ pub struct RuleCandidateReport {
     /// Decision API 감사 집계 — 읽기전용, total=0이면 마크다운 섹션 미출력
     #[serde(rename = "decisionApiShadow")]
     pub decision_api_shadow: DecisionApiShadowSummary,
+    /// 워커 CLI 토큰·비용(`decision_events` cost 컬럼, `dg stats --cost`와 같은 집계) —
+    /// v1 스키마·이벤트 0건이면 None, 마크다운 섹션도 생략
+    #[serde(rename = "workerCost")]
+    pub worker_cost: Option<WorkerCostSummary>,
+}
+
+/// 워커 토큰·비용 요약 — `crate::stats::compute_cost_stats` 결과 중 보고에 필요한 칸만.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkerCostSummary {
+    pub events: i64,
+    pub reported: i64,
+    pub estimated: i64,
+    pub unknown: i64,
+    /// unknown / events (events>0), 목표 < 0.10
+    pub unknown_ratio: Option<f64>,
+    pub known_usd: f64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -606,6 +626,32 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
         candidates.push(format!("orphan_stall:{}", orphan_stall.level.as_str()));
     }
 
+    // 워커 토큰·비용 — decision_events cost 컬럼(같은 창·같은 프로젝트). v1이면 None.
+    let worker_cost = if events_table && has_column(db, "decision_events", "cost_status") {
+        let c = crate::stats::compute_cost_stats(
+            db,
+            &crate::stats::CostStatsOptions { project_id: project_id.clone(), days: Some(days), now_ms: Some(now_ms) },
+        );
+        if c.total_events == 0 {
+            None
+        } else {
+            Some(WorkerCostSummary {
+                events: c.total_events,
+                reported: c.by_status.reported,
+                estimated: c.by_status.estimated,
+                unknown: c.unknown_events,
+                unknown_ratio: Some(c.unknown_events as f64 / c.total_events as f64),
+                known_usd: c.known_usd,
+                input_tokens: c.tokens.input,
+                output_tokens: c.tokens.output,
+                cache_read_tokens: c.tokens.cache_read,
+                cache_write_tokens: c.tokens.cache_write,
+            })
+        }
+    } else {
+        None
+    };
+
     RuleCandidateReport {
         command: "report",
         schema_version: 1,
@@ -623,6 +669,7 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
         },
         candidates,
         decision_api_shadow,
+        worker_cost,
     }
 }
 
@@ -779,6 +826,22 @@ pub fn format_report_markdown(report: &RuleCandidateReport) -> String {
         ));
         lines.push(format!("- 로컬 판정과 불일치: {}건 (불일치율 {})", da.disagreed, fmt_ratio(da.disagreement_rate)));
         lines.push(format!("- 입력 토큰 합계: {} / 추정 비용: ${:.6}", da.total_input_tokens, da.total_cost_usd));
+        lines.push(String::new());
+    }
+    if let Some(w) = &report.worker_cost {
+        lines.push("## 워커 토큰·비용".to_string());
+        lines.push(format!(
+            "- 이벤트 {}건: reported {} · estimated {} · unknown {} (unknown 비율 {})",
+            w.events,
+            w.reported,
+            w.estimated,
+            w.unknown,
+            fmt_ratio(w.unknown_ratio)
+        ));
+        lines.push(format!(
+            "- 토큰: 입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} / 알려진 금액 ${:.6}",
+            w.input_tokens, w.output_tokens, w.cache_read_tokens, w.cache_write_tokens, w.known_usd
+        ));
         lines.push(String::new());
     }
 

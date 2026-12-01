@@ -1,0 +1,9 @@
+{
+  "currency": "USD",
+  "_comment": "백만 토큰당 USD. 키는 모델 id 전체 또는 '/' 뒤 이름; 사고 강도 접미사(-high/-medium/-low/-max/--fast)는 떼고 조회한다. 이 파일은 예시 값이며 실제 단가는 공급자 요금표로 채운다. 저장 위치: ~/.config/herdr-quad/pricing.json (또는 env DGATE_PRICING_FILE).",
+  "models": {
+    "sample-coder-mini": { "input": 0.15, "output": 0.60, "cache_read": 0.015, "cache_write": 0.15 },
+    "sample-coder-pro": { "input": 2.00, "output": 8.00, "cache_read": 0.20 },
+    "sample-router/sample-flash": { "input": 0.10, "output": 0.40 }
+  }
+}

@@ -306,6 +306,7 @@ dg <command> [flags]
 
 - **산출물·출력 계약** — `--require-artifact <path>`, `--require-nonempty`, `--require-stdout-nonempty`를 clean exit(0) 시 AND 게이트로 검사. stdout 첫 비공백 줄이 `rerouted`면 리드 승격 신호로 닫힘.
 - **워치독** — `--stall-ms`(기본 300s, `DGATE_STALL_MS` 오버라이드) 무출력 스톨 시 `--stall-action kill`(기본, 프로세스 그룹 SIGTERM→SIGKILL + 리덕션 20줄 tail 보존) 또는 `--stall-action warn`(킬 없이 경고만 출력, `DGATE_STALL_ACTION`), `--max-ms`(기본 20분) 총 시간 상한, `--heartbeat-ms`(기본 60s) TTL 갱신.
+- **토큰·비용 수집** — 자식 종료 뒤 워커 CLI의 세션 기록에서 창 안(`[기동, 종료]`) 사용량을 합산해 `decision_events`의 토큰·비용 칸에 기록한다. `--usage-source auto`(기본)는 자식 argv[0]으로 판별하고 `bash -c`로 감싼 명령은 `--usage-source pi|devin|agy`로 명시한다(`DGATE_USAGE_SOURCE` env 가능, `none`은 끔). 원천: pi `~/.pi/agent/sessions/--<cwd>--/*.jsonl`의 assistant `usage`, devin `~/.local/share/devin/cli/sessions.db`의 `message_nodes.metrics`(같은 cwd·기동 시각의 세션), agy `conversation_summaries.db`+`brain/<id>/…/transcript.jsonl`의 `PLANNER_RESPONSE`. 단가표 `~/.config/herdr-quad/pricing.json`(`DGATE_PRICING_FILE`, 형식은 `docs/pricing.sample.json`)이 있으면 `cost_status=estimated`+`cost_usd`, 없으면 토큰만 기록하고 금액은 비워 둔다. 원천이 금액을 보고한 경우만 `reported`. `dg record`도 `--input-tokens … --cost-status` 플래그로 직접 기록할 수 있고, 요약 JSON의 `"usage"`에 같은 값이 실린다. `dg stats --cost`는 unknown 비율(목표 <10%)을, `dg report`는 "워커 토큰·비용" 절을 함께 낸다.
 - **`FailureCause` 11종** — `ok_pass`·`transient_network`·`tool_error`·`max_turns`·`no_result`·`artifact_missing`·`gate_fail`·`stall`·`timeout`·`config_error`·`interrupted`. `config_error`·`interrupted`·환경류 오류는 EWMA 오염에서 격리되고 `ttl_orphan` 정산은 w=1.0 실패 표본을 강제합니다.
 
 </details>
