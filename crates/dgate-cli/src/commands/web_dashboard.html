@@ -1675,8 +1675,12 @@
     const verifierCount = (snap.verifiers || []).filter(v => v.active).length;
     const hasMotion = activeWorkers > 0 || verifierCount > 0;
 
+    // 입력 중(포커스가 input·textarea)이거나 텍스트를 긁어 선택 중이면 본문을 다시 그리지 않는다 —
+    // innerHTML 교체가 커서 위치·드래그 선택을 풀어버린다. 머리막 숫자·리드 콘솔 동기화는 계속한다.
+    const hold = userHoldsUi();
+    document.body.classList.toggle('ui-hold', hold);
     renderScopeTabs(snap);
-    renderStatusStrip(snap, oc);
+    renderStatusStrip(snap, oc, hold);
     renderProviderPills(snap);
     $('logCount').textContent = (snap.recent_events || []).length;
     // 탭 숫자 = 지금 보이는 저장소(범위 탭 반영)의 합계.
@@ -1690,19 +1694,34 @@
     $('liveCount').textContent = activeCount(allLiveNodes(snap));
     $('pulsePill').classList.toggle('idle', !snap.db_live && (snap.recent_events || []).length === 0);
 
-    renderFactory(snap, workers, oc);
-    renderAdvisor(snap);
-    renderLead(snap);
-    renderVerifier(snap);
-    renderDecision(snap);
-    renderWorkers(workers);
-    renderReturn(snap, oc, hasMotion);
-    renderNavigator(workers);
-    renderTodoPane();
-    renderInspector();
     syncLeadConsole();
+    if (!hold) {
+      renderFactory(snap, workers, oc);
+      renderAdvisor(snap);
+      renderLead(snap);
+      renderVerifier(snap);
+      renderDecision(snap);
+      renderWorkers(workers);
+      renderReturn(snap, oc, hasMotion);
+      renderNavigator(workers);
+      renderTodoPane();
+      renderInspector();
+    }
     requestAnimationFrame(() => drawWires());
   }
+
+  // 입력·선택 판정 — 포커스가 폼 필드(리드 입력란 포함)에 있거나, 접히지 않은 텍스트 선택(드래그·더블클릭)이 있으면 true.
+  // 선택은 복사 뒤에도 남아 있을 수 있어, 클릭으로 풀릴 때까지 멈춤이 유지된다(리드 콘솔의 ⏸와 같은 동작).
+  function userHoldsUi() {
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true;
+    const sel = window.getSelection();
+    return Boolean(sel && sel.rangeCount && !sel.isCollapsed && String(sel).length > 0);
+  }
+  document.addEventListener('selectionchange', () => {
+    // 선택이 풀리면 멈춰 둔 본문을 바로 한 번 따라잡는다(다음 폴까지 기다리지 않는다).
+    if (!userHoldsUi() && document.body.classList.contains('ui-hold') && latest) render();
+  });
 
   // 팩토리 뷰: 입력 칩 → 5단계 파이프라인 → 결과 줄. 활성 노드만 active-live로 밝히고 나머지는 dim.
   function renderFactory(snap, workers, oc) {
@@ -1874,7 +1893,8 @@
     });
   }
 
-  function renderStatusStrip(snap, oc) {
+  function renderStatusStrip(snap, oc, hold) {
+    const holdBit = hold ? '<span class="status-bit warn" title="입력 중이거나 텍스트를 선택 중이라 본문 새로고침을 잠시 멈췄습니다">본문 새로고침 멈춤</span>' : '';
     if (viewMode === 'factory') {
       const local = localRepoData(snap);
       const pipelines = localPipelineData(snap);
@@ -1887,6 +1907,7 @@
         <span class="status-bit">매핑 ${num(snap.mapped_count)} / 호스트 ${num(snap.host_process_count)}</span>
         <span class="status-bit">워크트리 ${num(local.worktree_count)} · 파이프라인 ${num(pipelines.total)}</span>
         ${(oc.waiting_human || 0) > 0 ? `<span class="status-bit warn">human ${oc.waiting_human}</span>` : ''}
+        ${holdBit}
       `;
       return;
     }
@@ -1896,6 +1917,7 @@
       <span class="status-bit">forks ${snap.total_forks || 0}</span>
       <span class="status-bit ${oc.fail > 0 ? 'fail' : (oc.rework > 0 ? 'warn' : '')}">PASS/rework/fail ${oc.pass || 0}/${oc.rework || 0}/${oc.fail || 0}</span>
       ${(oc.waiting_human || 0) > 0 ? `<span class="status-bit warn">human ${oc.waiting_human}</span>` : ''}
+      ${holdBit}
     `;
   }
 
@@ -3420,7 +3442,13 @@
     const cursor = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
     if (locPanel) {
       const host = card.querySelector(`.task-repo[data-repo-path="${CSS.escape(taskLocOpenFor)}"]`);
-      (host || card).appendChild(locPanel);
+      if (host) {
+        // "위치" 버튼 바로 아래(위치 줄이 있으면 그 아래, 없으면 머리 줄 아래)에 둔다 — 목록 맨 아래가 아니다.
+        const anchor = host.querySelector('.task-repo-loc') || host.querySelector('.task-repo-head');
+        if (anchor) anchor.after(locPanel); else host.prepend(locPanel);
+      } else {
+        card.appendChild(locPanel);
+      }
     }
     if (addPanel) card.appendChild(addPanel);
     // 아래 worktree 독 — 본문은 스크롤 영역, 독은 분리바로 높이 조절.
