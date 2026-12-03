@@ -3485,8 +3485,8 @@ mod tests {
         // 워크트리와 그 하위 디렉터리 cwd 모두 부모 저장소 이름/루트로 환원된다.
         assert_eq!(extract_repo_tag(Some(wt.to_str().unwrap())), "main-repo");
         assert_eq!(extract_repo_tag(Some(wt_sub.to_str().unwrap())), "main-repo");
-        assert_eq!(resolve_repo_root(&wt_sub), Some(main_canon.clone()));
-        assert_eq!(resolve_repo_root(&main), Some(main_canon.clone()));
+        assert_eq!(resolve_repo_root(&wt_sub).as_deref().map(strip_verbatim), Some(main_canon.clone()));
+        assert_eq!(resolve_repo_root(&main).as_deref().map(strip_verbatim), Some(main_canon.clone()));
         // 메인 저장소 자체의 태그는 그대로.
         assert_eq!(extract_repo_tag(Some(main.to_str().unwrap())), "main-repo");
         // git 저장소가 아닌 경로는 루트 없음.
