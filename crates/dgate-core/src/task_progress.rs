@@ -769,7 +769,7 @@ mod tests {
         let abs_file = outside.write("plans/2026-11-30-direct.md", "- [x] d1\n- [ ] d2\n");
         let p = read_task_progress_at(&repo.0, abs_file.to_str().unwrap()).unwrap().unwrap();
         assert_eq!((p.done, p.total), (1, 2));
-        assert!(p.source_name.starts_with(abs_file.to_str().unwrap()), "{}", p.source_name);
+        assert!(p.source_name.starts_with(&normalize_source_name(abs_file.to_str().unwrap())), "{}", p.source_name);
         let missing = outside.0.join("nope").join("*.md");
         assert_eq!(read_task_progress_at(&repo.0, missing.to_str().unwrap()).unwrap(), None);
         // 읽기전용 — 저장소에 새 파일이 생기지 않는다.
