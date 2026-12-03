@@ -3190,6 +3190,14 @@ fn builtin_fallback_labels() -> RosterDisplayLabels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Windows `canonicalize()`는 `\\?\` 접두(verbatim)를 붙인다 — 비교용으로만 뗀다.
+    fn strip_verbatim(p: &std::path::Path) -> std::path::PathBuf {
+        let s = p.to_string_lossy();
+        match s.strip_prefix(r"\\?\") {
+            Some(rest) => std::path::PathBuf::from(rest),
+            None => p.to_path_buf(),
+        }
+    }
     use crate::roster::builtin_roster_config;
     use crate::testutil::{env_lock, temp_dir};
     use std::sync::MutexGuard;
@@ -3472,7 +3480,7 @@ mod tests {
             format!("gitdir: {}\n", main.join(".git").join("worktrees").join("fix-1").display()),
         )
         .unwrap();
-        let main_canon = main.canonicalize().unwrap();
+        let main_canon = strip_verbatim(&main.canonicalize().unwrap());
 
         // 워크트리와 그 하위 디렉터리 cwd 모두 부모 저장소 이름/루트로 환원된다.
         assert_eq!(extract_repo_tag(Some(wt.to_str().unwrap())), "main-repo");

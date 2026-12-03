@@ -309,7 +309,7 @@ mod tests {
     fn roots_flag_overrides_defaults_and_expands_home() {
         let roots = parse_roots(Some("/tmp,~/.cache")).unwrap();
         assert_eq!(roots[0], PathBuf::from("/tmp"));
-        assert!(roots[1].to_string_lossy().ends_with(".cache") && roots[1].to_string_lossy().starts_with('/'));
+        assert!(roots[1].to_string_lossy().ends_with(".cache") && roots[1].is_absolute());
         assert!(!parse_roots(None).unwrap().is_empty());
     }
 
