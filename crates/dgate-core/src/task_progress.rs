@@ -198,10 +198,11 @@ const SUBDIR_CANDIDATES: [&str; 2] = [".todo-flow", "todo"];
 /// 체크박스가 하나도 없으면(total == 0) None.
 /// 저장소 기준 상대경로는 웹·비교 편의상 `/`로 통일한다(Windows `\` 혼재 방지). 절대경로는 그대로.
 fn normalize_source_name(source_name: &str) -> String {
-    if Path::new(source_name).is_absolute() {
-        source_name.to_string()
+    let s = source_name.strip_prefix(r"\\?\").unwrap_or(source_name);
+    if Path::new(s).is_absolute() {
+        s.replace('\\', "/")
     } else {
-        source_name.replace('\\', "/")
+        s.replace('\\', "/")
     }
 }
 
@@ -761,7 +762,8 @@ mod tests {
         let abs = outside.0.join("plans").join("*.md");
         let p = read_task_progress_at(&repo.0, abs.to_str().unwrap()).unwrap().unwrap();
         assert_eq!((p.done, p.total), (2, 3));
-        assert!(p.source_name.starts_with(&normalize_source_name(abs.parent().unwrap().to_str().unwrap())), "{}", p.source_name);
+        let want = normalize_source_name(abs.parent().unwrap().to_str().unwrap());
+        assert!(p.source_name.starts_with(&want), "{} not starting with {}", p.source_name, want);
         // 절대경로로 파일 하나를 직접 가리키는 경우(글롭 없음).
         let abs_file = outside.write("plans/2026-11-30-direct.md", "- [x] d1\n- [ ] d2\n");
         let p = read_task_progress_at(&repo.0, abs_file.to_str().unwrap()).unwrap().unwrap();
