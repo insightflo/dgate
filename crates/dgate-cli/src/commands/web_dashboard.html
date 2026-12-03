@@ -3144,15 +3144,24 @@
   }
   // 제목 맨 앞 번호("P0-1.", "PP-12:", "A1-3a")를 ID 열로 뗀다.
   const TASK_ID_RE = /^([A-Z][A-Z0-9]{0,5}-\d+[a-z]?)[.)]?:?\s*(?=\S)/;
-  function taskItemRows(tasks) {
+  // "전체 보기" — 저장소별로 목록 상한(TASK_ITEMS_SHOWN)을 푼다. localStorage에 경로를 줄 단위로 모은다.
+  function taskExpandedRepos() { return new Set(String(readRawPref('dgate.tasks.expanded') || '').split('\n').filter(Boolean)); }
+  function taskToggleExpanded(path) {
+    const set = taskExpandedRepos();
+    if (set.has(path)) set.delete(path); else set.add(path);
+    writeWirePref('dgate.tasks.expanded', [...set].join('\n'));
+  }
+  function taskItemRows(tasks, repoPath) {
     const all = Array.isArray(tasks.items) ? tasks.items : [];
     const openOnly = readRawPref('dgate.tasks.openOnly') === '1';
+    const expanded = taskExpandedRepos().has(repoPath);
     const parsed = all.map(item => {
       const text = stripTaskMd(String(item.text ?? '')) || '제목 없음';
       const m = text.match(TASK_ID_RE);
       return { done: !!item.done, id: m ? m[1] : '', title: m ? text.slice(m[0].length) : text };
     });
-    const shown = parsed.filter(r => !openOnly || !r.done).slice(0, TASK_ITEMS_SHOWN);
+    const visible = parsed.filter(r => !openOnly || !r.done);
+    const shown = expanded ? visible : visible.slice(0, TASK_ITEMS_SHOWN);
     const anyId = shown.some(r => r.id);
     // 그룹 = ID 접두사(P0/P1…), 파일 순서 유지. 그룹이 2개 이상일 때만 헤더를 단다.
     const groupOf = r => (r.id ? r.id.split('-')[0] : '');
@@ -3173,7 +3182,7 @@
     const rows = shown.length
       ? `<table class="task-table" role="list"><colgroup><col style="width:20px">${anyId ? '<col style="width:50px">' : ''}<col></colgroup>${parts}</table>`
       : '';
-    return { rows, hidden: all.length - shown.length, openOnly, openCount: parsed.filter(r => !r.done).length };
+    return { rows, hidden: visible.length - shown.length, expandable: visible.length > TASK_ITEMS_SHOWN, expanded, openOnly, openCount: parsed.filter(r => !r.done).length };
   }
 
   let wtOpenFor = null;   // worktree 독을 연 저장소 경로(null이면 독 닫힘)
@@ -3261,14 +3270,15 @@
     } else if (!t || total === 0) {
       body = '<div class="task-more">체크박스 할 일 파일이 없습니다</div>';
     } else {
-      const { rows, hidden, openOnly, openCount } = taskItemRows(t);
+      const { rows, hidden, expandable, expanded, openOnly, openCount } = taskItemRows(t, b.path);
       const toggle = `<button class="task-btn${openOnly ? ' on' : ''}" type="button" data-task-act="open-only" title="완료된 항목 숨기기/보기" aria-pressed="${openOnly}">미완료만${openOnly ? ` · ${openCount}` : ''}</button>`;
       body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${toggle}</div>
       <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
       <div class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</div>
       <div class="task-list">${rows}</div>
       ${rows === '' ? '<div class="task-more">미완료 항목이 없습니다</div>' : ''}
-      ${hidden > 0 ? `<div class="task-more">외 ${hidden}개 항목은 개수에만 반영됩니다</div>` : ''}`;
+      ${hidden > 0 ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="이 저장소의 할 일을 전부 표시">외 ${hidden}개 항목 보기</button></div>` : ''}
+      ${expandable && expanded ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="처음 ${TASK_ITEMS_SHOWN}개만 표시">접기(상위 ${TASK_ITEMS_SHOWN}개)</button></div>` : ''}`;
     }
     return `<div class="task-repo" data-repo-path="${esc(b.path)}">
       <div class="task-repo-head">
@@ -3393,6 +3403,7 @@
 
   function handleTaskAction(act, path) {
     if (act === 'open-only') { writeWirePref('dgate.tasks.openOnly', readRawPref('dgate.tasks.openOnly') === '1' ? '' : '1'); render(); return; }
+    if (act === 'show-all') { taskToggleExpanded(path); render(); return; }
     if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
     if (act === 'loc-open') { taskLocOpenFor = taskLocOpenFor === path ? null : path; render(); return; }
     if (act === 'wt-toggle') { wtOpenFor = wtOpenFor === path ? null : path; render(); return; }   // 같은 저장소再클릭·✕은 닫기
