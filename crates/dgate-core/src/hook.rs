@@ -613,6 +613,9 @@ fn guard_logic(
 /// 자원 가드 본체 — `Some(deny)`만 반환(허용은 `None`). 저장소 루트를 못 찾으면 쓰기 루트 검사는
 /// 건너뛰고 worktree 상한만 기본값으로 적용한다.
 pub fn resource_guard(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) -> Option<GuardDecision> {
+    // 루트 판정과 같은 기준으로 cwd를 절대경로화한다(상대 cwd면 루트 안 파일도 밖으로 보일 수 있다).
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = cwd.as_path();
     let rl = crate::limits::load_for_cwd(cwd, max_worktrees_env);
     if crate::limits::is_worktree_add_command(cmd) {
         if let Some(n) = crate::limits::count_extra_worktrees(&rl.repo_root) {

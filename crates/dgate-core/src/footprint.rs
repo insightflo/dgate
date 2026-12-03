@@ -291,7 +291,7 @@ pub fn fswatch_alive(dir: &Path) -> bool {
 
 /// 루트 기준 상대경로의 1단계 구성요소. 루트 직계 파일은 "(files)".
 pub fn top_level_subdir(rel: &str) -> String {
-    match rel.split_once('/') {
+    match rel.split_once(['/', '\\']) {
         Some((head, _)) if !head.is_empty() => head.to_string(),
         _ => "(files)".to_string(),
     }

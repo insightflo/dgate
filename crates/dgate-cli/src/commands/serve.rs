@@ -1899,6 +1899,14 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Windows `canonicalize()`는 `\\?\` 접두(verbatim)를 붙인다 — 비교용으로만 뗀다.
+    fn strip_verbatim(p: &std::path::Path) -> std::path::PathBuf {
+        let s = p.to_string_lossy();
+        match s.strip_prefix(r"\\?\") {
+            Some(rest) => std::path::PathBuf::from(rest),
+            None => p.to_path_buf(),
+        }
+    }
 
     #[test]
     fn parse_pid_extracts_numeric_wrap_pid() {
@@ -2128,7 +2136,7 @@ mod tests {
         );
         assert_eq!(repos.len(), 2, "{repos:?}");
         assert_eq!(repos[0]["repo"], "alpha");
-        assert_eq!(PathBuf::from(repos[0]["path"].as_str().unwrap()), alpha.canonicalize().unwrap());
+        assert_eq!(PathBuf::from(repos[0]["path"].as_str().unwrap()), strip_verbatim(&alpha.canonicalize().unwrap()));
         assert_eq!(repos[0]["tasks"]["total"], 2);
         assert_eq!(repos[0]["tasks"]["done"], 1);
         assert_eq!(repos[1]["repo"], "beta");
@@ -2153,7 +2161,8 @@ mod tests {
         let sub = root.join("sub");
         assert_eq!(validate_tasks_repo(sub.to_str().unwrap()), Ok(sub.canonicalize().unwrap()));
         assert_eq!(validate_tasks_repo("relative/path"), Err("repo must be an absolute path"));
-        assert_eq!(validate_tasks_repo("/nonexistent/zzz"), Err("repo path not found"));
+        let nonexistent = std::env::temp_dir().join("dg-nonexistent-zzz-9f1");
+        assert_eq!(validate_tasks_repo(nonexistent.to_str().unwrap()), Err("repo path not found"));
         let file = root.join("TODO.md");
         assert_eq!(validate_tasks_repo(file.to_str().unwrap()), Err("repo is not a directory"));
     }

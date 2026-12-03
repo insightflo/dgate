@@ -463,6 +463,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]  // 절대경로 가정("/Users/x/…") — Windows는 드라이브 접두가 필요해 판정이 달라진다
     #[test]
     fn write_targets_outside_roots() {
         let repo = Path::new("/Users/x/sample");
