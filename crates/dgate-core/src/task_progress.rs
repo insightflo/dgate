@@ -334,7 +334,8 @@ fn split_literal_prefix(spec: &str) -> (PathBuf, String) {
             in_rest = true;
             rest.push(seg);
         } else if base.as_os_str().is_empty() {
-            base = PathBuf::from(seg);
+            // Windows 드라이브 접두(`C:`)는 그 자체로는 구분자가 없어 `join`이 `C:Users`를 만든다 — `/`를 붙여 둔다.
+            base = if seg.len() == 2 && seg.ends_with(':') { PathBuf::from(format!("{seg}/")) } else { PathBuf::from(seg) };
             if spec.starts_with('/') {
                 base = Path::new("/").join(seg);
             }
