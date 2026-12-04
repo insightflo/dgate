@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="npm 의존성 0개">
   <a href="#rust-v2-워크스페이스--선택적-gpui-관제앱"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms 기동"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-526_Rust_%2B_10_installer-2ea043?style=flat-square" alt="536건 테스트"></a>
+  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-528_Rust_%2B_10_installer-2ea043?style=flat-square" alt="538건 테스트"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -289,7 +289,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `DGATE_DB_PATH` | SQLite 결정 DB 경로 (기본 `~/.local/state/dgate/decision.db`, 레거시 별칭 지원) |
 | `HERDR_ROSTER_PATH` | `roster.json` 경로 오버라이드 |
 | `PI_BIN` / `HERDR_PI_BIN` | `pi` 실행 파일 경로 오버라이드 |
-| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` | 각 CLI 실행 파일 경로 오버라이드 |
+| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` / `CODEX_BIN` | 각 CLI 실행 파일 경로 오버라이드 |
 | `HERDR_AGY_TURN_BUDGET` | `agy` 일일 턴 예산 (기본 `20` — 초과 시 프로필 자동 강등) |
 | `DECISION_API` | `off`(기본, 네트워크 0) · `shadow`(병행 평가·로컬 불변) · `on`(콜드스타트 `basis:prior`만 적용) |
 | `GEMINI_DECISION_API_KEY` | Decision API 키 — `x-goog-api-key` 헤더 전용(URL `?key=` 미사용). 부재 시 `off` 강등 |
@@ -318,7 +318,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 <details>
 <summary><b>상세 설계: <code>dg wrap</code> 워치독 · Fail-Closed Verdict · DDL v2 · 체크포인트 · 시크릿 3중 방어</b></summary>
 
-- **실행 수명주기 & `dg wrap` 워치독** — 워커를 detached 프로세스 그룹으로 띄워 `commitWrapOutcome` 단일 트랜잭션과 `--expected-gen`/`--expected-attempt` 펜스로 원자 커밋합니다. 산출물 계약(`--require-artifact`, `--require-nonempty`), 스톨 감시(`--stall-ms 300s`, `--stall-action kill|warn`), CLI별 토큰·비용 수집(`pi` · `devin` · `agy` + 선택 단가표 [docs/pricing.sample.json](docs/pricing.sample.json)), 일시 오류 자동 재시도(`--retry`, 기본 `1`, 스톨·타임아웃 제외), `FailureCause` 11종 분류(`config_error`·`interrupted`는 EWMA 오염 격리)를 지원합니다.
+- **실행 수명주기 & `dg wrap` 워치독** — 워커를 detached 프로세스 그룹으로 띄워 `commitWrapOutcome` 단일 트랜잭션과 `--expected-gen`/`--expected-attempt` 펜스로 원자 커밋합니다. 산출물 계약(`--require-artifact`, `--require-nonempty`), 스톨 감시(`--stall-ms 300s`, `--stall-action kill|warn`), CLI별 토큰·비용 수집(`pi` · `devin` · `agy` · `claude` · `codex` + 선택 단가표 [docs/pricing.sample.json](docs/pricing.sample.json)), 일시 오류 자동 재시도(`--retry`, 기본 `1`, 스톨·타임아웃 제외), `FailureCause` 11종 분류(`config_error`·`interrupted`는 EWMA 오염 격리)를 지원합니다.
 - **Fail-Closed 구조화 Verdict & `dg retro`** — `.herdr/verify/<fork_id>-verdict.json`(`schema_version: 1`, `pass|rework|fail|human`, `P0|P1|P2|info`)의 스키마·fork_id/HEAD 결속·모순 판정을 `dg backprop`이 3중 검증하며(무효·Stale·Replay·`human`은 `exit 3` + `waiting_human`), `dg retro`가 다음 시도 브리프용 리덕션 회고를 생성합니다.
 - **DDL v2 무중단 마이그레이션 & 시간 통계** — v1 DB를 열 때 `VACUUM INTO` 백업 후 단일 트랜잭션으로 `PRAGMA user_version = 2` 승격하며, `fork_intervals` 구간 합집합으로 병렬 워커 실행·대기 시간 중복을 제거합니다.
 - **Git-Native 워크트리 체크포인트 & `dg report`** — `dg checkpoint create|verify|restore`가 바이너리 diff 패치와 untracked 원본(12MiB 상한)을 SHA-256 manifest로 검증하고, `dg worktree remove`는 검증 통과 전 삭제를 물리 차단합니다(`exit 4`, 우회 플래그 없음). `dg report`는 완전 읽기전용(`PRAGMA query_only`)으로 동작합니다.
@@ -343,10 +343,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **526건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **528건** | `cargo test --workspace` |
 | **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
 
-`npm test`로 **536건** 전수를 한 번에 실행합니다.
+`npm test`로 **538건** 전수를 한 번에 실행합니다.
 
 ---
 

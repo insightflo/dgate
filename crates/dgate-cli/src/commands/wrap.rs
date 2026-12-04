@@ -274,7 +274,7 @@ fn parse_retry_causes(args: &ParsedArgs) -> Result<Vec<FailureCause>, DgError> {
     Ok(out)
 }
 
-/// `--usage-source` — `auto`(기본, argv[0] 판별) | `pi|devin|agy` | `none`(수집 끔).
+/// `--usage-source` — `auto`(기본, argv[0]·셸 래핑 판별) | `pi|devin|agy|claude|codex` | `none`(수집 끔).
 /// 플래그가 없으면 env `DGATE_USAGE_SOURCE`를 본다.
 type UsageSource = Option<Option<UsageCli>>;
 
@@ -289,7 +289,7 @@ fn parse_usage_source(args: &ParsedArgs) -> Result<UsageSource, DgError> {
             .map(|c| Some(Some(c)))
             .ok_or_else(|| {
                 DgError::Usage(crate::args::UsageError(format!(
-                    "invalid --usage-source \"{other}\" (expected auto|pi|devin|agy|none)"
+                    "invalid --usage-source \"{other}\" (expected auto|pi|devin|agy|claude|codex|none)"
                 )))
             }),
     }

@@ -857,11 +857,13 @@ fn spec_claude(role: SpecRole) -> RoleWorkerSpec {
         SpecRole::Lead => block_inherit(RoleWorkerSpec { pricing: pricing(5.0), ..base }),
         SpecRole::Coder => block_inherit(RoleWorkerSpec { pricing: pricing(3.0), ..base }),
         SpecRole::Ro => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
             readonly: Some(true),
             pricing: pricing(1.5),
             ..base
         }),
         SpecRole::Advisor => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
             readonly: Some(true),
             on_demand: Some(true),
             pricing: pricing(8.0),
@@ -881,6 +883,31 @@ fn spec_devin(role: SpecRole) -> RoleWorkerSpec {
         SpecRole::Lead => block_inherit(RoleWorkerSpec { pricing: pricing(5.0), ..base }),
         SpecRole::Coder => block_inherit(RoleWorkerSpec { pricing: pricing(3.0), ..base }),
         SpecRole::Ro => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
+            readonly: Some(true),
+            pricing: pricing(1.5),
+            ..base
+        }),
+        SpecRole::Advisor => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
+            readonly: Some(true),
+            on_demand: Some(true),
+            pricing: pricing(8.0),
+            ..base
+        }),
+    }
+}
+
+fn spec_codex(role: SpecRole) -> RoleWorkerSpec {
+    let base = RoleWorkerSpec {
+        cli: WorkerCliKind::Codex,
+        quota_bucket: Some("codex".into()),
+        ..Default::default()
+    };
+    match role {
+        SpecRole::Lead => block_inherit(RoleWorkerSpec { pricing: pricing(5.0), ..base }),
+        SpecRole::Coder => block_inherit(RoleWorkerSpec { pricing: pricing(3.0), ..base }),
+        SpecRole::Ro => block_inherit(RoleWorkerSpec {
             readonly: Some(true),
             pricing: pricing(1.5),
             ..base
@@ -894,7 +921,7 @@ fn spec_devin(role: SpecRole) -> RoleWorkerSpec {
     }
 }
 
-/// codex·gemini 등 WorkerCliKind에 없는 CLI — roster 규약상 `custom` + 명시 bin.
+/// gemini 등 WorkerCliKind에 없는 CLI — roster 규약상 `custom` + 명시 bin.
 fn spec_custom_cli(bin: &str, role: SpecRole) -> RoleWorkerSpec {
     let base = RoleWorkerSpec {
         cli: WorkerCliKind::Custom,
@@ -906,11 +933,13 @@ fn spec_custom_cli(bin: &str, role: SpecRole) -> RoleWorkerSpec {
         SpecRole::Lead => block_inherit(RoleWorkerSpec { pricing: pricing(5.0), ..base }),
         SpecRole::Coder => block_inherit(RoleWorkerSpec { pricing: pricing(3.0), ..base }),
         SpecRole::Ro => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
             readonly: Some(true),
             pricing: pricing(1.5),
             ..base
         }),
         SpecRole::Advisor => block_inherit(RoleWorkerSpec {
+            permission_mode: Some("plan".into()),
             readonly: Some(true),
             on_demand: Some(true),
             pricing: pricing(8.0),
@@ -963,8 +992,8 @@ fn profile_reason_and_build(name: &str) -> Option<(&'static str, RosterProfile)>
                 "설치 CLI 맞춤 (claude-codex): Lead·Verifier·Advisor claude / Coder·Explore codex, agy=0",
                 HashMap::from([
                     (RoleSlot::Lead, spec_claude(SpecRole::Lead)),
-                    (RoleSlot::Explore, spec_custom_cli("codex", SpecRole::Ro)),
-                    (RoleSlot::Coder, spec_custom_cli("codex", SpecRole::Coder)),
+                    (RoleSlot::Explore, spec_codex(SpecRole::Ro)),
+                    (RoleSlot::Coder, spec_codex(SpecRole::Coder)),
                     (RoleSlot::Verifier, spec_claude(SpecRole::Ro)),
                     (RoleSlot::Advisor, spec_claude(SpecRole::Advisor)),
                 ]),
@@ -981,7 +1010,7 @@ fn profile_reason_and_build(name: &str) -> Option<(&'static str, RosterProfile)>
             "hc + codex 감지 — 모든 역할 codex (agy: 0)",
             zero_agy_profile(
                 "설치 CLI 맞춤 (codex-only): 모든 역할 codex, agy=0",
-                all_slots(|r| spec_custom_cli("codex", r)),
+                all_slots(spec_codex),
             ),
         )),
         "devin-only" => Some((
@@ -2601,8 +2630,8 @@ mod tests {
         let rec2 = recommend_roster_profile(&clis_from(&["hc", "claude", "codex"]));
         let cfg2 = build_tailored_roster_config(&rec2).unwrap();
         let explore = &cfg2.profiles["claude-codex"].roles[&RoleSlot::Explore];
-        assert_eq!(explore.cli, WorkerCliKind::Custom);
-        assert_eq!(explore.bin.as_deref(), Some("codex"));
+        assert_eq!(explore.cli, WorkerCliKind::Codex);
+        assert_eq!(explore.bin, None);
         assert_eq!(explore.model.as_deref(), Some(""));
         assert_eq!(explore.provider.as_deref(), Some(""));
         assert_eq!(explore.thinking.as_deref(), Some(""));

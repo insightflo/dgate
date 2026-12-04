@@ -45,7 +45,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg reconcile [--db <path>] [--json]                      # hc finished 터미널 ↔ 열린 fork 대조, exit 코드로 닫기
   dg settle-orphans [--no-hc] [--json]                    # reconcile 뒤 TTL 초과분 abandoned 정산
   dg todo-location [show | clear | <위치규칙>] [--repo <dir>] [--json]   (프로젝트 TODO 위치를 <repo>/.herdr/todo-path에 등록 — 웹 할 일 패널이 바로 읽음)
-  dg wrap --route <r> --tool-class <c> [--fork <id>] [--source wrap] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms 300000] [--stall-action kill|warn] [--max-ms 1200000] [--heartbeat-ms 60000] [--kill-grace-ms 1000] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env K1,K2] [--usage-source auto|pi|devin|agy|none] [--retry 1] [--retry-causes transient_network,no_result] [--json] -- <cmd…>
+  dg wrap --route <r> --tool-class <c> [--fork <id>] [--source wrap] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms 300000] [--stall-action kill|warn] [--max-ms 1200000] [--heartbeat-ms 60000] [--kill-grace-ms 1000] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env K1,K2] [--usage-source auto|pi|devin|agy|claude|codex|none] [--retry 1] [--retry-causes transient_network,no_result] [--json] -- <cmd…>
   dg compact [--max-events 50000] [--days 30] [--json]
   dg stats [--cost] [--timing] [--project <dir>] [--fork <id>] [--days 14] [--db <path>] [--json]
   dg checkpoint create --worktree <path> --run-id <id> [--repo <dir>] [--name <wtName>] [--checkpoint-root <dir>] [--json]

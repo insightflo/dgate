@@ -1,7 +1,7 @@
-//! 워커 CLI(pi·devin·agy)의 토큰 사용량 수집과 단가표 기반 비용 추정.
+//! 워커 CLI(pi·devin·agy·claude·codex)의 토큰 사용량 수집과 단가표 기반 비용 추정.
 //!
-//! `dg wrap`이 자식 종료 뒤 호출한다. 세 CLI 모두 **호출 단위** 사용량만 남기고 누계·
-//! 비용이 없어서(pi의 `usage.cost.total`은 항상 0) 이 모듈이 합산·단가 적용을 맡는다.
+//! `dg wrap`이 자식 종료 뒤 호출한다. 각 CLI의 로컬 세션 기록에서 창 안(`[started, ended]`)
+//! 호출의 토큰 사용량을 읽기 전용으로 합산하고 단가표가 있으면 비용을 추정한다.
 //! 단가표(`~/.config/herdr-quad/pricing.json`, env `DGATE_PRICING_FILE`)가 없으면 토큰만
 //! 기록하고 비용은 비워 둔다(`cost_status=estimated`, `cost_usd=NULL`).
 //!
@@ -14,6 +14,10 @@
 //! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db`의 `workspace_uris`로 대화
 //!   id를 찾고 `brain/<id>/.system_generated/logs/transcript.jsonl`의 `PLANNER_RESPONSE`를
 //!   `created_at`(ISO)으로 걸러 합산.
+//! - claude: `~/.claude/projects/<cwd-slug>/*.jsonl`의 `type=assistant` `message.usage` —
+//!   `message.id` 기준 스트리밍 청크 중복 제거 후 최종 토큰 합산.
+//! - codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`의 `session_meta.cwd` 일치 파일에서
+//!   `event_msg/token_count` `last_token_usage`를 `total_token_usage` 변화 기준으로 중복 제거 합산.
 //!
 //! 주의: 창 판정은 같은 호스트 시계를 가정한다. 창 밖 메시지(이어가기 세션의 과거분)는
 //! 세지 않으므로 under-count가 날 수 있고, 같은 cwd에서 워커가 동시에 돌면 합산될 수 있다.
@@ -29,6 +33,8 @@ pub enum UsageCli {
     Pi,
     Devin,
     Agy,
+    Claude,
+    Codex,
 }
 
 impl UsageCli {
@@ -37,6 +43,8 @@ impl UsageCli {
             "pi" => Some(UsageCli::Pi),
             "devin" => Some(UsageCli::Devin),
             "agy" | "antigravity" => Some(UsageCli::Agy),
+            "claude" | "claude-code" => Some(UsageCli::Claude),
+            "codex" => Some(UsageCli::Codex),
             _ => None,
         }
     }
@@ -76,6 +84,8 @@ impl UsageCli {
             UsageCli::Pi => "pi",
             UsageCli::Devin => "devin",
             UsageCli::Agy => "agy",
+            UsageCli::Claude => "claude",
+            UsageCli::Codex => "codex",
         }
     }
 }
@@ -147,6 +157,8 @@ pub struct UsageRoots {
     pub pi_sessions: Option<PathBuf>,
     pub devin_root: Option<PathBuf>,
     pub agy_root: Option<PathBuf>,
+    pub claude_projects: Option<PathBuf>,
+    pub codex_sessions: Option<PathBuf>,
 }
 
 const END_SLACK_MS: i64 = 5_000;
@@ -176,6 +188,21 @@ impl UsageRoots {
             .clone()
             .or_else(|| Self::home().map(|h| h.join(".gemini/antigravity-cli")))
     }
+    fn claude_projects(&self) -> Option<PathBuf> {
+        self.claude_projects
+            .clone()
+            .or_else(|| Self::home().map(|h| h.join(".claude/projects")))
+    }
+    fn codex_sessions(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.codex_sessions {
+            return Some(p.clone());
+        }
+        std::env::var("CODEX_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| PathBuf::from(d).join("sessions"))
+            .or_else(|| Self::home().map(|h| h.join(".codex/sessions")))
+    }
 }
 
 /// `dg wrap` 종료 시 진입점. 원천을 못 찾거나 창 안 기록이 없으면 `None`(unknown 유지).
@@ -188,6 +215,8 @@ pub fn collect_usage_with_roots(win: &UsageWindow<'_>, roots: &UsageRoots) -> Op
         UsageCli::Pi => collect_pi(win, roots.pi_sessions()?.as_path()),
         UsageCli::Devin => collect_devin(win, roots.devin_root()?.as_path()),
         UsageCli::Agy => collect_agy(win, roots.agy_root()?.as_path()),
+        UsageCli::Claude => collect_claude(win, roots.claude_projects()?.as_path()),
+        UsageCli::Codex => collect_codex(win, roots.codex_sessions()?.as_path()),
     }?;
     if t.is_empty() {
         None
@@ -450,6 +479,287 @@ fn collect_agy(win: &UsageWindow<'_>, root: &Path) -> Option<UsageTotals> {
                 if newest_model.as_ref().map(|(n, _)| ts >= *n).unwrap_or(true) {
                     newest_model = Some((ts, m.to_string()));
                 }
+            }
+        }
+    }
+    t.model = newest_model.map(|(_, m)| m);
+    Some(t)
+}
+
+// ---------- claude ----------
+
+fn claude_project_slug(cwd: &Path) -> String {
+    let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    resolved.to_string_lossy().replace(['/', '\\', '.'], "-")
+}
+
+fn file_mtime_ms(path: &Path) -> Option<i64> {
+    let mt = std::fs::metadata(path).ok()?.modified().ok()?;
+    mt.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
+fn collect_claude(win: &UsageWindow<'_>, projects_root: &Path) -> Option<UsageTotals> {
+    let slug = claude_project_slug(win.cwd);
+    let mut dir = projects_root.join(&slug);
+    if !dir.is_dir() {
+        let raw_slug = win.cwd.to_string_lossy().replace(['/', '\\', '.'], "-");
+        dir = projects_root.join(raw_slug);
+        if !dir.is_dir() {
+            return None;
+        }
+    }
+    let lo = win.started_ms - START_SLACK_MS;
+    let hi = win.ended_ms + END_SLACK_MS;
+    // Claude Code는 동일 message.id에 대해 스트리밍 중간 청크를 여러 줄 남길 수 있어
+    // message.id(없으면 requestId, 둘 다 없으면 고유 순번)별 마지막 스냅숏만 합산한다.
+    let mut per_msg: BTreeMap<String, (i64, i64, i64, i64, i64, Option<String>)> = BTreeMap::new();
+    let mut anon_seq: usize = 0;
+
+    let entries = std::fs::read_dir(&dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Some(mt) = file_mtime_ms(&path) {
+            if mt < lo - 60_000 {
+                continue;
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if !line.contains("\"usage\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(ts) = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(iso_to_epoch_ms)
+            else {
+                continue;
+            };
+            if ts < lo || ts > hi {
+                continue;
+            }
+            let Some(msg) = v.get("message").and_then(Value::as_object) else {
+                continue;
+            };
+            let model = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "<synthetic>");
+            if msg.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+                continue;
+            }
+            let Some(u) = msg.get("usage").and_then(Value::as_object) else {
+                continue;
+            };
+            let inp = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let out = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let cr = u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cw = u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if inp == 0 && out == 0 && cr == 0 && cw == 0 {
+                continue;
+            }
+            let key = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("requestId").and_then(Value::as_str))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    anon_seq += 1;
+                    format!("anon-{anon_seq}")
+                });
+            per_msg.insert(key, (ts, inp, out, cr, cw, model.map(String::from)));
+        }
+    }
+
+    let mut t = UsageTotals {
+        cli: Some(UsageCli::Claude),
+        ..Default::default()
+    };
+    let mut newest_model: Option<(i64, String)> = None;
+    for (ts, inp, out, cr, cw, model) in per_msg.into_values() {
+        t.calls += 1;
+        t.input_tokens += inp;
+        t.output_tokens += out;
+        t.cache_read_tokens += cr;
+        t.cache_write_tokens += cw;
+        if let Some(m) = model {
+            if newest_model.as_ref().map(|(n, _)| ts >= *n).unwrap_or(true) {
+                newest_model = Some((ts, m));
+            }
+        }
+    }
+    t.model = newest_model.map(|(_, m)| m);
+    Some(t)
+}
+
+// ---------- codex ----------
+
+fn norm_cwd_str(p: &Path) -> String {
+    std::fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_string()
+}
+
+fn collect_recent_codex_files(dir: &Path, depth: usize, min_mtime_ms: i64, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() >= 128 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths.reverse();
+    for p in paths {
+        if out.len() >= 128 {
+            break;
+        }
+        if p.is_dir() {
+            collect_recent_codex_files(&p, depth + 1, min_mtime_ms, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            if file_mtime_ms(&p).map(|mt| mt >= min_mtime_ms).unwrap_or(true) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn collect_codex(win: &UsageWindow<'_>, sessions_root: &Path) -> Option<UsageTotals> {
+    if !sessions_root.is_dir() {
+        return None;
+    }
+    let lo = win.started_ms - START_SLACK_MS;
+    let hi = win.ended_ms + END_SLACK_MS;
+    let target_canon = norm_cwd_str(win.cwd);
+    let target_raw = win
+        .cwd
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+
+    let mut files = Vec::new();
+    collect_recent_codex_files(sessions_root, 0, lo - 60_000, &mut files);
+
+    let mut t = UsageTotals {
+        cli: Some(UsageCli::Codex),
+        ..Default::default()
+    };
+    let mut newest_model: Option<(i64, String)> = None;
+
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut cwd_matched = false;
+        let mut session_model: Option<String> = None;
+        let mut last_total_sig: Option<(i64, i64, i64)> = None;
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("session_meta") => {
+                    if let Some(c) = v.pointer("/payload/cwd").and_then(Value::as_str) {
+                        let norm = norm_cwd_str(Path::new(c));
+                        let raw = c.trim_end_matches(['/', '\\']);
+                        if norm == target_canon || raw == target_raw {
+                            cwd_matched = true;
+                        } else {
+                            break; // 다른 저장소 세션 — 즉시 건너뜀
+                        }
+                    }
+                }
+                Some("turn_context") => {
+                    if !cwd_matched {
+                        continue;
+                    }
+                    if let Some(m) = v.pointer("/payload/model").and_then(Value::as_str) {
+                        if !m.trim().is_empty() {
+                            session_model = Some(m.trim().to_string());
+                        }
+                    }
+                }
+                Some("event_msg") => {
+                    if !cwd_matched {
+                        continue;
+                    }
+                    if v.pointer("/payload/type").and_then(Value::as_str) != Some("token_count") {
+                        continue;
+                    }
+                    let Some(info) = v.pointer("/payload/info").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(ts) = v
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .and_then(iso_to_epoch_ms)
+                    else {
+                        continue;
+                    };
+                    // total_token_usage가 그대로인 중복 스냅숏은 스킵
+                    let total_sig = info.get("total_token_usage").and_then(Value::as_object).map(|tu| {
+                        (
+                            tu.get("total_tokens").and_then(Value::as_i64).unwrap_or(0),
+                            tu.get("input_tokens").and_then(Value::as_i64).unwrap_or(0),
+                            tu.get("output_tokens").and_then(Value::as_i64).unwrap_or(0),
+                        )
+                    });
+                    if total_sig.is_some() && total_sig == last_total_sig {
+                        continue;
+                    }
+                    last_total_sig = total_sig;
+                    if ts < lo || ts > hi {
+                        continue;
+                    }
+                    let Some(lu) = info.get("last_token_usage").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let raw_in = lu.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                    let cached = lu
+                        .get("cached_input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let cw = lu
+                        .get("cache_write_input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let out = lu.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                    // Codex(OpenAI) input_tokens는 cached_input_tokens를 포함하므로 미캐시 입력만 분리
+                    let uncached_in = (raw_in - cached).max(0);
+                    t.calls += 1;
+                    t.input_tokens += uncached_in;
+                    t.output_tokens += out;
+                    t.cache_read_tokens += cached;
+                    t.cache_write_tokens += cw;
+                    if let Some(m) = &session_model {
+                        if newest_model.as_ref().map(|(n, _)| ts >= *n).unwrap_or(true) {
+                            newest_model = Some((ts, m.clone()));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -883,5 +1193,98 @@ mod tests {
             Some(UsageCli::Agy)
         );
         assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "echo hi"])), None);
+        assert_eq!(UsageCli::detect_command(&s(&["claude", "-p", "hi"])), Some(UsageCli::Claude));
+        assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "codex exec -s read-only hi"])), Some(UsageCli::Codex));
+    }
+
+    #[test]
+    fn claude_dedups_streaming_chunks_and_skips_synthetic() {
+        let t = tmp("claude");
+        let cwd = t.0.join("repo-a");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let slug = claude_project_slug(&cwd);
+        let proj = t.0.join("claude_projects").join(&slug);
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // 고정 과거 ISO 시각(2025-06-01T12:00:10Z) — 모든 호스트/CI 시계에서 파일 mtime >= lo 보장
+        let ts_in = iso_to_epoch_ms("2025-06-01T12:00:10.000Z").unwrap();
+        let jsonl = [
+            // 스트리밍 중간 청크 (msg_1, output 10)
+            r#"{"type":"assistant","timestamp":"2025-06-01T12:00:08.000Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":500,"cache_creation_input_tokens":50}}}"#,
+            // 스트리밍 최종 청크 (msg_1, output 45 → 이전 청크를 덮어써야 함)
+            r#"{"type":"assistant","timestamp":"2025-06-01T12:00:10.000Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":45,"cache_read_input_tokens":500,"cache_creation_input_tokens":50}}}"#,
+            // synthetic 에러 응답 → 무시
+            r#"{"type":"assistant","timestamp":"2025-06-01T12:00:11.000Z","message":{"id":"msg_syn","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#,
+            // 창 밖 과거 메시지 → 무시
+            r#"{"type":"assistant","timestamp":"2025-06-01T11:00:00.000Z","message":{"id":"msg_old","model":"claude-sonnet-4-5","usage":{"input_tokens":9999,"output_tokens":9999}}}"#,
+        ]
+        .join("\n");
+        std::fs::write(proj.join("sess.jsonl"), jsonl).unwrap();
+
+        let got = collect_usage_with_roots(
+            &UsageWindow {
+                cli: UsageCli::Claude,
+                cwd: &cwd,
+                started_ms: ts_in - 5_000,
+                ended_ms: ts_in + 5_000,
+            },
+            &UsageRoots {
+                claude_projects: Some(t.0.join("claude_projects")),
+                ..Default::default()
+            },
+        )
+        .expect("claude usage collected");
+        assert_eq!(got.cli, Some(UsageCli::Claude));
+        assert_eq!(got.calls, 1);
+        assert_eq!(got.input_tokens, 100);
+        assert_eq!(got.output_tokens, 45);
+        assert_eq!(got.cache_read_tokens, 500);
+        assert_eq!(got.cache_write_tokens, 50);
+        assert_eq!(got.model.as_deref(), Some("claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn codex_sums_uncached_inputs_and_dedups_total_snapshots() {
+        let t = tmp("codex");
+        let cwd = t.0.join("repo-b");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sess_dir = t.0.join("codex_sessions/2026/12/04");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let ts_in = iso_to_epoch_ms("2025-06-01T12:10:10.000Z").unwrap();
+        let cwd_s = cwd.to_string_lossy().replace('\\', "\\\\");
+        let jsonl = [
+            format!(r#"{{"type":"session_meta","timestamp":"2025-06-01T12:10:00.000Z","payload":{{"cwd":"{cwd_s}"}}}}"#),
+            r#"{"type":"turn_context","timestamp":"2025-06-01T12:10:01.000Z","payload":{"model":"gpt-5.3-codex"}}"#.to_string(),
+            // 1턴: raw input 1000 중 cached 700 → uncached 300, output 80
+            r#"{"type":"event_msg","timestamp":"2025-06-01T12:10:05.000Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"cache_write_input_tokens":0,"output_tokens":80,"total_tokens":1080},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":80,"total_tokens":1080}}}}"#.to_string(),
+            // 동일 total_token_usage 중복 스냅숏 → 스킵
+            r#"{"type":"event_msg","timestamp":"2025-06-01T12:10:06.000Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"cache_write_input_tokens":0,"output_tokens":80,"total_tokens":1080},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":80,"total_tokens":1080}}}}"#.to_string(),
+            // 2턴: raw input 1200 중 cached 1000 → uncached 200, output 120
+            r#"{"type":"event_msg","timestamp":"2025-06-01T12:10:12.000Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1200,"cached_input_tokens":1000,"cache_write_input_tokens":10,"output_tokens":120,"total_tokens":1320},"total_token_usage":{"input_tokens":2200,"cached_input_tokens":1700,"output_tokens":200,"total_tokens":2400}}}}"#.to_string(),
+        ]
+        .join("\n");
+        std::fs::write(sess_dir.join("rollout-test.jsonl"), jsonl).unwrap();
+
+        let got = collect_usage_with_roots(
+            &UsageWindow {
+                cli: UsageCli::Codex,
+                cwd: &cwd,
+                started_ms: ts_in - 10_000,
+                ended_ms: ts_in + 10_000,
+            },
+            &UsageRoots {
+                codex_sessions: Some(t.0.join("codex_sessions")),
+                ..Default::default()
+            },
+        )
+        .expect("codex usage collected");
+        assert_eq!(got.cli, Some(UsageCli::Codex));
+        assert_eq!(got.calls, 2);
+        assert_eq!(got.input_tokens, 500);
+        assert_eq!(got.output_tokens, 200);
+        assert_eq!(got.cache_read_tokens, 1700);
+        assert_eq!(got.cache_write_tokens, 10);
+        assert_eq!(got.model.as_deref(), Some("gpt-5.3-codex"));
     }
 }
