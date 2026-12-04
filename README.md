@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="0 npm dependencies">
   <a href="#rust-v2-workspace--optional-gpui-app"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms startup"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-526_Rust_%2B_10_installer-2ea043?style=flat-square" alt="536 tests passing"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-528_Rust_%2B_10_installer-2ea043?style=flat-square" alt="538 tests passing"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -289,7 +289,7 @@ Copy [`.herdr/roster.example.json`](.herdr/roster.example.json) to `~/.config/he
 | `DGATE_DB_PATH` | SQLite decision DB path (default `~/.local/state/dgate/decision.db`; legacy aliases supported) |
 | `HERDR_ROSTER_PATH` | Override `roster.json` path |
 | `PI_BIN` / `HERDR_PI_BIN` | Override `pi` binary path |
-| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` | Override individual CLI executable paths |
+| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` / `CODEX_BIN` | Override individual CLI executable paths |
 | `HERDR_AGY_TURN_BUDGET` | Daily `agy` turn budget (default `20` — auto-demotes profile when exceeded) |
 | `DECISION_API` | `off` (default, 0 network) · `shadow` (parallel eval, local unchanged) · `on` (cold-start `basis:prior` only) |
 | `GEMINI_DECISION_API_KEY` | Decision API key — sent strictly via `x-goog-api-key` header (never URL `?key=`); degrades to `off` if absent |
@@ -318,7 +318,7 @@ Copy [`.herdr/roster.example.json`](.herdr/roster.example.json) to `~/.config/he
 <details>
 <summary><b>Deep Dive: Lifecycle Watchdog, Fail-Closed Verdict, DDL v2, Checkpoints &amp; Secret Redaction</b></summary>
 
-- **Execution Lifecycle & `dg wrap` Watchdog** — Runs workers in a detached process group, commits outcomes atomically (`commitWrapOutcome`) with `--expected-gen`/`--expected-attempt` fencing, enforces artifact contracts (`--require-artifact`, `--require-nonempty`), monitors stalls (`--stall-ms 300s`, `--stall-action kill|warn`), harvests per-CLI token/cost usage (`pi`, `devin`, `agy` + optional `pricing.json`, sample: [docs/pricing.sample.json](docs/pricing.sample.json)), auto-retries transient failures (`--retry`, default `1`, excludes stall/timeout), and classifies 11 `FailureCause` types while isolating `config_error`/`interrupted` from EWMA pollution.
+- **Execution Lifecycle & `dg wrap` Watchdog** — Runs workers in a detached process group, commits outcomes atomically (`commitWrapOutcome`) with `--expected-gen`/`--expected-attempt` fencing, enforces artifact contracts (`--require-artifact`, `--require-nonempty`), monitors stalls (`--stall-ms 300s`, `--stall-action kill|warn`), harvests per-CLI token/cost usage (`pi`, `devin`, `agy`, `claude`, `codex` + optional `pricing.json`, sample: [docs/pricing.sample.json](docs/pricing.sample.json)), auto-retries transient failures (`--retry`, default `1`, excludes stall/timeout), and classifies 11 `FailureCause` types while isolating `config_error`/`interrupted` from EWMA pollution.
 - **Fail-Closed Verdict & `dg retro`** — `.herdr/verify/<fork_id>-verdict.json` (`schema_version: 1`, `pass|rework|fail|human`, `P0|P1|P2|info`) enforces schema, `fork_id`/HEAD binding, and contradiction checks via `dg backprop` (invalid/stale/replay/`human` parks at `waiting_human` with `exit 3`). `dg retro` emits redacted retrospectives for retry briefs.
 - **DDL v2 & Deduplicated Timing** — Auto-migrates v1 DBs via `VACUUM INTO` backup + single transaction (`PRAGMA user_version = 2`), adding `fork_intervals` so `dg stats --timing` unions overlapping parallel worker spans cleanly.
 - **Git-Native Worktree Checkpoints & `dg report`** — `dg checkpoint create|verify|restore` snapshots binary diffs + untracked files (12 MiB cap) with SHA-256 manifests; `dg worktree remove` physically cannot delete without verified checkpoint (`exit 4`, no bypass flag). `dg report` runs strictly read-only (`PRAGMA query_only`).
@@ -343,10 +343,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **526 tests** | `cargo test --workspace` |
+| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **528 tests** | `cargo test --workspace` |
 | **Global Installer Contract** (wrappers · idempotency · win32) | **10 tests** | `node --test tests/install-global.test.ts` |
 
-Run all **536 tests** in one command with `npm test`.
+Run all **538 tests** in one command with `npm test`.
 
 ---
 

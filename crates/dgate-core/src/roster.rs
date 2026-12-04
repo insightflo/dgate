@@ -61,6 +61,7 @@ pub enum WorkerCliKind {
     Devin,
     Agy,
     Claude,
+    Codex,
     #[default]
     Custom,
 }
@@ -72,6 +73,7 @@ impl WorkerCliKind {
             WorkerCliKind::Devin => "devin",
             WorkerCliKind::Agy => "agy",
             WorkerCliKind::Claude => "claude",
+            WorkerCliKind::Codex => "codex",
             WorkerCliKind::Custom => "custom",
         }
     }
@@ -81,6 +83,7 @@ impl WorkerCliKind {
             "devin" => Some(WorkerCliKind::Devin),
             "agy" => Some(WorkerCliKind::Agy),
             "claude" => Some(WorkerCliKind::Claude),
+            "codex" => Some(WorkerCliKind::Codex),
             "custom" => Some(WorkerCliKind::Custom),
             _ => None,
         }
@@ -235,6 +238,7 @@ fn worker_bin_env_keys(cli: WorkerCliKind) -> &'static [&'static str] {
         WorkerCliKind::Devin => &["DEVIN_BIN"],
         WorkerCliKind::Agy => &["AGY_BIN"],
         WorkerCliKind::Claude => &["CLAUDE_BIN"],
+        WorkerCliKind::Codex => &["CODEX_BIN"],
         WorkerCliKind::Custom => &[],
     }
 }
@@ -847,13 +851,68 @@ pub fn build_worker_command(spec: &RoleWorkerSpec, opts: &BuildWorkerCommandOpti
         }
         WorkerCliKind::Claude => {
             let mut argv = vec![resolve_worker_bin(WorkerCliKind::Claude, spec.bin.as_deref())];
-            if let Some(m) = &spec.model {
+            if let Some(m) = spec.model.as_deref().filter(|s| !s.is_empty()) {
                 argv.push("--model".into());
-                argv.push(m.clone());
+                argv.push(m.to_string());
             }
-            if let Some(pm) = &spec.permission_mode {
+            let pm = spec
+                .permission_mode
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| if spec.readonly == Some(true) { Some("plan") } else { None });
+            if let Some(pm) = pm {
                 argv.push("--permission-mode".into());
-                argv.push(pm.clone());
+                argv.push(pm.to_string());
+            }
+            if spec.readonly == Some(true)
+                && !extras.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--disallowedTools" | "--disallowed-tools" | "--allowedTools" | "--allowed-tools"
+                    )
+                })
+            {
+                argv.push("--disallowedTools".into());
+                argv.push("Edit,Write,NotebookEdit".into());
+            }
+            argv.extend(extras.iter().cloned());
+            if !prompt.is_empty() {
+                if !extras.iter().any(|a| a == "-p" || a == "--print") {
+                    argv.push("-p".into());
+                }
+                argv.push(prompt);
+            }
+            argv
+        }
+        WorkerCliKind::Codex => {
+            let mut argv = vec![resolve_worker_bin(WorkerCliKind::Codex, spec.bin.as_deref())];
+            if !opts.interactive && extras.first().map(String::as_str) != Some("exec") {
+                argv.push("exec".into());
+            }
+            if let Some(m) = spec.model.as_deref().filter(|s| !s.is_empty()) {
+                argv.push("-m".into());
+                argv.push(m.to_string());
+            }
+            let has_sandbox_flag = extras.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-s" | "--sandbox" | "--dangerously-bypass-approvals-and-sandbox"
+                )
+            });
+            if !has_sandbox_flag {
+                argv.push("-s".into());
+                argv.push(
+                    if spec.readonly == Some(true) {
+                        "read-only"
+                    } else {
+                        "workspace-write"
+                    }
+                    .into(),
+                );
+            }
+            if let Some(th) = spec.thinking.as_deref().filter(|s| !s.is_empty()) {
+                argv.push("-c".into());
+                argv.push(format!("model_reasoning_effort=\"{th}\""));
             }
             argv.extend(extras.iter().cloned());
             if !prompt.is_empty() {
@@ -1195,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_custom_command_shapes() {
+    fn claude_codex_and_custom_command_shapes() {
         let spec = RoleWorkerSpec {
             cli: WorkerCliKind::Claude,
             bin: Some("/opt/claude".into()),
@@ -1204,7 +1263,72 @@ mod tests {
             ..Default::default()
         };
         let argv = build_worker_command(&spec, &BuildWorkerCommandOptions { prompt: "hi", ..Default::default() });
-        assert_eq!(argv, vec!["/opt/claude", "--model", "m1", "--permission-mode", "plan", "hi"]);
+        assert_eq!(
+            argv,
+            vec!["/opt/claude", "--model", "m1", "--permission-mode", "plan", "-p", "hi"]
+        );
+
+        // Claude readonly: permission-mode 미지정 시 plan + Edit/Write 도구 차단
+        let claude_ro = RoleWorkerSpec {
+            cli: WorkerCliKind::Claude,
+            bin: Some("/opt/claude".into()),
+            readonly: Some(true),
+            ..Default::default()
+        };
+        let argv_ro = build_worker_command(&claude_ro, &BuildWorkerCommandOptions { prompt: "inspect", ..Default::default() });
+        assert_eq!(
+            argv_ro,
+            vec![
+                "/opt/claude",
+                "--permission-mode",
+                "plan",
+                "--disallowedTools",
+                "Edit,Write,NotebookEdit",
+                "-p",
+                "inspect"
+            ]
+        );
+
+        // Codex headless: exec + -m + -s read-only|workspace-write + thinking
+        let codex_ro = RoleWorkerSpec {
+            cli: WorkerCliKind::Codex,
+            bin: Some("/opt/codex".into()),
+            model: Some("gpt-5.3-codex".into()),
+            thinking: Some("high".into()),
+            readonly: Some(true),
+            ..Default::default()
+        };
+        let argv_cx_ro = build_worker_command(&codex_ro, &BuildWorkerCommandOptions { prompt: "check", ..Default::default() });
+        assert_eq!(
+            argv_cx_ro,
+            vec![
+                "/opt/codex",
+                "exec",
+                "-m",
+                "gpt-5.3-codex",
+                "-s",
+                "read-only",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "check"
+            ]
+        );
+
+        let codex_rw = RoleWorkerSpec {
+            cli: WorkerCliKind::Codex,
+            bin: Some("/opt/codex".into()),
+            readonly: Some(false),
+            ..Default::default()
+        };
+        let argv_cx_rw = build_worker_command(&codex_rw, &BuildWorkerCommandOptions { prompt: "edit", ..Default::default() });
+        assert_eq!(argv_cx_rw, vec!["/opt/codex", "exec", "-s", "workspace-write", "edit"]);
+
+        // Codex interactive: exec 생략, 프롬프트 생략
+        let argv_cx_int = build_worker_command(
+            &codex_rw,
+            &BuildWorkerCommandOptions { prompt: "ignored", interactive: true, ..Default::default() },
+        );
+        assert_eq!(argv_cx_int, vec!["/opt/codex", "-s", "workspace-write"]);
 
         let custom = RoleWorkerSpec { cli: WorkerCliKind::Custom, ..Default::default() };
         let argv2 = build_worker_command(&custom, &BuildWorkerCommandOptions { prompt: "hi", ..Default::default() });
