@@ -319,7 +319,7 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 ```
 
 - `cargo build --release` → 네이티브 `target/release/dg` · `target/release/dgate` 생성(**~3.7ms 기동**, macOS · Linux · Windows).
-- **선택적 GPUI 데스크톱 관제앱 (`crates/dgate-gui`)**: [gpui 0.2.2](https://github.com/longbridge/gpui) 기반 GPU 가속 네이티브 앱(macOS · Windows) — 저장소별 탭, 패널 드래그 리사이즈, 5-역할 라이브 텔레메트리, Sublead 클러스터, Decision Gate 바, 2단계 명시 확인 워커 정지 (`npm run gui:build` / `npm run dgate-gui`).
+- **선택적 GPUI 데스크톱 관제앱 (`crates/dgate-gui`)**: [gpui 0.2.2](https://www.gpui.rs/) 기반 GPU 가속 네이티브 앱(macOS · Windows) — 저장소별 탭, 패널 드래그 리사이즈, 5-역할 라이브 텔레메트리, Sublead 클러스터, Decision Gate 바, 2단계 명시 확인 워커 정지 (`npm run gui:build` / `npm run dgate-gui`).
 
 ### 테스트 검증
 
@@ -335,6 +335,6 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 ## 라이선스·크레딧
 
 - **라이선스** — [MIT License](LICENSE)
-- **TUI 원조** — 관제 TUI는 [leecg39/Sample_repo](https://github.com/leecg39/Sample_repo)에서 출발해 Decision Gate·roster·읽기전용 격리 계약을 통합·일반화했습니다.
+- **TUI 원조** — 관제 TUI는 [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick)에서 출발해 Decision Gate·roster·읽기전용 격리 계약을 통합·일반화했습니다.
 - **설계 영감** — [Tencent/LoopForge](https://github.com/Tencent/LoopForge)의 실행 가드레일·체크포인트·텔레메트리 패턴([docs/loopforge-references.md](docs/loopforge-references.md)).
 - **선택 동반 스킬** *(각 저장소 라이선스 적용)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)

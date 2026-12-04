@@ -319,7 +319,7 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 ```
 
 - `cargo build --release` builds native `target/release/dg` and `target/release/dgate` (**~3.7ms startup**, macOS · Linux · Windows).
-- **Optional GPUI Desktop App (`crates/dgate-gui`)**: GPU-accelerated native control app built on [gpui 0.2.2](https://github.com/longbridge/gpui) (macOS · Windows) featuring per-repo tabs, resizable panels, 5-role live telemetry, Sublead clusters, Decision Gate bars, and two-step confirmed worker stop (`npm run gui:build` / `npm run dgate-gui`).
+- **Optional GPUI Desktop App (`crates/dgate-gui`)**: GPU-accelerated native control app built on [gpui 0.2.2](https://www.gpui.rs/) (macOS · Windows) featuring per-repo tabs, resizable panels, 5-role live telemetry, Sublead clusters, Decision Gate bars, and two-step confirmed worker stop (`npm run gui:build` / `npm run dgate-gui`).
 
 ### Verification
 
@@ -335,6 +335,6 @@ Run all **531 tests** in one command with `npm test`.
 ## License & Credits
 
 - **License** — [MIT License](LICENSE)
-- **TUI Heritage** — Originated from [leecg39/Sample_repo](https://github.com/leecg39/Sample_repo), generalized with Decision Gate, hot-swappable rosters, and fail-closed isolation contracts.
+- **TUI Heritage** — Originated from [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick), generalized with Decision Gate, hot-swappable rosters, and fail-closed isolation contracts.
 - **Guardrail Inspiration** — Execution guardrails, checkpoints, and telemetry patterns inspired by [Tencent/LoopForge](https://github.com/Tencent/LoopForge) (analysis: [docs/loopforge-references.md](docs/loopforge-references.md)).
 - **Optional Companion Skills** *(under their respective licenses)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)
