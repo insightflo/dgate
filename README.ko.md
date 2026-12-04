@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="npm 의존성 0개">
   <a href="#rust-v2-워크스페이스--선택적-gpui-관제앱"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms 기동"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-521_Rust_%2B_10_installer-2ea043?style=flat-square" alt="531건 테스트"></a>
+  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-526_Rust_%2B_10_installer-2ea043?style=flat-square" alt="536건 테스트"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -343,10 +343,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **521건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **526건** | `cargo test --workspace` |
 | **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
 
-`npm test`로 **531건** 전수를 한 번에 실행합니다.
+`npm test`로 **536건** 전수를 한 번에 실행합니다.
 
 ---
 

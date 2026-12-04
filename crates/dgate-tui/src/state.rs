@@ -419,52 +419,22 @@ fn query_recent_events(
     project_id: Option<&str>,
     limit: usize,
 ) -> Vec<String> {
-    let sql = if project_id.is_some() {
-        "SELECT created_at_ms, source, route, tool_name, ok \
-         FROM decision_events WHERE project_id = ?1 \
-         ORDER BY created_at_ms DESC, event_id DESC LIMIT ?2"
-    } else {
-        "SELECT created_at_ms, source, route, tool_name, ok \
-         FROM decision_events ORDER BY created_at_ms DESC, event_id DESC LIMIT ?1"
-    };
-    let mut stmt = match conn.prepare(sql) {
-        Ok(stmt) => stmt,
-        Err(_) => return Vec::new(),
-    };
-    let rows: Vec<(i64, String, String, String, i64)> = match project_id {
-        Some(pid) => stmt
-            .query_map(rusqlite::params![pid, limit as i64], event_row)
-            .map(|r| r.flatten().collect()),
-        None => stmt
-            .query_map([limit as i64], event_row)
-            .map(|r| r.flatten().collect()),
-    }
-    .unwrap_or_default();
-    rows.iter()
-        .map(|(created_ms, source, route, tool_name, ok)| {
-            let status = if *ok != 0 { "ok" } else { "fail" };
+    dgate_core::telemetry::query_recent_decision_events(conn, project_id, limit)
+        .into_iter()
+        .map(|ev| {
+            let status = if ev.ok { "ok" } else { "fail" };
             let line = format!(
                 "{} · [{}] {} · {} — {}",
-                format_local_time_label(*created_ms),
-                source,
-                route,
-                tool_name,
+                format_local_time_label(ev.created_at_ms),
+                ev.source,
+                ev.route,
+                ev.tool_name,
                 status
             );
             // 리댁션은 표시 문자열에 항상 적용 — 스니펫·도구 인자의 시크릿 누출 방지.
             redact_secrets(&line)
         })
         .collect()
-}
-
-fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, String, String, i64)> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-    ))
 }
 
 // ---------------------------------------------------------------------------

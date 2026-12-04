@@ -123,6 +123,83 @@ fn kill_process_tree_hard(pid: u32) {
 }
 
 /// 워치독 + 판스루 리더를 구동하고 자식 종료를 기다린다.
+/// Unix 프로세스 그룹(`pgid`) 전체의 누적 CPU 시간(ms)을 `ps -o cputime= -g <pgid>`로 읽는다.
+/// 스톨 임계 도달 시에만 1회 호출되므로 평시 오버헤드 0. 파싱·실행 실패 시 `None`(기존 킬 유지).
+#[cfg(unix)]
+fn parse_ps_cputime_ms(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.trim().parse::<u64>().ok()?, r),
+        None => (0u64, t),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (hours, mins, secs_f): (u64, u64, f64) = match parts.len() {
+        2 => (0, parts[0].trim().parse().ok()?, parts[1].trim().parse().ok()?),
+        3 => (
+            parts[0].trim().parse().ok()?,
+            parts[1].trim().parse().ok()?,
+            parts[2].trim().parse().ok()?,
+        ),
+        _ => return None,
+    };
+    let total_secs = (days * 86_400 + hours * 3_600 + mins * 60) as f64 + secs_f;
+    if !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    Some((total_secs * 1000.0).round() as u64)
+}
+
+#[cfg(unix)]
+fn pgid_cpu_time_ms(pgid: u32) -> Option<u64> {
+    let out = Command::new("ps")
+        .args(["-o", "cputime=", "-g", &pgid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut sum = 0u64;
+    let mut seen = false;
+    for line in text.lines() {
+        if let Some(ms) = parse_ps_cputime_ms(line) {
+            sum = sum.saturating_add(ms);
+            seen = true;
+        }
+    }
+    seen.then_some(sum)
+}
+
+#[cfg(not(unix))]
+fn pgid_cpu_time_ms(_pgid: u32) -> Option<u64> {
+    None
+}
+
+/// 스톨 오탐 방어: 무출력 상태라도 프로세스 그룹이 최근 구간에서 ≥500ms CPU를 소비했다면
+/// 버퍼링/긴 추론/빌드로 보고 최대 2회까지 스톨 창을 유예한다(하드 상한 `max_ms`는 항상 유지).
+const STALL_CPU_GUARD_MIN_MS: i64 = 5_000;
+const STALL_CPU_ACTIVE_DELTA_MS: u64 = 500;
+const STALL_CPU_MAX_EXTENSIONS: u32 = 2;
+
+/// bare 알려진 워커 CLI 이름(`pi`·`devin`·`agy`·`claude`)은 비로그인 셸에서 PATH 누락
+/// (`sh: exec: pi: not found`)을 막기 위해 `roster::resolve_worker_bin`으로 사전 해석한다.
+fn resolve_command0(cmd0: &str) -> String {
+    if cmd0.contains('/') || cmd0.contains('\\') {
+        return cmd0.to_string();
+    }
+    match dgate_core::roster::WorkerCliKind::parse(cmd0) {
+        Some(kind) if kind != dgate_core::roster::WorkerCliKind::Custom => {
+            dgate_core::roster::resolve_worker_bin(kind, None)
+        }
+        _ => cmd0.to_string(),
+    }
+}
+
 struct WrapRunResult {
     exit_code: Option<i64>,
     signal: Option<i32>,
@@ -256,7 +333,8 @@ fn run_wrapped_child(
         ..Default::default()
     });
 
-    let mut cmd = Command::new(&command[0]);
+    let resolved_prog = resolve_command0(&command[0]);
+    let mut cmd = Command::new(&resolved_prog);
     cmd.args(&command[1..])
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -369,6 +447,9 @@ fn run_wrapped_child(
     let watchdog = std::thread::spawn(move || {
         let mut last_touch_ms = 0i64;
         let mut stall_warned = false;
+        let mut cpu_baseline_ms: Option<u64> = None;
+        let mut cpu_baseline_for_output: i64 = -1;
+        let mut cpu_extensions: u32 = 0;
         loop {
             if wd_state.settled.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
@@ -391,9 +472,45 @@ fn run_wrapped_child(
             }
             let now = crate::util::now_ms();
             let last_output = wd_state.last_output_ms.load(std::sync::atomic::Ordering::SeqCst);
-            if stall_ms > 0 && now - last_output >= stall_ms {
+            if last_output != cpu_baseline_for_output {
+                cpu_baseline_for_output = last_output;
+                cpu_baseline_ms = None;
+                cpu_extensions = 0;
+            }
+            let silent_ms = now - last_output;
+            // 무출력 절반 시점에 프로세스 그룹 CPU 기준선 1회 채집(평시 오버헤드 0)
+            if stall_ms >= STALL_CPU_GUARD_MIN_MS
+                && stall_action == StallAction::Kill
+                && silent_ms >= stall_ms / 2
+                && cpu_baseline_ms.is_none()
+            {
+                cpu_baseline_ms = pgid_cpu_time_ms(child_pid);
+            }
+            if stall_ms > 0 && silent_ms >= stall_ms {
                 match stall_action {
                     StallAction::Kill => {
+                        if stall_ms >= STALL_CPU_GUARD_MIN_MS
+                            && cpu_extensions < STALL_CPU_MAX_EXTENSIONS
+                        {
+                            if let (Some(prev_cpu), Some(cur_cpu)) =
+                                (cpu_baseline_ms, pgid_cpu_time_ms(child_pid))
+                            {
+                                let delta = cur_cpu.saturating_sub(prev_cpu);
+                                if delta >= STALL_CPU_ACTIVE_DELTA_MS {
+                                    cpu_extensions += 1;
+                                    cpu_baseline_ms = Some(cur_cpu);
+                                    cpu_baseline_for_output = now;
+                                    wd_state
+                                        .last_output_ms
+                                        .store(now, std::sync::atomic::Ordering::SeqCst);
+                                    crate::util::eprint_line(&format!(
+                                        "[dg wrap] silent for {stall_ms}ms but process group active (cpu +{delta}ms) — extending stall window ({cpu_extensions}/{STALL_CPU_MAX_EXTENSIONS})"
+                                    ));
+                                    std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                                    continue;
+                                }
+                            }
+                        }
                         wd_state.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
                         wd_state.kill_sent.store(true, std::sync::atomic::Ordering::SeqCst);
                         #[cfg(unix)]
@@ -732,7 +849,7 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
         } else {
             match usage_source {
                 Some(explicit) => explicit,
-                None => UsageCli::detect(&command[0]),
+                None => UsageCli::detect_command(&command),
             }
             .and_then(|cli| collect_usage_after_exit(cli, started_epoch_ms, now_ms()))
         };
@@ -1068,5 +1185,20 @@ mod tests {
 
         assert!(fork_context_env(Some("fk_fallback_deadbeef"), Some("conv-sub-1")).is_empty());
         assert!(fork_context_env(None, Some("conv-sub-1")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_ps_cputime_ms_formats() {
+        assert_eq!(parse_ps_cputime_ms("0:01.25"), Some(1_250));
+        assert_eq!(parse_ps_cputime_ms("01:02:03.50"), Some(3_723_500));
+        assert_eq!(parse_ps_cputime_ms("1-00:00:01"), Some(86_401_000));
+        assert_eq!(parse_ps_cputime_ms("  "), None);
+    }
+
+    #[test]
+    fn resolve_command0_preserves_explicit_paths_and_unknown_bins() {
+        assert_eq!(resolve_command0("/usr/local/bin/pi"), "/usr/local/bin/pi");
+        assert_eq!(resolve_command0("echo"), "echo");
     }
 }

@@ -17,7 +17,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -34,8 +35,10 @@ use dgate_core::engine::{get_posterior, RouteId};
 use dgate_core::live_sync::{
     matches_repo_scope, LiveSyncOptions, LiveSyncSnapshotter, LiveWorkerInfo, LiveWorkerSlot,
 };
+use dgate_core::redact::redact_secrets;
 use dgate_core::stats::{fetch_fork_outcome_counts, ForkOutcomeCounts, SHARP_FLOOR};
 use dgate_core::task_progress::{read_repo_task_progress, read_task_progress_at, validate_task_location_spec};
+use dgate_core::telemetry::query_recent_decision_events;
 
 const WEB_HTML: &str = include_str!("web_dashboard.html");
 
@@ -122,12 +125,14 @@ fn run_command_capture(program: &str, args: &[&str], timeout: Duration) -> Optio
                 return reader.join().ok().flatten().map(|s| s.trim().to_string());
             }
             Ok(None) => {
-                if started.elapsed() >= timeout {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                let step = if elapsed < Duration::from_millis(50) { 5 } else { 20 };
+                std::thread::sleep(Duration::from_millis(step));
             }
             Err(_) => return None,
         }
@@ -370,15 +375,18 @@ fn collect_local_repo(repo_dir: &Path) -> Value {
         &["log", "-1", "--format=%h %s"],
         Duration::from_secs(2),
     );
-    let worktree_count = git_output(
+    let wt_porcelain = git_output(
         repo_dir,
         &["worktree", "list", "--porcelain"],
         Duration::from_secs(2),
-    )
-    .map(|out| parse_git_worktree_count(&out))
-    .unwrap_or(0);
-    let worktrees = git_output(repo_dir, &["worktree", "list", "--porcelain"], Duration::from_secs(2))
-        .map(|out| parse_git_worktree_list(&out))
+    );
+    let worktree_count = wt_porcelain
+        .as_deref()
+        .map(parse_git_worktree_count)
+        .unwrap_or(0);
+    let worktrees = wt_porcelain
+        .as_deref()
+        .map(parse_git_worktree_list)
         .unwrap_or_default();
     let recent_commits = git_output(
         repo_dir,
@@ -875,8 +883,61 @@ impl FootprintState {
     }
 }
 
+struct PollActivity {
+    sse_clients: AtomicUsize,
+    last_http_ms: AtomicI64,
+    wake_mu: Mutex<bool>,
+    wake_cv: Condvar,
+}
+
+impl PollActivity {
+    fn new() -> Self {
+        Self {
+            sse_clients: AtomicUsize::new(0),
+            last_http_ms: AtomicI64::new(now_ms()),
+            wake_mu: Mutex::new(false),
+            wake_cv: Condvar::new(),
+        }
+    }
+
+    fn touch_http(&self) {
+        self.last_http_ms.store(now_ms(), Ordering::Relaxed);
+        if let Ok(mut w) = self.wake_mu.lock() {
+            *w = true;
+            self.wake_cv.notify_all();
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.sse_clients.load(Ordering::Relaxed) == 0
+            && now_ms().saturating_sub(self.last_http_ms.load(Ordering::Relaxed)) >= 30_000
+    }
+
+    fn wait_next(&self, active_poll_ms: u64) {
+        let wait_ms = if self.is_idle() {
+            (active_poll_ms * 10).max(15_000)
+        } else {
+            active_poll_ms
+        };
+        if let Ok(mut w) = self.wake_mu.lock() {
+            *w = false;
+            let _ = self.wake_cv.wait_timeout(w, Duration::from_millis(wait_ms));
+        } else {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+    }
+}
+
+struct SseClientGuard(Arc<PollActivity>);
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.0.sse_clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn build_web_snapshot(
     db_path: Option<&str>,
+    ro_db: &mut Option<rusqlite::Connection>,
     repo_filter: Option<&PathBuf>,
     snapshotter: &mut LiveSyncSnapshotter,
     repo_dir: &Path,
@@ -1056,65 +1117,70 @@ fn build_web_snapshot(
     let mut routes: Vec<Value> = Vec::new();
     let mut recent_events: Vec<String> = Vec::new();
 
-    if let Some(conn) = open_db_safe(
-        db_path,
-        OpenDbOptions {
-            read_only: true,
-            busy_timeout_ms: Some(1500),
-        },
-    ) {
-        db_live = true;
-        outcomes = fetch_fork_outcome_counts(&conn, project_id.as_deref());
-        total_forks = conn
-            .query_row("SELECT COUNT(*) FROM forks", [], |r| r.get(0))
-            .unwrap_or(0);
-        open_forks = conn
-            .query_row(
-                "SELECT COUNT(*) FROM forks WHERE status IN ('open', 'waiting_human')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let pid_key = project_id.as_deref().unwrap_or("");
-        for (id, route_enum, label) in ROUTES {
-            let post = get_posterior(&conn, pid_key, route_enum, "").ok();
-            let (p, samples, basis) = match post {
-                Some(pr) => (pr.p, pr.samples, pr.basis.as_str().to_string()),
-                None => (0.80, 0, "prior".to_string()),
-            };
-            let decision = if p < SHARP_FLOOR { "split" } else { "sharp" };
-            routes.push(json!({
-                "id": id,
-                "name": label,
-                "p": p,
-                "samples": samples,
-                "basis": basis,
-                "forced_split": false,
-                "decision": decision,
-            }));
-        }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT created_at, source, route, tool, ok FROM decision_events ORDER BY id DESC LIMIT 16",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                let ts: i64 = r.get(0)?;
-                let src: String = r.get(1)?;
-                let rt: String = r.get(2)?;
-                let tool: String = r.get(3)?;
-                let ok: i64 = r.get(4)?;
-                Ok(format!(
-                    "{} · [{}] {} · {} — {}",
-                    format_hms_utc_offset(ts),
-                    src,
-                    rt,
-                    tool,
-                    if ok == 1 { "ok" } else { "fail" }
-                ))
-            }) {
-                recent_events = rows.filter_map(Result::ok).collect();
+    if ro_db.is_none() {
+        *ro_db = open_db_safe(
+            db_path,
+            OpenDbOptions {
+                read_only: true,
+                busy_timeout_ms: Some(1500),
+            },
+        );
+    }
+    let mut drop_db = false;
+    if let Some(conn) = ro_db.as_ref() {
+        match conn.query_row("SELECT COUNT(*) FROM forks", [], |r| r.get::<_, i64>(0)) {
+            Ok(tf) => {
+                db_live = true;
+                total_forks = tf;
+                outcomes = fetch_fork_outcome_counts(conn, project_id.as_deref());
+                open_forks = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM forks WHERE status IN ('open', 'waiting_human')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let pid_key = project_id.as_deref().unwrap_or("");
+                for (id, route_enum, label) in ROUTES {
+                    let post = get_posterior(conn, pid_key, route_enum, "").ok();
+                    let (p, samples, basis) = match post {
+                        Some(pr) => (pr.p, pr.samples, pr.basis.as_str().to_string()),
+                        None => (0.80, 0, "prior".to_string()),
+                    };
+                    let decision = if p < SHARP_FLOOR { "split" } else { "sharp" };
+                    routes.push(json!({
+                        "id": id,
+                        "name": label,
+                        "p": p,
+                        "samples": samples,
+                        "basis": basis,
+                        "forced_split": false,
+                        "decision": decision,
+                    }));
+                }
+                recent_events = query_recent_decision_events(conn, project_id.as_deref(), 16)
+                    .into_iter()
+                    .map(|ev| {
+                        redact_secrets(&format!(
+                            "{} · [{}] {} · {} — {}",
+                            format_hms_utc_offset(ev.created_at_ms),
+                            ev.source,
+                            ev.route,
+                            ev.tool_name,
+                            if ev.ok { "ok" } else { "fail" }
+                        ))
+                    })
+                    .collect();
+            }
+            Err(_) => {
+                drop_db = true;
             }
         }
-    } else {
+    }
+    if drop_db {
+        *ro_db = None;
+    }
+    if !db_live {
         for (id, _, label) in ROUTES {
             routes.push(json!({
                 "id": id,
@@ -1611,9 +1677,11 @@ fn handle_client(
     shared_json: Arc<Mutex<String>>,
     footprint_full: Arc<Mutex<Option<FootprintSnapshot>>>,
     scan_kick: ScanKick,
+    activity: Arc<PollActivity>,
     poll_ms: u64,
     port: u16,
 ) {
+    activity.touch_http();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let Some((req, mut reader)) = read_request_target(&mut stream) else {
         let _ = stream.write_all(
@@ -1768,6 +1836,9 @@ fn handle_client(
             if stream.write_all(header.as_bytes()).is_err() {
                 return;
             }
+            activity.sse_clients.fetch_add(1, Ordering::Relaxed);
+            activity.touch_http();
+            let _guard = SseClientGuard(Arc::clone(&activity));
             let _ = stream.set_read_timeout(None);
             loop {
                 let payload = shared_json
@@ -1846,8 +1917,10 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     // HTTP 핸들러가 읽는 전체 JSON(감사 포함) — 폴러 스레드가 footprint 상태를 가져가므로 Arc를 먼저 복제한다.
     let footprint_full = Arc::clone(&footprint.audited);
 
+    let mut ro_db: Option<rusqlite::Connection> = None;
     let initial = build_web_snapshot(
         db_path.as_deref(),
+        &mut ro_db,
         repo_filter.as_ref(),
         &mut snapshotter,
         &repo_dir,
@@ -1860,16 +1933,20 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let shared_json = Arc::new(Mutex::new(
         serde_json::to_string(&initial).unwrap_or_else(|_| "{}".to_string()),
     ));
+    let activity = Arc::new(PollActivity::new());
 
-    // 백그라운드 폴러 스레드 — N개의 SSE 클라이언트가 붙어도 ps/hc 스캔은 1회만 수행
+    // 백그라운드 폴러 스레드 — N개의 SSE 클라이언트가 붙어도 ps/hc 스캔은 1회만 수행.
+    // 연결 클라이언트 0개 + 30초 유휴 시 15초 백오프, HTTP/SSE 접속 즉시 기상.
     let bg_json = Arc::clone(&shared_json);
     let bg_db = db_path.clone();
     let bg_repo = repo_filter.clone();
     let bg_repo_dir = repo_dir.clone();
+    let bg_activity = Arc::clone(&activity);
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(poll_ms));
+        bg_activity.wait_next(poll_ms);
         let snap = build_web_snapshot(
             bg_db.as_deref(),
+            &mut ro_db,
             bg_repo.as_ref(),
             &mut snapshotter,
             &bg_repo_dir,
@@ -1891,7 +1968,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         let s = Arc::clone(&shared_json);
         let fp = Arc::clone(&footprint_full);
         let kick = Arc::clone(&scan_kick);
-        std::thread::spawn(move || handle_client(incoming, s, fp, kick, poll_ms, port));
+        let act = Arc::clone(&activity);
+        std::thread::spawn(move || handle_client(incoming, s, fp, kick, act, poll_ms, port));
     }
     Ok(0)
 }

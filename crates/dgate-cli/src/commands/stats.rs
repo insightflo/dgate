@@ -37,6 +37,9 @@ fn cost_json(c: &dgate_core::stats::CostStatsResult) -> Value {
         "known_usd": c.known_usd,
         "unknown_events": c.unknown_events,
         "unknown_ratio": if c.total_events > 0 { Some(c.unknown_events as f64 / c.total_events as f64) } else { None },
+        "wrap_events": c.wrap_events,
+        "wrap_unknown_events": c.wrap_unknown_events,
+        "wrap_unknown_ratio": if c.wrap_events > 0 { Some(c.wrap_unknown_events as f64 / c.wrap_events as f64) } else { None },
         "total_usd_display": c.total_usd_display,
         "tokens": {
             "input": c.tokens.input,
@@ -107,16 +110,20 @@ pub fn cmd_stats(args: &ParsedArgs, json: bool) -> CmdResult {
                 Some(v) => format!("${v:.4}"),
                 None => "unavailable".to_string(),
             };
-            let ratio = (c.total_events > 0).then(|| c.unknown_events as f64 / c.total_events as f64);
+            let (u_num, u_den, u_label) = if c.wrap_events > 0 {
+                (c.wrap_unknown_events, c.wrap_events, "wrap_unknown")
+            } else {
+                (c.unknown_events, c.total_events, "unknown")
+            };
+            let ratio = (u_den > 0).then(|| u_num as f64 / u_den as f64);
             let unknown = match ratio {
-                Some(r) if r < 0.10 => format!("{} ({:.1}%)", c.unknown_events, r * 100.0),
-                Some(r) => format!("{} ({:.1}%, goal <10% unmet)", c.unknown_events, r * 100.0),
-                None => c.unknown_events.to_string(),
+                Some(r) if r < 0.10 => format!("{u_num}/{u_den} ({:.1}%)", r * 100.0),
+                Some(r) => format!("{u_num}/{u_den} ({:.1}%, goal <10% unmet)", r * 100.0),
+                None => u_num.to_string(),
             };
             parts.push(format!(
-                "cost events={} known_usd={usd} unknown={} tokens(in/out/cr/cw)={}/{}/{}/{}{}",
+                "cost events={} known_usd={usd} {u_label}={unknown} tokens(in/out/cr/cw)={}/{}/{}/{}{}",
                 c.total_events,
-                unknown,
                 c.tokens.input,
                 c.tokens.output,
                 c.tokens.cache_read,

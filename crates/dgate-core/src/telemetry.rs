@@ -55,6 +55,66 @@ pub struct RecentFork {
     pub last_touch_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentDecisionEvent {
+    pub created_at_ms: i64,
+    pub project_id: Option<String>,
+    pub source: String,
+    pub route: String,
+    pub tool_name: String,
+    pub ok: bool,
+    pub error_snippet: Option<String>,
+}
+
+/// `decision_events` 최신 `limit`건을 읽기전용 커넥션에서 조회한다(TUI·GUI·serve 공용 SSOT).
+/// 테이블·컬럼 부재나 잠금 오류는 빈 벡터 폴백 — 절대 패닉하지 않는다.
+pub fn query_recent_decision_events(
+    conn: &Connection,
+    project_id: Option<&str>,
+    limit: usize,
+) -> Vec<RecentDecisionEvent> {
+    if limit == 0 || !has_table(conn, "decision_events") {
+        return Vec::new();
+    }
+    let sql = if project_id.is_some() {
+        "SELECT created_at_ms, project_id, source, route, tool_name, ok, error_snippet
+         FROM decision_events
+         WHERE project_id = ?1
+         ORDER BY created_at_ms DESC, event_id DESC
+         LIMIT ?2"
+    } else {
+        "SELECT created_at_ms, project_id, source, route, tool_name, ok, error_snippet
+         FROM decision_events
+         ORDER BY created_at_ms DESC, event_id DESC
+         LIMIT ?1"
+    };
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RecentDecisionEvent> {
+        Ok(RecentDecisionEvent {
+            created_at_ms: row.get::<_, i64>(0)?,
+            project_id: row.get::<_, Option<String>>(1)?,
+            source: row.get::<_, String>(2)?,
+            route: row.get::<_, String>(3)?,
+            tool_name: row.get::<_, String>(4)?,
+            ok: row.get::<_, i64>(5)? != 0,
+            error_snippet: row.get::<_, Option<String>>(6)?,
+        })
+    };
+    match project_id {
+        Some(pid) => stmt
+            .query_map(rusqlite::params![pid, limit as i64], map_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default(),
+        None => stmt
+            .query_map([limit as i64], map_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
     pub routes: Vec<TelemetryRoute>,
@@ -390,6 +450,31 @@ mod tests {
         assert!(ro.execute("DELETE FROM stats_summary", []).is_err());
         let snap = read_telemetry_snapshot(Some(path.to_str().unwrap()), Some(&tmp));
         assert!(snap.live);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn query_recent_decision_events_filters_and_orders() {
+        let tmp = temp_dir("tele-recent");
+        let path = tmp.join("decision.db");
+        let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+        conn.execute(
+            "INSERT INTO decision_events (project_id, source, route, tool_name, tool_class, ok, weight, created_at_ms)
+             VALUES ('p1', 'wrap', 'file_select', 'dg_wrap', 'file_edit', 1, 1.0, 1000),
+                    ('p2', 'hook', 'tool_select', 'bash', 'shell_exec', 0, 1.0, 2000),
+                    ('p1', 'wrap', 'tool_select', 'dg_wrap', 'shell_exec', 1, 1.0, 3000)",
+            [],
+        )
+        .unwrap();
+        let all = query_recent_decision_events(&conn, None, 10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].created_at_ms, 3000);
+        assert_eq!(all[1].project_id.as_deref(), Some("p2"));
+        assert!(!all[1].ok);
+
+        let p1 = query_recent_decision_events(&conn, Some("p1"), 10);
+        assert_eq!(p1.len(), 2);
+        assert!(p1.iter().all(|e| e.project_id.as_deref() == Some("p1")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

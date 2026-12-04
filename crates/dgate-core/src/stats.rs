@@ -184,6 +184,9 @@ pub struct CostStatsResult {
     /// reported + estimated — 실제 알려진 금액만의 합
     pub known_usd: f64,
     pub unknown_events: i64,
+    /// 워커 실행(`source='wrap'`) 단위 집계 — per-tool `hook` 이벤트를 분리해 실제 비용 수집률을 판정
+    pub wrap_events: i64,
+    pub wrap_unknown_events: i64,
     /// 불변식 C-1: unknown_events > 0이면 반드시 None ($0 위장 합산 금지)
     pub total_usd_display: Option<f64>,
     pub tokens: CostTokensSummary,
@@ -200,6 +203,8 @@ impl Default for CostStatsResult {
             estimated_usd: 0.0,
             known_usd: 0.0,
             unknown_events: 0,
+            wrap_events: 0,
+            wrap_unknown_events: 0,
             total_usd_display: None,
             tokens: CostTokensSummary::default(),
         }
@@ -260,27 +265,28 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
     }
 
     let sql = format!(
-        "SELECT cost_status AS st, COUNT(*) AS n,
+        "SELECT cost_status AS st, source AS src, COUNT(*) AS n,
                 COALESCE(SUM(input_tokens), 0)       AS ti,
                 COALESCE(SUM(output_tokens), 0)      AS to_,
                 COALESCE(SUM(cache_read_tokens), 0)  AS tcr,
                 COALESCE(SUM(cache_write_tokens), 0) AS tcw,
                 COALESCE(SUM(cost_usd), 0)           AS usd
            FROM decision_events{}
-          GROUP BY cost_status",
+          GROUP BY cost_status, source",
         where_sql
     );
-    let rows: Vec<(String, i64, i64, i64, i64, i64, f64)> = match db.prepare(sql.as_str()) {
+    let rows: Vec<(String, String, i64, i64, i64, i64, i64, f64)> = match db.prepare(sql.as_str()) {
         Ok(mut stmt) => stmt
             .query_map(rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
-                    r.get::<_, f64>(6)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, f64>(7)?,
                 ))
             })
             .map(|rows| rows.flatten().collect())
@@ -289,7 +295,7 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
     };
 
     let mut total = 0;
-    for (st, n, ti, to_, tcr, tcw, usd) in rows {
+    for (st, src, n, ti, to_, tcr, tcw, usd) in rows {
         let bucket = match st.as_str() {
             "reported" => &mut base.per_status.reported,
             "estimated" => &mut base.per_status.estimated,
@@ -302,6 +308,12 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
         bucket.cache_write_tokens += tcw;
         bucket.usd += usd;
         total += n;
+        if src == "wrap" {
+            base.wrap_events += n;
+            if st != "reported" && st != "estimated" {
+                base.wrap_unknown_events += n;
+            }
+        }
         match st.as_str() {
             "reported" => base.reported_usd += usd,
             "estimated" => base.estimated_usd += usd,

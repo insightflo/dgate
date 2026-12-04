@@ -2063,21 +2063,22 @@ pub fn settle_orphans(db: &Connection, now_ms_value: i64) -> Result<SettleOrphan
     let mut work = || -> Result<(), String> {
         let mut stmt = db
             .prepare(
-                "SELECT fork_id, project_id, project_label, route, tool_class, metadata_json, created_at_ms FROM forks
+                "SELECT fork_id, project_id, project_label, route, tool_class, metadata_json, created_at_ms, last_touch_ms FROM forks
                  WHERE status IN ('open','waiting_human') AND (?1 - COALESCE(last_touch_ms, created_at_ms)) > ttl_ms",
             )
             .map_err(|e| e.to_string())?;
-        let stale: Vec<(String, String, String, String, String, Option<String>, i64)> = stmt
+        let stale: Vec<(String, String, String, String, String, Option<String>, i64, i64)> = stmt
             .query_map(rusqlite::params![now_ms_value], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         drop(stmt);
-        for (fork_id, project_id, project_label, route_s, tool_class, metadata_json, created_at_ms) in stale {
+        let has_intervals_tbl = crate::db::has_table(db, "fork_intervals");
+        for (fork_id, project_id, project_label, route_s, tool_class, metadata_json, created_at_ms, last_touch_ms) in stale {
             // waiting_human 예외(§2.2): 사람 승인 대기 fork는 최대 7일까지만 TTL 면제
             let meta = parse_fork_metadata(metadata_json.as_deref());
             let waiting_human = match meta.get("waiting_human") {
@@ -2091,44 +2092,75 @@ pub fn settle_orphans(db: &Connection, now_ms_value: i64) -> Result<SettleOrphan
                     continue;
                 }
             }
-            let changes = db
-                .execute(
+            // 미착수 dispatch fork 격리: `dg dispatch`가 발급만 하고 워커가 한 번도
+            // wrap/touch를 시작하지 않은 fork(실행 구간 0건 + touch 없음)는 실제 실행 실패가
+            // 아니므로 `closed_by='ttl_never_started'`로 정리하되 EWMA 실패 오염에서 제외한다.
+            let is_dispatch = meta.get("dispatch").and_then(Value::as_bool).unwrap_or(false);
+            let never_started_dispatch = if is_dispatch && last_touch_ms == created_at_ms {
+                let exec_cnt: i64 = if has_intervals_tbl {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM fork_intervals WHERE fork_id = ?1 AND phase = 'exec'",
+                        rusqlite::params![&fork_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                exec_cnt == 0
+            } else {
+                false
+            };
+            let changes = if never_started_dispatch {
+                let mut next_meta = meta;
+                next_meta.insert("ttl_never_started".to_string(), Value::Bool(true));
+                let meta_str = serde_json::to_string(&next_meta).ok();
+                db.execute(
+                    "UPDATE forks SET status = 'abandoned', closed_by = 'ttl', closed_at_ms = ?1, metadata_json = ?2 WHERE fork_id = ?3 AND status IN ('open','waiting_human')",
+                    rusqlite::params![now_ms_value, meta_str, fork_id],
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                db.execute(
                     "UPDATE forks SET status = 'abandoned', closed_by = 'ttl', closed_at_ms = ?1 WHERE fork_id = ?2 AND status IN ('open','waiting_human')",
                     rusqlite::params![now_ms_value, fork_id],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            };
             if changes != 1 {
                 continue; // 이미 타 프로세스가 닫은 fork — 유령 표본 차단
             }
             close_open_fork_intervals_in_tx(db, &fork_id, now_ms_value)?;
-            let route = RouteId::parse(&route_s).unwrap_or(RouteId::ToolSelect);
-            update_stats_in_tx(db, &project_id, &project_label, route, &tool_class, false, 1.0, None, now_ms_value)?;
-            insert_event_row(
-                db,
-                &EventRowIn {
-                    dedupe_key: None,
-                    fork_id: Some(&fork_id),
-                    project_id: &project_id,
-                    conversation_id: None,
-                    source: EventSource::TtlOrphan,
-                    route: &route_s,
-                    tool_name: "ttl_settle",
-                    tool_class: &tool_class,
-                    ok: false,
-                    weight: 1.0,
-                    is_retry: false,
-                    target_hash: None,
-                    error_snippet: None,
-                    cause: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_write_tokens: None,
-                    cost_usd: None,
-                    cost_status: None,
-                    now_ms: now_ms_value,
-                },
-            )?;
+            if !never_started_dispatch {
+                let route = RouteId::parse(&route_s).unwrap_or(RouteId::ToolSelect);
+                update_stats_in_tx(db, &project_id, &project_label, route, &tool_class, false, 1.0, None, now_ms_value)?;
+                insert_event_row(
+                    db,
+                    &EventRowIn {
+                        dedupe_key: None,
+                        fork_id: Some(&fork_id),
+                        project_id: &project_id,
+                        conversation_id: None,
+                        source: EventSource::TtlOrphan,
+                        route: &route_s,
+                        tool_name: "ttl_settle",
+                        tool_class: &tool_class,
+                        ok: false,
+                        weight: 1.0,
+                        is_retry: false,
+                        target_hash: None,
+                        error_snippet: None,
+                        cause: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        cost_usd: None,
+                        cost_status: None,
+                        now_ms: now_ms_value,
+                    },
+                )?;
+            }
             settled_ids.push(fork_id);
         }
         Ok(())
@@ -4284,30 +4316,79 @@ mod tests {
     }
 
     #[test]
+    fn settle_orphans_isolates_never_started_dispatch_fork_from_ewma() {
+        let conn = mem();
+        let mut dispatch_meta = serde_json::Map::new();
+        dispatch_meta.insert("dispatch".to_string(), Value::Bool(true));
+        // ① 미착수 dispatch fork (실행 구간 0건 + touch 없음) → EWMA 실패 오염 없이 정리
+        let fk_never = issue_fork(&conn, &IssueForkInput {
+            project_id: PID, project_label: "T", route: RouteId::FileSelect, tool_class: "file_edit",
+            decision: "split", p_at_gate: 0.8, basis_at_gate: DecisionBasis::Prior, forced_split: false,
+            conversation_id: None, ttl_ms: Some(1000), title: None,
+            metadata: Some(&dispatch_meta), now_ms: Some(0),
+        }).unwrap();
+
+        // ② 실행을 시작한 dispatch fork (exec interval 존재) → 진짜 고아이므로 EWMA 실패 반영
+        let fk_started = issue_fork(&conn, &IssueForkInput {
+            project_id: PID, project_label: "T", route: RouteId::ToolSelect, tool_class: "shell_exec",
+            decision: "split", p_at_gate: 0.8, basis_at_gate: DecisionBasis::Prior, forced_split: false,
+            conversation_id: None, ttl_ms: Some(1000), title: None,
+            metadata: Some(&dispatch_meta), now_ms: Some(0),
+        }).unwrap();
+        record_fork_interval_start(&conn, &ForkIntervalArgs {
+            fork_id: &fk_started, attempt: 1, phase: ForkIntervalPhase::Exec, now_ms: 100,
+        }).unwrap();
+
+        let res = settle_orphans(&conn, 5_000).unwrap();
+        assert_eq!(res.settled, 2);
+
+        let f1 = get_fork(&conn, &fk_never).unwrap().unwrap();
+        assert_eq!(f1.status, "abandoned");
+        assert_eq!(f1.closed_by.as_deref(), Some("ttl"));
+        assert!(f1.metadata_json.as_deref().unwrap_or("").contains("\"ttl_never_started\":true"));
+        let ev1: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM decision_events WHERE fork_id = ?1",
+            rusqlite::params![&fk_never],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(ev1, 0, "미착수 dispatch fork는 ttl_orphan 실패 표본을 쌓지 않는다");
+
+        let f2 = get_fork(&conn, &fk_started).unwrap().unwrap();
+        assert_eq!(f2.status, "abandoned");
+        assert_eq!(f2.closed_by.as_deref(), Some("ttl"));
+        let ev2: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM decision_events WHERE fork_id = ?1 AND source = 'ttl_orphan'",
+            rusqlite::params![&fk_started],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(ev2, 1, "실행 시작 후 죽은 dispatch fork는 ttl_orphan 실패 표본을 유지한다");
+    }
+
+    #[test]
     fn settle_orphans_liveness_touch_lease_trio() {
         // wrap 생존 리스(B1) 규칙의 엔진 불변식 검증 — wrap.rs/dg.ts의
         // “자식 생존 중 heartbeat마다 무조건 touch”가 의존하는 정산 규칙.
         // settle_orphans는 DB 전체를 대상으로 쿼리하므로 케이스별 DB를 분리한다.
-        let T0: i64 = 1_000_000;
+        let t0: i64 = 1_000_000;
         let mk = |conn: &Connection, ttl: i64| issue_fork(conn, &IssueForkInput {
             project_id: PID, project_label: "T", route: RouteId::ToolSelect, tool_class: "code_search",
             decision: "split", p_at_gate: 0.5, basis_at_gate: DecisionBasis::Prior, forced_split: false,
-            conversation_id: None, ttl_ms: Some(ttl), title: None, metadata: None, now_ms: Some(T0),
+            conversation_id: None, ttl_ms: Some(ttl), title: None, metadata: None, now_ms: Some(t0),
         })
         .unwrap();
 
         // (a) 생성 직후 last_touch가 최근 → 방치 (기존 동작 회귀)
         let ca = mem();
-        let fk_fresh = mk(&ca, 60_000);
-        assert_eq!(settle_orphans(&ca, T0 + 30_000).unwrap().settled, 0,
+        let _fk_fresh = mk(&ca, 60_000);
+        assert_eq!(settle_orphans(&ca, t0 + 30_000).unwrap().settled, 0,
             "최근 touch(생성 직후) fork는 정산 금지");
 
         // (b) TTL 60초 fork가 940초(기본 TTL 600초 초과 — 939초 조용한 워커 사고
         //     재현 수명) 동안 60초마다 생존 touch → 전 구간 정산 면역, open 유지
         let cb = mem();
         let fk_live = mk(&cb, 60_000);
-        let mut now = T0;
-        while now < T0 + 940_000 {
+        let mut now = t0;
+        while now < t0 + 940_000 {
             now += 60_000;
             touch_fork(&cb, &fk_live, None, now).unwrap();
             let res = settle_orphans(&cb, now + 59_000).unwrap();
