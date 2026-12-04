@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">dgate — Empirical Multi-Agent Orchestrator</title>
+  <desc id="desc">Decision Gate splits low-risk tasks to a 0-turn readonly fast lane and drives a 0-token Sublead pipeline in isolated git worktrees.</desc>
+  <defs>
+    <clipPath id="frameClip"><rect width="1280" height="640" rx="24"/></clipPath>
+    <linearGradient id="leftFade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#090c12" stop-opacity="0.96"/>
+      <stop offset="46%" stop-color="#090c12" stop-opacity="0.82"/>
+      <stop offset="62%" stop-color="#090c12" stop-opacity="0.0"/>
+      <stop offset="100%" stop-color="#090c12" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.9" fill="#94a3b8" fill-opacity="0.14"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <rect width="1280" height="640" fill="#090c12"/>
+    <image href="./hero-bg.png" x="0" y="0" width="1280" height="640" preserveAspectRatio="xMidYMid slice"/>
+    <rect width="1280" height="640" fill="url(#leftFade)"/>
+    <rect width="680" height="640" fill="url(#dotGrid)"/>
+
+    <!-- Subtle top coordinate rule -->
+    <line x1="68" y1="62" x2="1212" y2="62" stroke="#1e293b" stroke-width="1" stroke-opacity="0.7"/>
+    <g transform="translate(68, 44)">
+      <circle cx="5" cy="-4" r="4.5" fill="#2dd4bf"/>
+      <text x="18" y="1" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" letter-spacing="1.4">DECISION GATE · RUST v2 WORKSPACE</text>
+    </g>
+    <text x="1212" y="45" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" letter-spacing="0.6">EWMA Beta · θ_sharp = 0.70</text>
+
+    <!-- Primary Title Block -->
+    <g transform="translate(68, 224)">
+      <text x="0" y="0" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="104" font-weight="850" letter-spacing="-3.5">dgate</text>
+      <rect x="4" y="26" width="96" height="4.5" rx="2.25" fill="url(#accentBar)"/>
+      <text x="2" y="84" fill="#e8eef8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Inter', sans-serif" font-size="27" font-weight="700">Empirical Multi-Agent Orchestrator</text>
+      <text x="2" y="124" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Inter', sans-serif" font-size="22" font-weight="500">0-turn sharp fast lane · 0-token Sublead pipeline</text>
+    </g>
+
+    <!-- Metric Pills -->
+    <g transform="translate(68, 458)"><rect width="166" height="42" rx="10" fill="#111724" fill-opacity="0.92" stroke="#263248" stroke-width="1.2"/><text x="83.0" y="27" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16.5" font-weight="600">~3.7ms native</text></g><g transform="translate(248, 458)"><rect width="136" height="42" rx="10" fill="#111724" fill-opacity="0.92" stroke="#263248" stroke-width="1.2"/><text x="68.0" y="27" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16.5" font-weight="600">0 npm deps</text></g><g transform="translate(398, 458)"><rect width="146" height="42" rx="10" fill="#111724" fill-opacity="0.92" stroke="#263248" stroke-width="1.2"/><text x="73.0" y="27" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16.5" font-weight="600">SQLite SSOT</text></g>
+
+    <!-- Bottom footer rule + channel legend -->
+    <line x1="68" y1="544" x2="1212" y2="544" stroke="#1e293b" stroke-width="1" stroke-opacity="0.65"/>
+    <text x="68" y="579" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="600">claude · codex · devin · pi · gemini · agy · custom</text>
+    <g transform="translate(690, 574)"><circle cx="6" cy="0" r="4.5" fill="#2dd4bf"/><text x="17" y="5" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', sans-serif" font-size="14.5" font-weight="600">sharp · 0-turn</text></g><g transform="translate(853, 574)"><circle cx="6" cy="0" r="4.5" fill="#38bdf8"/><text x="17" y="5" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', sans-serif" font-size="14.5" font-weight="600">worktrees</text></g><g transform="translate(968, 574)"><circle cx="6" cy="0" r="4.5" fill="#c084fc"/><text x="17" y="5" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', sans-serif" font-size="14.5" font-weight="600">verifier</text></g><g transform="translate(1074, 574)"><circle cx="6" cy="0" r="4.5" fill="#f59e0b"/><text x="17" y="5" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', sans-serif" font-size="14.5" font-weight="600">gate</text></g>
+  </g>
+
+  <!-- Crisp outer border for light & dark GitHub contrast -->
+  <rect x="0.75" y="0.75" width="1278.5" height="638.5" rx="23.5" fill="none" stroke="#263248" stroke-width="1.5"/>
+</svg>
