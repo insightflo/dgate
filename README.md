@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="0 npm dependencies">
   <a href="#rust-v2-workspace--optional-gpui-app"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms startup"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-521_Rust_%2B_10_installer-2ea043?style=flat-square" alt="531 tests passing"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-526_Rust_%2B_10_installer-2ea043?style=flat-square" alt="536 tests passing"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -343,10 +343,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **521 tests** | `cargo test --workspace` |
+| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **526 tests** | `cargo test --workspace` |
 | **Global Installer Contract** (wrappers · idempotency · win32) | **10 tests** | `node --test tests/install-global.test.ts` |
 
-Run all **531 tests** in one command with `npm test`.
+Run all **536 tests** in one command with `npm test`.
 
 ---
 

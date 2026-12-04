@@ -340,12 +340,23 @@ pub fn herdr_worktree_roots(projects_dir: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// 기본 루트 — `$TMPDIR`·/tmp·상태·캐시·설정·다운로드 + `~/Projects` herdr 저장소의 워크트리(중복 제거).
+/// macOS 대형 시스템 앱 트리(`Library/Application Support`·`Library/Containers`·`Library/Caches`)는
+/// 스캔당 ~14초 I/O와 비개발 앱 노이즈를 유발하므로 기본 제외하며 `DGATE_FOOTPRINT_INCLUDE_LIBRARY=1`로 opt-in.
 pub fn default_roots() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = std::env::var_os("TMPDIR").map(PathBuf::from).into_iter().collect();
     candidates.push(PathBuf::from("/tmp"));
+    let include_library = std::env::var("DGATE_FOOTPRINT_INCLUDE_LIBRARY")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     if let Some(h) = home_dir() {
-        for rel in [".local/state", ".cache", "Library/Caches", "Library/Application Support", "Library/Containers", ".config", "Downloads"] {
+        for rel in [".local/state", ".cache", ".config", "Downloads"] {
             candidates.push(h.join(rel));
+        }
+        if include_library {
+            for rel in ["Library/Caches", "Library/Application Support", "Library/Containers"] {
+                candidates.push(h.join(rel));
+            }
         }
     }
     candidates.extend(herdr_worktree_roots(home_dir().as_deref().map(|h| h.join("Projects")).as_deref()));

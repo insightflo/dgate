@@ -41,10 +41,34 @@ impl UsageCli {
         }
     }
 
-    /// argv[0] 경로의 마지막 이름으로 판별(`bash -c`는 판별 불가 → `--usage-source` 명시).
+    /// argv[0] 경로의 마지막 이름으로 판별한다.
     pub fn detect(command0: &str) -> Option<Self> {
         let base = Path::new(command0).file_name()?.to_str()?;
         Self::parse(base)
+    }
+
+    /// 전체 argv에서 워커 CLI를 자동 판별한다.
+    /// 직접 실행(`pi ...`, `/path/to/devin ...`)뿐 아니라 `sh -c`/`bash -c`/`zsh -c`/
+    /// `cmd /C`로 감싼 래핑 명령 안의 선행 `VAR=val`·`exec`·`env`·`cd ... &&` 뒤 실제
+    /// 워커 바이너리까지 추출한다.
+    pub fn detect_command(argv: &[String]) -> Option<Self> {
+        let first = argv.first()?;
+        if let Some(cli) = Self::detect(first) {
+            return Some(cli);
+        }
+        let shell_base = Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim_end_matches(".exe").to_ascii_lowercase())?;
+        if !matches!(shell_base.as_str(), "sh" | "bash" | "zsh" | "dash" | "cmd") {
+            return None;
+        }
+        let script = argv
+            .iter()
+            .skip(1)
+            .position(|a| matches!(a.to_ascii_lowercase().as_str(), "-c" | "-lc" | "/c"))
+            .and_then(|idx| argv.get(idx + 2))?;
+        detect_cli_in_shell_script(script)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -54,6 +78,34 @@ impl UsageCli {
             UsageCli::Agy => "agy",
         }
     }
+}
+
+/// 셸 `-c` 문자열에서 실제 실행되는 워커 CLI(`pi`·`devin`·`agy`)를 보수적으로 추출한다.
+/// 파이프·체인(`&&`, `;`, `||`, `|`)으로 구분된 각 구문의 첫 명령 토큰을 검사한다.
+fn detect_cli_in_shell_script(script: &str) -> Option<UsageCli> {
+    for segment in script.split([';', '\n', '|']) {
+        for sub in segment.split("&&") {
+            let mut tokens = sub.split_whitespace();
+            while let Some(raw) = tokens.next() {
+                let tok = raw.trim_matches(|c| c == '"' || c == '\'');
+                if tok.is_empty() {
+                    continue;
+                }
+                // 앞의 `FOO=bar` 환경변수 대입·`exec`·`env`·`nohup` 건너뛰기
+                if matches!(tok, "exec" | "env" | "command" | "nohup" | "time") {
+                    continue;
+                }
+                if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+                    continue;
+                }
+                if let Some(cli) = UsageCli::detect(tok) {
+                    return Some(cli);
+                }
+                break; // 이 구문의 첫 실행 명령이 다른 도구면 다음 체인 구문으로
+            }
+        }
+    }
+    None
 }
 
 /// 합산된 사용량 1건 — 창 안 호출 수(`calls`)와 마지막 호출의 모델 id를 함께 둔다.
@@ -815,5 +867,21 @@ mod tests {
         assert!(to_record(&t, Some(&pricing)).cost_usd.is_none());
         t.reported_usd = Some(0.5);
         assert_eq!(to_record(&t, None).cost_status, "reported");
+    }
+
+    #[test]
+    fn detect_command_extracts_worker_from_shell_wrappers() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(UsageCli::detect_command(&s(&["/Users/u/.bun/bin/pi", "--print"])), Some(UsageCli::Pi));
+        assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "exec pi --print hi"])), Some(UsageCli::Pi));
+        assert_eq!(
+            UsageCli::detect_command(&s(&["bash", "-lc", "cd /tmp && FOO=1 /opt/bin/devin run"])),
+            Some(UsageCli::Devin)
+        );
+        assert_eq!(
+            UsageCli::detect_command(&s(&["cmd.exe", "/C", "agy --help"])),
+            Some(UsageCli::Agy)
+        );
+        assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "echo hi"])), None);
     }
 }

@@ -388,55 +388,16 @@ pub fn fetch_recent_log_for_project(
     project_id_filter: Option<&str>,
     limit: usize,
 ) -> Vec<RecentLogEntry> {
-    let sql = if project_id_filter.is_some() {
-        "SELECT created_at_ms, project_id, source, route, tool_name, ok, error_snippet
-         FROM decision_events
-         WHERE project_id = ?1
-         ORDER BY created_at_ms DESC, event_id DESC
-         LIMIT ?2"
-    } else {
-        "SELECT created_at_ms, project_id, source, route, tool_name, ok, error_snippet
-         FROM decision_events
-         ORDER BY created_at_ms DESC, event_id DESC
-         LIMIT ?1"
-    };
-    let mut stmt = match conn.prepare(sql) {
-        Ok(stmt) => stmt,
-        Err(_) => return Vec::new(),
-    };
-    type LogRow = (
-        i64,
-        Option<String>,
-        String,
-        String,
-        String,
-        i64,
-        Option<String>,
-    );
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<LogRow> {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<String>>(6)?,
-        ))
-    };
-    let collected: Vec<LogRow> = match project_id_filter {
-        Some(pid) => match stmt.query_map(rusqlite::params![pid, limit as i64], map_row) {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => return Vec::new(),
-        },
-        None => match stmt.query_map([limit as i64], map_row) {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => return Vec::new(),
-        },
-    };
+    let collected = dgate_core::telemetry::query_recent_decision_events(conn, project_id_filter, limit);
     let mut out = Vec::new();
-    for row in collected {
-        let (created_ms, project_id, source, route, tool_name, ok, error_snippet) = row;
+    for ev in collected {
+        let created_ms = ev.created_at_ms;
+        let project_id = ev.project_id;
+        let source = ev.source;
+        let route = ev.route;
+        let tool_name = ev.tool_name;
+        let ok: i64 = if ev.ok { 1 } else { 0 };
+        let error_snippet = ev.error_snippet;
         let source_role = event_source_role(&source, &route).to_string();
         // 리댁션은 절단 이전에 적용(레드시스템 계약) — 잘린 경계의 패턴 누락을 막는다.
         let mut message = format!(
@@ -1788,6 +1749,8 @@ pub fn demo_snapshot() -> DashboardSnapshot {
         estimated_usd: 0.61,
         known_usd: 3.89,
         unknown_events: 3,
+        wrap_events: 48,
+        wrap_unknown_events: 3,
         total_usd_display: None,
         tokens: CostTokensSummary {
             input: 412_000,
