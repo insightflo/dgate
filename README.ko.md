@@ -19,6 +19,7 @@
 
 <p>
   <a href="#라이브-관제-화면-실화면">라이브 관제</a> ·
+  <a href="#사용-전제조건-herdr--hc-필요-범위">전제조건</a> ·
   <a href="#30초-quick-start">Quick Start</a> ·
   <a href="#아키텍처">아키텍처</a> ·
   <a href="#0토큰-sublead-파이프라인--cli">0토큰 파이프라인 &amp; CLI</a> ·
@@ -118,27 +119,45 @@ npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가�
 
 ---
 
-## 30초 Quick Start
+## 사용 전제조건 (`herdr` / `hc` 필요 범위)
 
-요구 사항은 **Rust toolchain**(`cargo`) 하나입니다. *(Node.js 22.6+는 `npm run` 편의 스크립트 및 전역 래퍼 설치에만 사용 — 외부 npm 의존성 0개)*
+`dgate`는 **로컬 판정·관측 계층**과 **백그라운드 워커 세션 제어 계층**이 분리돼 있습니다. 도입 단계별 전제조건은 아래와 같습니다.
+
+| 구성 요소 | 필요 여부 | 활성화되는 기능 |
+| :--- | :--- | :--- |
+| **Rust toolchain (`cargo` stable)** + **`git`** | **필수** | 전체 바이너리(`dg` · `dgate` · `dgate-tui` · `dgate-gui`) 빌드, 격리 `git worktree` 및 SHA-256 체크포인트. |
+| **로컬 코딩 CLI (1종+)** (`claude` · `codex` · `devin` · `pi` · `gemini` · `agy` · `custom`) | **AI 실행 시 필수** | 실제 역할 슬롯(`lead` · `explore` · `coder` · `verifier` · `advisor`) 실행. 미설치 시에도 `--dry-run` · `dg route` · `dg stats` · `--demo`는 단독 실행 가능. |
+| **`herdr` (`hc` CLI / `herdr-app`)** | **풀 오케스트레이션·리드 콘솔 필수** | 백그라운드 병렬 워커 기동·제어(`hc run --bg -- dg wrap ...`), `dg pipeline run`, `dg send` · `dg reconcile` · `dg reap`, Sublead 클러스터 귀속, `dg serve` **리드 콘솔**(`hc read`/`hc send`/`hc put` 첨부·알림 배지). |
+| **Node.js 22.6+** | **선택** | `npm run` 편의 스크립트 및 `npm run install:global` 전역 래퍼 설치(외부 npm 의존성 0개). |
+| **`fswatch`** / **`GEMINI_DECISION_API_KEY`** | **선택** | `fswatch`는 `dg footprint` 실시간 감시 보강, API 키는 선택적 `shadow`/`on` 확률 보정용(기본 `DECISION_API=off`, 완전 무료 로컬 SQLite 통계). |
+
+> [!IMPORTANT]
+> **`herdr` (`hc`) 없이도 쓸 수 있나요?**  
+> - **단독 모니터링·라우팅·래핑은 `hc` 없이 100% 동작합니다**: `dg route` · `dg gate` · `dg wrap` · `dg stats` · `dg report` · `dg checkpoint` · `dg hook --guard` · `dgate-tui` · `dg serve`(OS `ps` 프로세스 감지, 로컬 git/워크트리, TODO 패널, 파일시스템 발자국)는 외부 런처 없이 단독 실행됩니다.  
+> - **자동 병렬 워커 배차와 웹 리드 콘솔에는 `hc` (`herdr`)가 필요합니다**: 백그라운드 워커 자동 스폰(`dg dispatch` 실기동 · `dg pipeline run`)과 대시보드에서 리드에게 직접 지시(`hc send`)하려면 `PATH`(또는 `HC_BIN`)에 `hc`가 설치돼 있어야 합니다. 현재 환경 충족 여부는 `npm run setup:check`로 즉시 확인할 수 있습니다.
+
+---
+
+## 30초 Quick Start
 
 ```bash
 git clone https://github.com/insightflo/dgate.git && cd dgate
 npm run build            # cargo build --release --workspace
 npm run install:global   # ~/.local/bin에 dg · dgate · dgate-tui · dgate-gui 전역 설치
+npm run setup:check      # Rust · 코딩 CLI · hc(herdr) · roster 읽기전용 진단
 dg serve --port 4747     # localhost SSE 웹 대시보드 시작 — 또는 dgate-tui / dgate-gui
 ```
 
 > [!TIP]
 > **무침습 3모듈 독립 도입**: 전면 도입 없이 필요한 모듈만 골라 쓸 수 있습니다:
-> 1. **모니터 단독** (`dgate-tui` · `dg serve` · `dgate-gui`, 레포 파일 수정 0건)
-> 2. **라우터 단독** (`dg route` · `dg suggest-session`, 로컬 SQLite 통계)
-> 3. **풀 오케스트레이터** (`dg dispatch` · `dg pipeline` · `dg merge-train`).
+> 1. **모니터 단독** (`dgate-tui` · `dg serve` · `dgate-gui`, 레포 파일 수정 0건, `hc` 없이 OS `ps`+SQLite 관측 가능)
+> 2. **라우터 단독** (`dg route` · `dg suggest-session`, 로컬 SQLite 통계, `hc` 불필요)
+> 3. **풀 오케스트레이터** (`dg dispatch` · `dg pipeline` · `dg merge-train` — `hc` + 코딩 CLI 필요).
 >
-> 레포 훅/계약 블록은 명시 동의 opt-in이며, 첫 환경 점검은 `npm run setup`(0토큰 위저드) 또는 `npm run setup:check`(읽기전용)로 끝납니다.
+> 레포 훅/계약 블록은 명시 동의 opt-in이며, 대화형 로스터 구성은 `npm run setup`(0토큰 위저드)으로 끝납니다.
 
 <details>
-<summary><b>단독 3줄 리허설 (외부 도구·API 키 없이 바로 실행)</b></summary>
+<summary><b>단독 3줄 리허설 (<code>hc</code>·외부 CLI·API 키 없이 바로 실행)</b></summary>
 
 ```bash
 ./target/release/dg route --task-kind explore_read                                  # sharp/split 라우팅 판정 (LLM 0턴)
@@ -148,7 +167,6 @@ dg serve --port 4747     # localhost SSE 웹 대시보드 시작 — 또는 dgat
 ```
 
 - **에이전트 스킬 연동**: [skills/dgate/SKILL.md](skills/dgate/SKILL.md)
-- **요구사항**: Rust stable(필수), 로컬 CLI 에이전트 1종+(`claude`/`codex`/`devin`/`pi`/`gemini`/`agy`/`custom`, 선택 — `--dry-run` 단독 가능), `hc`·`herdr-app`(선택 — 백그라운드 세션 제어·리드 콘솔), Node.js 22.6+(선택 — 전역 래퍼 설치).
 
 </details>
 
@@ -334,7 +352,7 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 ## 라이선스·크레딧
 
-- **라이선스** — [MIT License](LICENSE)
-- **TUI 원조** — 관제 TUI는 [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick)에서 출발해 Decision Gate·roster·읽기전용 격리 계약을 통합·일반화했습니다.
+- **라이선스** — [MIT License](LICENSE) (독립 구현된 Rust v2 코드베이스; 서드파티 Cargo 크레이트는 각 퍼미시브 라이선스 적용).
+- **시각 레이아웃 영감** — 초기 TUI 토폴로지 구도는 [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick)에서 시각적 영감을 받았으며, `dgate` v2의 모든 Rust 코드·Decision Gate·로스터·웹/GPUI 관제 화면은 독립적으로 구현했습니다.
 - **설계 영감** — [Tencent/LoopForge](https://github.com/Tencent/LoopForge)의 실행 가드레일·체크포인트·텔레메트리 패턴([docs/loopforge-references.md](docs/loopforge-references.md)).
 - **선택 동반 스킬** *(각 저장소 라이선스 적용)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)

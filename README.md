@@ -19,6 +19,7 @@
 
 <p>
   <a href="#live-control-surfaces">Live Control</a> ·
+  <a href="#prerequisites--what-requires-herdr-hc">Prerequisites</a> ·
   <a href="#30-second-quick-start">Quick Start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#zero-token-sublead-pipeline--cli">0-Token Pipeline &amp; CLI</a> ·
@@ -118,27 +119,45 @@ npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accel
 
 ---
 
-## 30-Second Quick Start
+## Prerequisites & What Requires `herdr` (`hc`)
 
-Only a **Rust toolchain** (`cargo`) is required to build every binary. *(Node.js 22.6+ is used solely for convenience `npm run` scripts and `install:global` — zero external npm dependencies.)*
+`dgate` separates **local decision/observation** from **background worker session control**. Check what you need for your adoption level:
+
+| Component | Status | What It Unlocks |
+| :--- | :--- | :--- |
+| **Rust toolchain (`cargo` stable)** + **`git`** | **Required** | Builds every binary (`dg` · `dgate` · `dgate-tui` · `dgate-gui`) and enables git worktrees & SHA-256 checkpoints. |
+| **Local Coding CLI (1+)** (`claude` · `codex` · `devin` · `pi` · `gemini` · `agy` · `custom`) | **Required for AI execution** | Actual worker roles (`lead` · `explore` · `coder` · `verifier` · `advisor`). Without any CLI, `--dry-run`, `dg route`, `dg stats`, and `--demo` still run standalone. |
+| **`herdr` (`hc` CLI / `herdr-app`)** | **Required for full orchestration & Lead Console** | Spawning/controlling background parallel workers (`hc run --bg -- dg wrap ...`), `dg pipeline run`, `dg send` / `dg reconcile` / `dg reap`, Sublead cluster tracking, and the interactive **Lead Console** (`hc read` / `hc send` / `hc put`) in `dg serve`. |
+| **Node.js 22.6+** | **Optional** | Convenience `npm run` scripts and `npm run install:global` wrapper installer (0 external npm packages). |
+| **`fswatch`** / **`GEMINI_DECISION_API_KEY`** | **Optional** | `fswatch` adds live filesystem watching to `dg footprint`; API key enables optional `shadow`/`on` probability calibration (default `DECISION_API=off`, 100% free local SQLite stats). |
+
+> [!IMPORTANT]
+> **Can I use `dgate` without `herdr` (`hc`)?**  
+> **Yes, for standalone monitoring, routing, and wrapping:** `dg route` · `dg gate` · `dg wrap` · `dg stats` · `dg report` · `dg checkpoint` · `dg hook --guard` · `dgate-tui` · `dg serve` (OS `ps` process detection, local git/worktrees, TODO panel, and filesystem footprint) all work with **zero `hc` dependency**.  
+> **No, for full automated multi-worker dispatch & live Lead steering:** launching parallel background workers (`dg dispatch` live / `dg pipeline run`) and steering leads from the web Lead Console require **`hc` (`herdr`)** on `PATH` (or via `HC_BIN`). Run `npm run setup:check` anytime to inspect which tools are detected.
+
+---
+
+## 30-Second Quick Start
 
 ```bash
 git clone https://github.com/insightflo/dgate.git && cd dgate
 npm run build            # cargo build --release --workspace
 npm run install:global   # installs dg · dgate · dgate-tui · dgate-gui into ~/.local/bin
+npm run setup:check      # read-only check of Rust, coding CLIs, hc (herdr), and roster
 dg serve --port 4747     # launch localhost SSE web dashboard — or run dgate-tui / dgate-gui
 ```
 
 > [!TIP]
 > **Non-invasive 3-module adoption**: Adopt only what you need without modifying repository files:
-> 1. **Monitor only** (`dgate-tui` · `dg serve` · `dgate-gui`, zero repo edits)
-> 2. **Router only** (`dg route` · `dg suggest-session`, pure local SQLite telemetry)
-> 3. **Full orchestrator** (`dg dispatch` · `dg pipeline` · `dg merge-train`).
+> 1. **Monitor only** (`dgate-tui` · `dg serve` · `dgate-gui`, zero repo edits, works without `hc` via OS `ps` + SQLite)
+> 2. **Router only** (`dg route` · `dg suggest-session`, pure local SQLite telemetry, no `hc` needed)
+> 3. **Full orchestrator** (`dg dispatch` · `dg pipeline` · `dg merge-train` — requires `hc` + coding CLIs).
 >
-> Repo hooks and contract blocks are explicit opt-in; run `npm run setup` (0-token wizard) or `npm run setup:check` (read-only) to inspect your environment first.
+> Repo hooks and contract blocks are explicit opt-in; run `npm run setup` (0-token wizard) to configure your roster interactively.
 
 <details>
-<summary><b>Standalone 3-Line Rehearsal (No External Tools or API Keys)</b></summary>
+<summary><b>Standalone 3-Line Rehearsal (No <code>hc</code>, External CLIs, or API Keys)</b></summary>
 
 ```bash
 ./target/release/dg route --task-kind explore_read                                  # sharp/split decision (0 LLM turns)
@@ -148,7 +167,6 @@ dg serve --port 4747     # launch localhost SSE web dashboard — or run dgate-t
 ```
 
 - **Agent Skill Integration**: [skills/dgate/SKILL.md](skills/dgate/SKILL.md)
-- **Requirements**: Rust stable (required), any local CLI agent (`claude` / `codex` / `devin` / `pi` / `gemini` / `agy` / `custom`, optional — `--dry-run` works standalone), `hc` / `herdr-app` (optional for background session control & live console), Node.js 22.6+ (optional for wrapper installer).
 
 </details>
 
@@ -334,7 +352,7 @@ Run all **531 tests** in one command with `npm test`.
 
 ## License & Credits
 
-- **License** — [MIT License](LICENSE)
-- **TUI Heritage** — Originated from [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick), generalized with Decision Gate, hot-swappable rosters, and fail-closed isolation contracts.
+- **License** — [MIT License](LICENSE) (independent Rust v2 codebase; third-party Cargo crates retain their respective permissive licenses).
+- **Visual Layout Inspiration** — Early TUI topology concepts were visually inspired by [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick); all `dgate` v2 Rust code, Decision Gate logic, rosters, and web/GPUI dashboards are independently implemented.
 - **Guardrail Inspiration** — Execution guardrails, checkpoints, and telemetry patterns inspired by [Tencent/LoopForge](https://github.com/Tencent/LoopForge) (analysis: [docs/loopforge-references.md](docs/loopforge-references.md)).
 - **Optional Companion Skills** *(under their respective licenses)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)
