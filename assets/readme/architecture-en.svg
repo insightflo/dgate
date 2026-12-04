@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="530" viewBox="0 0 1200 530" role="img" aria-labelledby="title desc">
+  <title id="title">dgate Pre-Lead Decision Gate and 5-Layer Architecture</title>
+  <desc id="desc">Diagram showing Layer 0 EWMA Beta Decision Gate splitting sharp readonly tasks at zero lead turns and split write tasks through Lead, Swarm/Pipeline, Independent Verifier, On-Demand Advisor, and Serial Merge Train.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.9" fill="#94a3b8" fill-opacity="0.14"/>
+    </pattern>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fb7185"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="530" rx="22" fill="#090c12"/>
+  <rect width="1200" height="530" rx="22" fill="url(#grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="528.5" rx="21.5" fill="none" stroke="#263248" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(44, 42)">
+    <circle cx="6" cy="-5" r="5" fill="#2dd4bf"/>
+    <text x="20" y="1" fill="#e8eef8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="20" font-weight="800" letter-spacing="0.4">ARCHITECTURE · PRE-LEAD GATE + 5 LAYERS</text>
+  </g>
+  <text x="1156" y="43" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600">SQLite WAL SSOT · 0 npm deps</text>
+  <line x1="44" y1="62" x2="1156" y2="62" stroke="#1e293b" stroke-width="1.2"/>
+
+  <!-- Layer 0: Decision Gate -->
+  <g transform="translate(44, 152)">
+    <rect width="218" height="196" rx="16" fill="#111724" stroke="#f59e0b" stroke-width="2"/>
+    <rect x="14" y="16" width="190" height="28" rx="7" fill="#f59e0b" fill-opacity="0.14"/>
+    <text x="109" y="35" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">LAYER 0 · 0 LLM TURNS</text>
+    <text x="109" y="78" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="24" font-weight="800">Decision Gate</text>
+    <text x="109" y="108" text-anchor="middle" fill="#a9b8cf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="600">dg route / dispatch</text>
+    <!-- Probability Gauge -->
+    <rect x="18" y="128" width="182" height="16" rx="8" fill="#1e293b"/>
+    <rect x="18" y="128" width="142" height="16" rx="8" fill="#2dd4bf"/>
+    <line x1="145" y1="122" x2="145" y2="150" stroke="#f59e0b" stroke-width="2.5"/>
+    <text x="109" y="176" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">EWMA Beta · θ = 0.70</text>
+  </g>
+
+  <!-- Top Branch: SHARP (0 lead turns) -->
+  <path d="M 262 204 C 330 204, 344 132, 434 132" fill="none" stroke="#2dd4bf" stroke-width="2.8" marker-end="url(#arr-teal)"/>
+  <rect x="256" y="88" width="166" height="28" rx="14" fill="#090c12" stroke="#2dd4bf" stroke-opacity="0.65"/>
+  <text x="339" y="107" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">sharp · p ≥ 0.70</text>
+
+  <g transform="translate(442, 86)">
+    <rect width="414" height="92" rx="14" fill="#0f2326" stroke="#2dd4bf" stroke-width="1.8"/>
+    <rect x="16" y="16" width="130" height="26" rx="7" fill="#2dd4bf" fill-opacity="0.18"/>
+    <text x="81" y="34" text-anchor="middle" fill="#5eead4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">0 LEAD TURNS</text>
+    <text x="160" y="37" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="22" font-weight="800">Readonly Explore</text>
+    <text x="18" y="72" fill="#99f6e4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="17" font-weight="500">Direct fast lane · file:line context map</text>
+  </g>
+
+  <!-- Main Branch: SPLIT (generous gap 262..374 = 112px) -->
+  <path d="M 262 286 L 366 286" fill="none" stroke="#f59e0b" stroke-width="2.8" marker-end="url(#arr-amber)"/>
+  <text x="314" y="272" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="800">split</text>
+  <text x="314" y="310" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="14" font-weight="600">write / 2× fail</text>
+
+  <!-- Layer 1: Lead -->
+  <g transform="translate(374, 224)">
+    <rect width="138" height="122" rx="14" fill="#151829" stroke="#c084fc" stroke-width="1.8"/>
+    <text x="69" y="32" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">LAYER 1</text>
+    <text x="69" y="68" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="22" font-weight="800">Lead</text>
+    <text x="69" y="100" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">Plan &amp; Briefs</text>
+  </g>
+
+  <path d="M 512 285 L 538 285" fill="none" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arr-cyan)"/>
+
+  <!-- Layer 2: Swarm / Pipeline -->
+  <g transform="translate(546, 224)">
+    <rect width="174" height="122" rx="14" fill="#101c2b" stroke="#38bdf8" stroke-width="1.8"/>
+    <text x="87" y="32" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">LAYER 2</text>
+    <text x="87" y="68" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="20.5" font-weight="800">Swarm / Pipeline</text>
+    <text x="87" y="100" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">Isolated worktrees</text>
+  </g>
+
+  <path d="M 720 285 L 746 285" fill="none" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arr-cyan)"/>
+
+  <!-- Layer 3: Independent Verifier -->
+  <g transform="translate(754, 224)">
+    <rect width="162" height="122" rx="14" fill="#1e1a14" stroke="#facc15" stroke-width="1.8"/>
+    <text x="81" y="32" text-anchor="middle" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">LAYER 3</text>
+    <text x="81" y="68" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="21.5" font-weight="800">Verifier</text>
+    <text x="81" y="100" text-anchor="middle" fill="#fde68a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">Cross-model · RO</text>
+  </g>
+
+  <!-- Rework Loop (Verifier -> Swarm) -->
+  <path d="M 835 346 L 835 392 L 633 392 L 633 354" fill="none" stroke="#fb7185" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arr-rose)"/>
+  <rect x="642" y="378" width="184" height="26" rx="13" fill="#090c12" stroke="#fb7185" stroke-opacity="0.55"/>
+  <text x="734" y="396" text-anchor="middle" fill="#fda4af" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="14.5" font-weight="700">rework / fail (backprop)</text>
+
+  <!-- Verifier -> Merge Train -->
+  <path d="M 916 285 L 970 285" fill="none" stroke="#2dd4bf" stroke-width="2.6" marker-end="url(#arr-teal)"/>
+  <text x="943" y="274" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="800">PASS</text>
+
+  <!-- Layer 4: On-Demand Advisor (top right) -->
+  <g transform="translate(978, 86)">
+    <rect width="178" height="104" rx="14" fill="#181529" stroke="#c084fc" stroke-width="1.6" stroke-dasharray="6 4"/>
+    <text x="89" y="30" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">LAYER 4</text>
+    <text x="89" y="62" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="21" font-weight="800">Advisor</text>
+    <text x="89" y="90" text-anchor="middle" fill="#d8b4fe" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">G1 · G2 · G3</text>
+  </g>
+  <path d="M 1067 190 L 1067 216" fill="none" stroke="#c084fc" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-violet)"/>
+
+  <!-- Serial Merge Train -->
+  <g transform="translate(978, 224)">
+    <rect width="178" height="122" rx="14" fill="#0f2326" stroke="#2dd4bf" stroke-width="2"/>
+    <text x="89" y="32" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">READY_PR</text>
+    <text x="89" y="68" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="21.5" font-weight="800">Merge Train</text>
+    <text x="89" y="100" text-anchor="middle" fill="#99f6e4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="600">Serial CI merge</text>
+  </g>
+
+  <!-- Persistent Telemetry & Guard Bus -->
+  <g transform="translate(44, 434)">
+    <rect width="1112" height="62" rx="12" fill="#111724" stroke="#263248" stroke-width="1.4"/>
+    <circle cx="24" cy="31" r="5" fill="#2dd4bf"/>
+    <text x="38" y="36" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">SQLite DDL v2 SSOT (decision.db)</text>
+    <line x1="372" y1="14" x2="372" y2="48" stroke="#263248" stroke-width="1.2"/>
+    <circle cx="394" cy="31" r="5" fill="#fb7185"/>
+    <text x="408" y="36" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">Fail-Closed Guard (dg hook --guard)</text>
+    <line x1="756" y1="14" x2="756" y2="48" stroke="#263248" stroke-width="1.2"/>
+    <circle cx="778" cy="31" r="5" fill="#f59e0b"/>
+    <text x="792" y="36" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">Watchdog &amp; SHA-256 Checkpoints</text>
+  </g>
+</svg>

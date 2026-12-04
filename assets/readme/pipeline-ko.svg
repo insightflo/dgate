@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="title desc">
+  <title id="title">dgate 0토큰 Sublead 파이프라인 상태머신</title>
+  <desc id="desc">상주 LLM 없이 explore, coder, verifier, rework/G3 전이를 결정적으로 구동하고, exit 0이면 READY_PR과 직렬 머지 트레인으로, exit 3이면 단발 에스컬레이션으로 분기하는 파이프라인 흐름도.</desc>
+  <defs>
+    <pattern id="pgrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.9" fill="#94a3b8" fill-opacity="0.14"/>
+    </pattern>
+    <marker id="pa-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="pa-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="pa-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="390" rx="22" fill="#090c12"/>
+  <rect width="1200" height="390" rx="22" fill="url(#pgrid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="388.5" rx="21.5" fill="none" stroke="#263248" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(44, 42)">
+    <circle cx="6" cy="-5" r="5" fill="#38bdf8"/>
+    <text x="20" y="1" fill="#e8eef8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="20" font-weight="800" letter-spacing="0.4">0토큰 SUBLEAD 파이프라인 · dg pipeline run</text>
+  </g>
+  <text x="1156" y="43" text-anchor="end" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="16" font-weight="700">기계적 상태 전이 토큰 ~70% 절감</text>
+  <line x1="44" y1="62" x2="1156" y2="62" stroke="#1e293b" stroke-width="1.2"/>
+
+  <!-- Step 0: 1-shot Scout & Brief -->
+  <g transform="translate(44, 114)">
+    <rect width="170" height="122" rx="14" fill="#151829" stroke="#c084fc" stroke-width="1.8"/>
+    <text x="85" y="30" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">단발 LLM</text>
+    <text x="85" y="68" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="20" font-weight="800">스카우팅·브리프</text>
+    <text x="85" y="100" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="16" font-weight="500">범위·앵커 확정</text>
+  </g>
+
+  <path d="M 214 175 L 246 175" fill="none" stroke="#38bdf8" stroke-width="2.6" marker-end="url(#pa-cyan)"/>
+
+  <!-- 0-Token State Machine Box -->
+  <g transform="translate(254, 86)">
+    <rect width="670" height="168" rx="16" fill="#0d1522" stroke="#38bdf8" stroke-width="2"/>
+    <text x="22" y="31" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700">0토큰 결정적 상태머신 · .herdr/pipelines/&lt;run_id&gt;.json</text>
+
+    <!-- 4 internal stages -->
+    <g transform="translate(20, 52)">
+      <rect width="134" height="94" rx="12" fill="#111b2b" stroke="#2dd4bf" stroke-width="1.6"/>
+      <text x="67" y="42" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18.5" font-weight="800">explore</text>
+      <text x="67" y="72" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">읽기전용 맵</text>
+    </g>
+    <path d="M 154 99 L 178 99" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#pa-cyan)"/>
+
+    <g transform="translate(184, 52)">
+      <rect width="142" height="94" rx="12" fill="#111b2b" stroke="#38bdf8" stroke-width="1.6"/>
+      <text x="71" y="42" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18.5" font-weight="800">coder</text>
+      <text x="71" y="72" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">격리 워크트리</text>
+    </g>
+    <path d="M 326 99 L 350 99" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#pa-cyan)"/>
+
+    <g transform="translate(356, 52)">
+      <rect width="140" height="94" rx="12" fill="#1d1a14" stroke="#facc15" stroke-width="1.6"/>
+      <text x="70" y="42" text-anchor="middle" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18.5" font-weight="800">verifier</text>
+      <text x="70" y="72" text-anchor="middle" fill="#fde68a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">이종 교차검증</text>
+    </g>
+    <path d="M 496 99 L 516 99" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#pa-cyan)"/>
+
+    <g transform="translate(522, 52)">
+      <rect width="128" height="94" rx="12" fill="#1b1523" stroke="#c084fc" stroke-width="1.6"/>
+      <text x="64" y="42" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="800">rework / G3</text>
+      <text x="64" y="72" text-anchor="middle" fill="#d8b4fe" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15" font-weight="500">역전파·재시도</text>
+    </g>
+  </g>
+
+  <!-- Exit 0 -> READY_PR -->
+  <path d="M 924 175 L 986 175" fill="none" stroke="#2dd4bf" stroke-width="2.8" marker-end="url(#pa-teal)"/>
+  <text x="955" y="160" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="800">exit 0</text>
+
+  <g transform="translate(994, 114)">
+    <rect width="162" height="122" rx="14" fill="#0f2326" stroke="#2dd4bf" stroke-width="2"/>
+    <text x="81" y="54" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="800">READY_PR</text>
+    <text x="81" y="90" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="16" font-weight="600">직렬 머지 트레인</text>
+  </g>
+
+  <!-- Exit 3 Escalation Loop -->
+  <path d="M 740 254 L 740 326 L 680 326" fill="none" stroke="#f59e0b" stroke-width="2.4" marker-end="url(#pa-amber)"/>
+  <text x="756" y="294" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="700">exit 3 · 재작업 소진 / human / 충돌</text>
+
+  <g transform="translate(340, 290)">
+    <rect width="332" height="72" rx="12" fill="#1e1810" stroke="#f59e0b" stroke-width="1.8"/>
+    <text x="166" y="30" text-anchor="middle" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="18.5" font-weight="800">단발 Sublead 에스컬레이션</text>
+    <text x="166" y="56" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif" font-size="15.5" font-weight="500">1~2턴만 개입 · 해결 후 파이프라인 재개</text>
+  </g>
+
+  <path d="M 340 326 L 296 326 L 296 262" fill="none" stroke="#f59e0b" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#pa-amber)"/>
+</svg>

@@ -24,3 +24,7 @@ HANDOFF-NEON.md
 *.db
 *.db-wal
 *.db-shm
+
+# Local skill scratch archives (raw banner explorations)
+.skill-archive/
+
