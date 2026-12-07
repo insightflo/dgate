@@ -1387,9 +1387,10 @@ fn collect_wake_observations(
         let (done, total, source_name, open_samples) = parse_tasks_counts(tasks_val);
 
         // 이 저장소에 속한 살아 있는 hc 리드 후보(경로 일치 우선, 그다음 repo_tag 일치).
+        // 이 저장소에 속한 살아 있는 hc 리드 후보(경로 일치 우선, error 상태 제외).
         let mut matched_leads: Vec<(&LiveWorkerInfo, bool)> = Vec::new();
         for (idx, &l) in leads.iter().enumerate() {
-            if !is_hc_lead_addr(&l.address) {
+            if !is_hc_lead_addr(&l.address) || matches!(l.status.as_deref(), Some("error")) {
                 continue;
             }
             let root_match = lead_roots[idx].as_deref() == Some(repo_key.as_str());
@@ -1398,31 +1399,24 @@ fn collect_wake_observations(
                 matched_leads.push((l, root_match));
             }
         }
-        matched_leads.sort_by_key(|(_, exact)| if *exact { 0 } else { 1 });
+        let lead_is_active =
+            |l: &LiveWorkerInfo| !matches!(l.status.as_deref(), Some("done" | "idle" | "error"));
+        // 경로 일치 우선, 같은 경로면 현재 단독 작업 중인 리드(active)를 우선 타깃으로 삼는다.
+        matched_leads.sort_by_key(|(l, exact)| (if *exact { 0 } else { 1 }, if lead_is_active(l) { 0 } else { 1 }));
 
-        let any_lead_exists = !matched_leads.is_empty();
         let lead_addrs: HashSet<&str> = matched_leads
             .iter()
             .map(|(l, _)| l.address.as_str())
             .collect();
 
-        let idle_lead = matched_leads.iter().find_map(|(l, _)| {
-            if matches!(l.status.as_deref(), Some("done" | "idle")) {
-                Some(LeadCandidate {
-                    address: l.address.clone(),
-                    cli: l.cli.clone(),
-                    active: false,
-                })
-            } else {
-                None
-            }
+        let live_lead = matched_leads.first().map(|(l, _)| LeadCandidate {
+            address: l.address.clone(),
+            cli: l.cli.clone(),
+            active: lead_is_active(l),
         });
 
-        let mut active_agents = matched_leads
-            .iter()
-            .filter(|(l, _)| !matches!(l.status.as_deref(), Some("done" | "idle" | "error")))
-            .count();
-
+        // 하위 에이전트(리드 본인 제외)만 실행 중으로 센다 — 리드 혼자 작업 중(sub=0)인 상태를 감지하기 위함.
+        let mut active_sub_agents = 0usize;
         for (idx, w) in all_workers.iter().enumerate() {
             if w.slot == LiveWorkerSlot::Lead {
                 continue;
@@ -1439,7 +1433,7 @@ fn collect_wake_observations(
                         .is_some_and(|top| lead_addrs.contains(top.as_str()))
             });
             if same_root || same_tag || owned_by_lead {
-                active_agents += 1;
+                active_sub_agents += 1;
             }
         }
 
@@ -1450,9 +1444,8 @@ fn collect_wake_observations(
             done,
             total,
             open_samples,
-            active_agents,
-            idle_lead,
-            any_lead_exists,
+            active_sub_agents,
+            live_lead,
         });
     }
     out
@@ -1482,15 +1475,17 @@ fn dispatch_wake_async(
             &pending.repo_key,
             &pending.lead_address,
             pending.mode,
+            pending.reason,
             ok,
             err_msg.clone(),
             now_ms(),
         );
         if ok {
             println!(
-                "[dg serve] auto-wake {} → {} (remaining {}, attempt {}/{})",
+                "[dg serve] auto-wake {} → {} (reason={}, remaining {}, attempt {}/{})",
                 pending.repo_name,
                 pending.lead_address,
+                pending.reason,
                 pending.remaining,
                 pending.attempt,
                 pending.max_consecutive
@@ -1645,6 +1640,7 @@ fn handle_wake_now(
             &pending.repo_key,
             &pending.lead_address,
             "manual",
+            pending.reason,
             false,
             Some("대상 리드가 현재 활성 리드 목록에 없습니다.".to_string()),
             now_ms(),
@@ -1666,6 +1662,7 @@ fn handle_wake_now(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
+                pending.reason,
                 true,
                 None,
                 now_ms(),
@@ -1677,6 +1674,7 @@ fn handle_wake_now(
                 json!({
                     "ok": true,
                     "addr": pending.lead_address,
+                    "reason": pending.reason,
                     "remaining": pending.remaining,
                     "result": out.trim(),
                 })
@@ -1689,6 +1687,7 @@ fn handle_wake_now(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
+                pending.reason,
                 false,
                 Some(err.clone()),
                 now_ms(),
@@ -1706,6 +1705,7 @@ fn handle_wake_now(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
+                pending.reason,
                 false,
                 Some(err.clone()),
                 now_ms(),
@@ -1722,6 +1722,7 @@ fn handle_wake_now(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
+                pending.reason,
                 false,
                 Some(e.clone()),
                 now_ms(),

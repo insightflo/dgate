@@ -92,7 +92,7 @@ dgate-tui                                        # Native ratatui TUI (current r
 dgate-tui --demo                                 # Render built-in demo snapshot (no DB or hc needed)
 dgate-tui --snapshot                             # Print static frame to stdout and exit
 dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (Dark Topology & Light Factory)
-dg serve --port 4747 --auto-wake                 # Auto-wake live idle Leads when TODOs remain and no agents are running (60s grace, 5m cooldown, 3x cap)
+dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run and Lead is idle (TODO≥1) or working solo (TODO≥2)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
@@ -346,10 +346,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **541 tests** | `cargo test --workspace` |
+| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **542 tests** | `cargo test --workspace` |
 | **Global Installer Contract** (wrappers · idempotency · win32) | **10 tests** | `node --test tests/install-global.test.ts` |
 
-Run all **551 tests** in one command with `npm test`.
+Run all **552 tests** in one command with `npm test`.
 
 ---
 

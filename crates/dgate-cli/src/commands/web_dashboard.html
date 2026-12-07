@@ -3264,28 +3264,42 @@
     const fb = wakeFeedback.get(b.path);
     if (remaining === 0 && !enabled && wakeCount === 0 && !fb) return '';
     const state = w ? String(w.state || 'no_lead') : 'no_lead';
+    const reason = w && w.trigger_reason ? String(w.trigger_reason) : '';
     const leadAddr = w && w.lead_address ? String(w.lead_address) : '';
-    const activeAgents = w ? num(w.active_agents) : 0;
+    const activeSub = w ? num(w.active_sub_agents ?? w.active_agents) : 0;
     const busy = wakeBusyPaths.has(b.path) || state === 'waking';
     let pillText = '리드 대기';
     let pillCls = '';
     if (busy) { pillText = '리드 깨우는 중…'; pillCls = 'warn'; }
-    else if (state === 'working') { pillText = `에이전트 실행 중 (${activeAgents})`; pillCls = 'ok'; }
-    else if (state === 'grace') { pillText = `유휴 · ${num(w.grace_remaining_secs)}s 후 자동 깨움`; pillCls = 'warn'; }
+    else if (state === 'working') { pillText = `하위 에이전트 실행 중 (${activeSub})`; pillCls = 'ok'; }
+    else if (state === 'lead_working') { pillText = '리드 단독 진행 중 (잔여 1건)'; pillCls = 'ok'; }
+    else if (state === 'grace') {
+      pillText = reason === 'lead_solo'
+        ? `리드 단독 작업 · ${num(w.grace_remaining_secs)}s 후 병렬 배차 깨움`
+        : `리드 유휴 · ${num(w.grace_remaining_secs)}s 후 자동 깨움`;
+      pillCls = 'warn';
+    }
     else if (state === 'cooldown') { pillText = `깨움 완료 · 쿨다운 ${num(w.cooldown_remaining_secs)}s`; pillCls = 'ok'; }
     else if (state === 'capped') { pillText = `연속 ${num(w.consecutive_wakes)}/${num(w.max_consecutive)}회 한도 정지`; pillCls = 'err'; }
     else if (state === 'no_lead') { pillText = '살아 있는 리드 없음 (자동 기동 안 함)'; pillCls = 'warn'; }
-    else if (state === 'paused') { pillText = `유휴 · 남은 TODO ${remaining}건 (자동 OFF)`; pillCls = 'warn'; }
+    else if (state === 'paused') {
+      pillText = reason === 'lead_solo'
+        ? `리드 단독 작업 · 병렬 가능 ${remaining}건 (자동 OFF)`
+        : `리드 유휴 · 남은 TODO ${remaining}건 (자동 OFF)`;
+      pillCls = 'warn';
+    }
     else if (state === 'complete') { pillText = '미완료 TODO 없음'; pillCls = 'ok'; }
-    const canWakeNow = !!leadAddr && activeAgents === 0 && remaining > 0 && !busy;
+    const canWakeNow = !!leadAddr && activeSub === 0 && remaining > 0 && !busy;
     const wakeTitle = !leadAddr
-      ? '살아 있는 유휴 리드 세션(hc)이 없습니다'
-      : activeAgents > 0
-        ? '실행 중인 에이전트가 있어 대기 중입니다'
+      ? '살아 있는 리드 세션(hc)이 없습니다'
+      : activeSub > 0
+        ? '실행 중인 하위 에이전트가 있어 대기 중입니다'
         : remaining === 0
           ? '미완료 TODO 항목이 없습니다'
-          : `${leadAddr} 리드 터미널에 남은 TODO 깨우기 전송`;
-    const alertCls = remaining > 0 && activeAgents === 0 && !busy ? ' alert' : '';
+          : reason === 'lead_solo'
+            ? `${leadAddr} 리드 터미널에 병렬 배차 깨우기 전송`
+            : `${leadAddr} 리드 터미널에 남은 TODO 깨우기 전송`;
+    const alertCls = (state === 'paused' || state === 'grace' || state === 'capped' || (state === 'no_lead' && remaining > 0)) && !busy ? ' alert' : '';
     let noteHtml = '';
     if (fb && fb.text) {
       noteHtml = `<div class="wake-note${fb.err ? ' err' : ''}">${esc(fb.text)}</div>`;
@@ -3293,11 +3307,12 @@
       noteHtml = `<div class="wake-note err">최근 실패: ${esc(w.last_wake_error)}</div>`;
     } else if (w && w.last_wake_at) {
       const m = w.last_wake_mode === 'auto' ? '자동' : '수동';
-      noteHtml = `<div class="wake-note">최근 깨움 ${esc(w.last_wake_at)} → ${esc(w.last_wake_addr || '')} (${m} · 누적 ${wakeCount}회)</div>`;
+      const r = w.last_wake_reason === 'lead_solo' ? '병렬 배차' : '유휴 깨움';
+      noteHtml = `<div class="wake-note">최근 ${r} ${esc(w.last_wake_at)} → ${esc(w.last_wake_addr || '')} (${m} · 누적 ${wakeCount}회)</div>`;
     }
     return `<div class="wake-row${alertCls}">
       <span class="wake-pill ${pillCls}">${esc(pillText)}</span>
-      <button class="task-btn wake-btn${enabled ? ' on' : ''}" type="button" data-task-act="wake-toggle" data-path="${esc(b.path)}"${busy ? ' disabled' : ''} title="TODO 잔여 + 실행 중 에이전트 0일 때 유휴 리드 자동 깨우기">자동 깨우기 ${enabled ? 'ON' : 'OFF'}</button>
+      <button class="task-btn wake-btn${enabled ? ' on' : ''}" type="button" data-task-act="wake-toggle" data-path="${esc(b.path)}"${busy ? ' disabled' : ''} title="하위 에이전트가 0개일 때 리드 유휴(TODO≥1) 또는 리드 단독 작업(TODO≥2) 상태를 자동 깨움">자동 깨우기 ${enabled ? 'ON' : 'OFF'}</button>
       <button class="task-btn wake-btn primary" type="button" data-task-act="wake-now" data-path="${esc(b.path)}"${canWakeNow ? '' : ' disabled'} title="${esc(wakeTitle)}">리드 깨우기</button>
       ${noteHtml}
     </div>`;

@@ -92,7 +92,7 @@ dgate-tui                                        # 네이티브 ratatui TUI (현
 dgate-tui --demo                                 # 내장 데모 스냅숏 렌더 (DB·hc 불필요)
 dgate-tui --snapshot                             # 현재 상태 정적 프레임 stdout 출력
 dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보드 (Dark 토폴로지 · Light 팩토리)
-dg serve --port 4747 --auto-wake                 # 미완료 TODO가 남고 실행 중 에이전트가 없으면 살아 있는 유휴 리드 자동 깨우기 (60초 유예·5분 쿨다운·최대 3회)
+dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 리드 유휴(TODO≥1) 또는 리드 단독 작업(TODO≥2) 상태 자동 깨우기
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
@@ -346,10 +346,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **541건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **542건** | `cargo test --workspace` |
 | **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
 
-`npm test`로 **551건** 전수를 한 번에 실행합니다.
+`npm test`로 **552건** 전수를 한 번에 실행합니다.
 
 ---
 

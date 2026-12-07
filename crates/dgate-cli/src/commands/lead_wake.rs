@@ -1,11 +1,15 @@
-//! TODO 잔여 + 실행 중 에이전트 없음 감지 시 살아 있는 유휴 리드를 깨우는 상태머신(`dg serve`).
+//! TODO 잔여 + 하위 에이전트 미실행 감지 시 살아 있는 리드를 깨우는 상태머신(`dg serve`).
 //!
-//! 설계 원칙:
-//! - **기본 OFF(안전 우선)**: `--auto-wake` 또는 웹 UI 저장소별 토글로 켠 저장소만 자동 깨움.
-//! - **살아 있는 유휴 `hc` 리드 전용**: 새 세션을 임의로 기동하지 않는다(중복 세션·과금 방지).
+//! 발동 의도 — **리드 혼자 살아 있고 하위 에이전트(워커)가 0개인 두 가지 정체 상태를 방지**:
+//! 1. **리드 유휴 (`lead_idle`)**: 미완료 TODO ≥ 1건 + 하위 에이전트 0개 + 리드도 `done`/`idle` 유휴.
+//! 2. **리드 단독 작업 (`lead_solo`)**: 미완료 TODO ≥ 2건(병렬 수행 가능) + 하위 에이전트 0개 + 리드 혼자 작업 중.
+//!
+//! 안전 원칙:
+//! - **기본 OFF**: `--auto-wake` 또는 웹 UI 저장소별 토글로 켠 저장소만 자동 발송.
+//! - **살아 있는 `hc` 리드 전용**: 리드 세션 자체가 없으면 새 세션을 임의로 기동하지 않는다.
 //! - **폭주 차단 3중 가드**: 유예 시간(`idle_grace_secs`, 기본 60s) + 쿨다운(`cooldown_secs`, 기본 300s)
-//!   + 연속 깨우기 상한(`max_consecutive`, 기본 3회 — 진전이나 에이전트 기동 시 자동 리셋).
-//! - **인플라이트 잠금**: `hc send`가 초안 대기로 길어져도 중복 전송을 막고 폴러 스레드를 막지 않는다.
+//!   + 연속 깨우기 상한(`max_consecutive`, 기본 3회 — 하위 워커 기동이나 TODO 진전 시 자동 리셋).
+//! - **인플라이트 잠금**: `hc send` 전송 중 중복 발송을 막고 SSE 폴러를 차단하지 않는다.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -20,11 +24,11 @@ pub const DEFAULT_MAX_CONSECUTIVE: u32 = 3;
 pub struct WakeConfig {
     /// `--auto-wake` 지정 시 모든 관측 저장소에 기본 ON, 미지정 시 기본 OFF.
     pub default_enabled: bool,
-    /// TODO 잔여 + 실행 중 에이전트 0 상태가 이 시간(초) 이상 유지돼야 자동 깨움.
+    /// 조건 충족 상태가 이 시간(초) 이상 유지돼야 자동 깨움(워커 스폰 전 초기 탐색 오탐 방지).
     pub idle_grace_secs: u64,
     /// 같은 저장소 연속 자동 깨움 사이 최소 간격(초).
     pub cooldown_secs: u64,
-    /// TODO 진전 없이 허용하는 최대 연속 자동 깨움 횟수(초과 시 안전 정지).
+    /// 하위 워커 기동·TODO 진전 없이 허용하는 최대 연속 자동 깨움 횟수(초과 시 안전 정지).
     pub max_consecutive: u32,
 }
 
@@ -43,6 +47,7 @@ impl Default for WakeConfig {
 pub struct LeadCandidate {
     pub address: String,
     pub cli: String,
+    /// true면 리드가 현재 작업 중(`working` 등), false면 유휴(`done`/`idle`).
     pub active: bool,
 }
 
@@ -56,17 +61,33 @@ pub struct RepoWakeObservation {
     pub total: usize,
     /// 미완료 TODO 상위 5건 제목.
     pub open_samples: Vec<String>,
-    /// 이 저장소(또는 이 저장소 리드 산하)에서 현재 실행 중인 에이전트 수(리드·워커·검증·자문·서브리드).
-    pub active_agents: usize,
-    /// 깨울 수 있는 살아 있는 유휴 `hc` 리드(비활성 + `pid:` 아님).
-    pub idle_lead: Option<LeadCandidate>,
-    /// 살아 있는 `hc` 리드 존재 여부(작업 중 포함).
-    pub any_lead_exists: bool,
+    /// 이 저장소(또는 이 저장소 리드 산하)에서 현재 실행 중인 **하위 에이전트** 수(리드 본인은 제외).
+    pub active_sub_agents: usize,
+    /// 깨울 수 있는 살아 있는 `hc` 리드(`done`/`idle` 또는 단독 작업 중인 `working`, `pid:` 제외).
+    pub live_lead: Option<LeadCandidate>,
 }
 
 impl RepoWakeObservation {
     pub fn remaining(&self) -> usize {
         self.total.saturating_sub(self.done)
+    }
+
+    /// 현재 관측 상태가 자동 깨우기 대상이면 사유(`"lead_idle"` 또는 `"lead_solo"`)를 반환한다.
+    pub fn auto_wake_reason(&self) -> Option<&'static str> {
+        let remaining = self.remaining();
+        if remaining == 0 || self.active_sub_agents > 0 {
+            return None;
+        }
+        let lead = self.live_lead.as_ref()?;
+        if !lead.active {
+            // 리드마저 쉬고 있고 하위 에이전트도 0개 + 미완료 TODO >= 1건
+            Some("lead_idle")
+        } else if remaining >= 2 {
+            // 리드 혼자 작업 중이고 하위 에이전트 0개 + 병렬 수행 가능한 TODO >= 2건
+            Some("lead_solo")
+        } else {
+            None
+        }
     }
 }
 
@@ -78,6 +99,8 @@ pub struct PendingWake {
     pub message: String,
     pub remaining: usize,
     pub mode: &'static str,
+    /// `"lead_idle"` | `"lead_solo"`
+    pub reason: &'static str,
     pub attempt: u32,
     pub max_consecutive: u32,
 }
@@ -89,6 +112,7 @@ struct RepoWakeState {
     last_wake_ms: Option<i64>,
     last_wake_addr: Option<String>,
     last_wake_mode: Option<&'static str>,
+    last_wake_reason: Option<&'static str>,
     last_wake_ok: Option<bool>,
     last_wake_error: Option<String>,
     consecutive_wakes: u32,
@@ -120,7 +144,7 @@ impl WakeManager {
         &self.config
     }
 
-    /// 저장소별 자동 깨우기 토글. 다시 켜면 연속 상한·이전 오류·유예 타이머를 깔끔히 초기화한다.
+    /// 저장소별 자동 깨우기 토글. 다시 켜면 연속 상한·이전 오류·유예 타이머를 초기화한다.
     pub fn set_enabled(&self, repo_key: &str, enabled: bool) -> Value {
         let Ok(mut inner) = self.inner.lock() else {
             return json!({"repo": repo_key, "enabled": enabled});
@@ -147,7 +171,10 @@ impl WakeManager {
         now_ms: i64,
     ) -> (Value, Vec<PendingWake>) {
         let Ok(mut inner) = self.inner.lock() else {
-            return (json!({"default_enabled": self.config.default_enabled, "repos": {}}), Vec::new());
+            return (
+                json!({"default_enabled": self.config.default_enabled, "repos": {}}),
+                Vec::new(),
+            );
         };
         let grace_ms = (self.config.idle_grace_secs as i64).saturating_mul(1000);
         let cooldown_ms = (self.config.cooldown_secs as i64).saturating_mul(1000);
@@ -163,37 +190,60 @@ impl WakeManager {
 
             let mut grace_rem_secs = 0u64;
             let mut cooldown_rem_secs = 0u64;
+            let trigger_reason = obs.auto_wake_reason();
 
             let state_label = if remaining == 0 {
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
                 st.last_remaining = Some(0);
                 "complete"
-            } else if obs.active_agents > 0 {
+            } else if obs.active_sub_agents > 0 {
+                // 하위 에이전트가 병렬·실제 작업 중 → 타이머·상한 즉시 리셋.
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
                 st.last_remaining = Some(remaining);
                 "working"
-            } else if let Some(ref lead) = obs.idle_lead {
-                // TODO 개수가 줄었으면 진전이 있었으므로 연속 깨움 카운터를 리셋한다.
-                if st.last_remaining.is_some_and(|prev| remaining < prev) {
-                    st.consecutive_wakes = 0;
-                }
-                st.last_remaining = Some(remaining);
-                let idle_since = *st.idle_since_ms.get_or_insert(now_ms);
-                let idle_elapsed = now_ms.saturating_sub(idle_since);
+            } else if let Some(ref lead) = obs.live_lead {
+                if let Some(reason) = trigger_reason {
+                    // TODO 개수가 줄었으면 진전이 있었으므로 연속 깨움 카운터를 리셋한다.
+                    if st.last_remaining.is_some_and(|prev| remaining < prev) {
+                        st.consecutive_wakes = 0;
+                    }
+                    st.last_remaining = Some(remaining);
+                    let idle_since = *st.idle_since_ms.get_or_insert(now_ms);
+                    let idle_elapsed = now_ms.saturating_sub(idle_since);
 
-                if st.in_flight {
-                    "waking"
-                } else if !enabled {
-                    "paused"
-                } else if st.consecutive_wakes >= self.config.max_consecutive {
-                    "capped"
-                } else if let Some(last_ms) = st.last_wake_ms {
-                    let cd_elapsed = now_ms.saturating_sub(last_ms);
-                    if cd_elapsed < cooldown_ms {
-                        cooldown_rem_secs = ((cooldown_ms - cd_elapsed + 999) / 1000).max(1) as u64;
-                        "cooldown"
+                    if st.in_flight {
+                        "waking"
+                    } else if !enabled {
+                        "paused"
+                    } else if st.consecutive_wakes >= self.config.max_consecutive {
+                        "capped"
+                    } else if let Some(last_ms) = st.last_wake_ms {
+                        let cd_elapsed = now_ms.saturating_sub(last_ms);
+                        if cd_elapsed < cooldown_ms {
+                            cooldown_rem_secs =
+                                ((cooldown_ms - cd_elapsed + 999) / 1000).max(1) as u64;
+                            "cooldown"
+                        } else if idle_elapsed < grace_ms {
+                            grace_rem_secs =
+                                ((grace_ms - idle_elapsed + 999) / 1000).max(1) as u64;
+                            "grace"
+                        } else {
+                            st.in_flight = true;
+                            due.push(PendingWake {
+                                repo_key: obs.repo_key.clone(),
+                                repo_name: obs.repo_name.clone(),
+                                lead_address: lead.address.clone(),
+                                message: build_wake_message(obs, "auto", reason),
+                                remaining,
+                                mode: "auto",
+                                reason,
+                                attempt: st.consecutive_wakes + 1,
+                                max_consecutive: self.config.max_consecutive,
+                            });
+                            "waking"
+                        }
                     } else if idle_elapsed < grace_ms {
                         grace_rem_secs = ((grace_ms - idle_elapsed + 999) / 1000).max(1) as u64;
                         "grace"
@@ -203,55 +253,47 @@ impl WakeManager {
                             repo_key: obs.repo_key.clone(),
                             repo_name: obs.repo_name.clone(),
                             lead_address: lead.address.clone(),
-                            message: build_wake_message(obs, "auto"),
+                            message: build_wake_message(obs, "auto", reason),
                             remaining,
                             mode: "auto",
+                            reason,
                             attempt: st.consecutive_wakes + 1,
                             max_consecutive: self.config.max_consecutive,
                         });
                         "waking"
                     }
-                } else if idle_elapsed < grace_ms {
-                    grace_rem_secs = ((grace_ms - idle_elapsed + 999) / 1000).max(1) as u64;
-                    "grace"
                 } else {
-                    st.in_flight = true;
-                    due.push(PendingWake {
-                        repo_key: obs.repo_key.clone(),
-                        repo_name: obs.repo_name.clone(),
-                        lead_address: lead.address.clone(),
-                        message: build_wake_message(obs, "auto"),
-                        remaining,
-                        mode: "auto",
-                        attempt: st.consecutive_wakes + 1,
-                        max_consecutive: self.config.max_consecutive,
-                    });
-                    "waking"
+                    // 잔여 TODO 1건 + 리드가 직접 작업 중 (병렬 수행 조건 아님)
+                    st.idle_since_ms = None;
+                    st.last_remaining = Some(remaining);
+                    "lead_working"
                 }
             } else {
                 st.idle_since_ms = None;
-                if obs.any_lead_exists {
-                    "working"
-                } else {
-                    "no_lead"
-                }
+                "no_lead"
             };
 
-            let lead_address = obs.idle_lead.as_ref().map(|l| l.address.clone());
-            let lead_cli = obs.idle_lead.as_ref().map(|l| l.cli.clone());
+            let lead_address = obs.live_lead.as_ref().map(|l| l.address.clone());
+            let lead_cli = obs.live_lead.as_ref().map(|l| l.cli.clone());
+            let lead_active = obs.live_lead.as_ref().map(|l| l.active).unwrap_or(false);
+            let any_lead_exists = obs.live_lead.is_some();
             repos_json.insert(
                 obs.repo_key.clone(),
                 json!({
                     "repo": obs.repo_name,
                     "enabled": enabled,
                     "state": state_label,
+                    "trigger_reason": trigger_reason,
                     "remaining": remaining,
                     "done": obs.done,
                     "total": obs.total,
-                    "active_agents": obs.active_agents,
+                    "active_sub_agents": obs.active_sub_agents,
+                    // 하위 호환 별칭(active_agents = 실행 중인 하위 에이전트 수)
+                    "active_agents": obs.active_sub_agents,
                     "lead_address": lead_address,
                     "lead_cli": lead_cli,
-                    "any_lead_exists": obs.any_lead_exists,
+                    "lead_active": lead_active,
+                    "any_lead_exists": any_lead_exists,
                     "grace_remaining_secs": grace_rem_secs,
                     "cooldown_remaining_secs": cooldown_rem_secs,
                     "consecutive_wakes": st.consecutive_wakes,
@@ -261,6 +303,7 @@ impl WakeManager {
                     "last_wake_at": st.last_wake_ms.map(format_hms_kst),
                     "last_wake_addr": st.last_wake_addr,
                     "last_wake_mode": st.last_wake_mode,
+                    "last_wake_reason": st.last_wake_reason,
                     "last_wake_ok": st.last_wake_ok,
                     "last_wake_error": st.last_wake_error,
                 }),
@@ -278,12 +321,15 @@ impl WakeManager {
                     json!({
                         "enabled": enabled,
                         "state": "no_lead",
+                        "trigger_reason": Value::Null,
                         "remaining": 0,
                         "done": 0,
                         "total": 0,
+                        "active_sub_agents": 0,
                         "active_agents": 0,
                         "lead_address": Value::Null,
                         "lead_cli": Value::Null,
+                        "lead_active": false,
                         "any_lead_exists": false,
                         "grace_remaining_secs": 0,
                         "cooldown_remaining_secs": 0,
@@ -294,6 +340,7 @@ impl WakeManager {
                         "last_wake_at": st.last_wake_ms.map(format_hms_kst),
                         "last_wake_addr": st.last_wake_addr,
                         "last_wake_mode": st.last_wake_mode,
+                        "last_wake_reason": st.last_wake_reason,
                         "last_wake_ok": st.last_wake_ok,
                         "last_wake_error": st.last_wake_error,
                     }),
@@ -312,7 +359,8 @@ impl WakeManager {
     }
 
     /// 수동 '리드 깨우기' 요청을 검증·예약한다(`in_flight = true`).
-    /// 살아 있는 유휴 리드가 없거나(새 세션 미기동) 이미 에이전트가 실행 중이면 거절한다.
+    /// 살아 있는 `hc` 리드가 없거나(새 세션 미기동) 하위 에이전트가 이미 실행 중이면 거절한다.
+    /// 리드 혼자 작업 중(`lead.active == true`)이라도 하위 에이전트가 0이면 수동 깨우기를 허용한다.
     pub fn begin_manual_wake(
         &self,
         repo_key: &str,
@@ -333,25 +381,22 @@ impl WakeManager {
         if remaining == 0 && !force {
             return Err(("no_todo", "미완료 TODO 항목이 없습니다.".to_string()));
         }
-        if obs.active_agents > 0 && !force {
+        if obs.active_sub_agents > 0 && !force {
             return Err((
                 "busy",
                 format!(
-                    "현재 실행 중인 에이전트가 {}개 있어 깨우지 않았습니다.",
-                    obs.active_agents
+                    "현재 실행 중인 하위 에이전트가 {}개 있어 깨우지 않았습니다.",
+                    obs.active_sub_agents
                 ),
             ));
         }
-        let target_addr = match explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(addr) => addr.to_string(),
-            None => match obs.idle_lead.as_ref() {
-                Some(lead) => lead.address.clone(),
-                None if obs.any_lead_exists => {
-                    return Err((
-                        "busy",
-                        "리드 세션이 현재 작업 중입니다.".to_string(),
-                    ));
-                }
+        let (target_addr, lead_active) = match explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => (
+                addr.to_string(),
+                obs.live_lead.as_ref().map(|l| l.active).unwrap_or(false),
+            ),
+            None => match obs.live_lead.as_ref() {
+                Some(lead) => (lead.address.clone(), lead.active),
                 None => {
                     return Err((
                         "no_lead",
@@ -361,6 +406,7 @@ impl WakeManager {
                 }
             },
         };
+        let reason = if lead_active { "lead_solo" } else { "lead_idle" };
         let st = inner.states.entry(repo_key.to_string()).or_default();
         if st.in_flight {
             return Err(("in_flight", "이미 리드 깨우기 전송이 진행 중입니다.".to_string()));
@@ -370,9 +416,10 @@ impl WakeManager {
             repo_key: obs.repo_key.clone(),
             repo_name: obs.repo_name.clone(),
             lead_address: target_addr,
-            message: build_wake_message(&obs, "manual"),
+            message: build_wake_message(&obs, "manual", reason),
             remaining,
             mode: "manual",
+            reason,
             attempt: 1,
             max_consecutive: self.config.max_consecutive,
         })
@@ -384,6 +431,7 @@ impl WakeManager {
         repo_key: &str,
         addr: &str,
         mode: &'static str,
+        reason: &'static str,
         ok: bool,
         error: Option<String>,
         now_ms: i64,
@@ -396,6 +444,7 @@ impl WakeManager {
         st.last_wake_ms = Some(now_ms);
         st.last_wake_addr = Some(addr.to_string());
         st.last_wake_mode = Some(mode);
+        st.last_wake_reason = Some(reason);
         st.last_wake_ok = Some(ok);
         st.last_wake_error = error;
         st.idle_since_ms = None;
@@ -410,12 +459,13 @@ impl WakeManager {
     }
 }
 
-/// 리드 터미널(`hc send`)로 전달할 간결한 깨우기 메시지.
-pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str) -> String {
-    let tag = if mode == "auto" {
-        "[dgate 자동 깨우기]"
-    } else {
-        "[dgate 리드 깨우기]"
+/// 리드 터미널(`hc send`)로 전달할 상황별 깨우기 메시지(`lead_solo` vs `lead_idle`).
+pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -> String {
+    let tag = match (mode, reason) {
+        ("auto", "lead_solo") => "[dgate 병렬 배차 깨우기]",
+        ("auto", _) => "[dgate 자동 깨우기]",
+        (_, "lead_solo") => "[dgate 병렬 배차 요청]",
+        _ => "[dgate 리드 깨우기]",
     };
     let src = obs
         .source_name
@@ -423,12 +473,22 @@ pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str) -> String {
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!(" ({s})"))
         .unwrap_or_default();
-    let mut lines = vec![format!(
-        "{tag} {}에 미완료 TODO {}건{}이 남아 있고 현재 실행 중인 에이전트가 없습니다.",
-        obs.repo_name,
-        obs.remaining(),
-        src
-    )];
+    let header = if reason == "lead_solo" {
+        format!(
+            "{tag} {}에 미완료 TODO {}건{}이 남아 있으나 현재 리드 혼자 작업 중이고 실행 중인 하위 에이전트가 0개입니다.",
+            obs.repo_name,
+            obs.remaining(),
+            src
+        )
+    } else {
+        format!(
+            "{tag} {}에 미완료 TODO {}건{}이 남아 있고 현재 실행 중인 하위 에이전트와 리드가 모두 유휴 상태입니다.",
+            obs.repo_name,
+            obs.remaining(),
+            src
+        )
+    };
+    let mut lines = vec![header];
     if !obs.open_samples.is_empty() {
         lines.push("남은 항목(상위):".to_string());
         for item in obs.open_samples.iter().take(5) {
@@ -438,10 +498,12 @@ pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str) -> String {
             }
         }
     }
-    lines.push(
-        "현재 상태를 확인하고 다음 미완료 TODO를 진행해 주세요. (이미 보류·사용자 확인 대기 중이면 임의 진행하지 말고 사유만 보고해 주세요.)"
-            .to_string(),
-    );
+    let guidance = if reason == "lead_solo" {
+        "파일 영역이 겹치지 않는 TODO들을 격리 워크트리·하위 워커(dg dispatch / hc run)로 병렬 배차해 진행해 주세요. (직렬 진행이 불가피하거나 사용자 확인 대기 중이면 임의 진행하지 말고 사유만 보고해 주세요.)"
+    } else {
+        "현재 상태를 확인하고 다음 미완료 TODO를 진행해 주세요. 독립 작업이 2건 이상이면 하위 워커를 병렬 배차해 주세요. (이미 보류·사용자 확인 대기 중이면 임의 진행하지 말고 사유만 보고해 주세요.)"
+    };
+    lines.push(guidance.to_string());
     lines.join("\n")
 }
 
@@ -462,9 +524,8 @@ mod tests {
 
     fn obs(
         remaining: usize,
-        active_agents: usize,
-        idle_lead: Option<&str>,
-        any_lead_exists: bool,
+        active_sub_agents: usize,
+        live_lead: Option<(&str, bool)>,
     ) -> RepoWakeObservation {
         RepoWakeObservation {
             repo_key: "/tmp/sample-repo".to_string(),
@@ -475,27 +536,60 @@ mod tests {
             open_samples: (1..=remaining.min(3))
                 .map(|i| format!("남은 작업 {i}"))
                 .collect(),
-            active_agents,
-            idle_lead: idle_lead.map(|a| LeadCandidate {
+            active_sub_agents,
+            live_lead: live_lead.map(|(a, active)| LeadCandidate {
                 address: a.to_string(),
                 cli: "pi".to_string(),
-                active: false,
+                active,
             }),
-            any_lead_exists,
         }
     }
 
     #[test]
     fn disabled_by_default_reports_paused_without_firing() {
         let mgr = WakeManager::new(WakeConfig::default());
-        let o = obs(3, 0, Some("t10"), true);
+        let o = obs(3, 0, Some(("t10", false)));
         let (summary, due) = mgr.evaluate(&[o.clone()], 1_000_000);
         assert!(due.is_empty());
         assert_eq!(summary["repos"]["/tmp/sample-repo"]["state"], "paused");
+        assert_eq!(summary["repos"]["/tmp/sample-repo"]["trigger_reason"], "lead_idle");
         assert_eq!(summary["repos"]["/tmp/sample-repo"]["enabled"], false);
         // 유예 시간이 아무리 지나도 OFF 상태면 자동 발송되지 않는다.
         let (_, due2) = mgr.evaluate(&[o], 1_500_000);
         assert!(due2.is_empty());
+    }
+
+    #[test]
+    fn solo_working_lead_with_parallelizable_todos_triggers_auto_wake() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 60,
+            cooldown_secs: 300,
+            max_consecutive: 3,
+        });
+        // 리드 혼자 작업 중(active=true) + 하위 에이전트 0개 + 미완료 TODO 1건 → 병렬 대상 아님(lead_working, 미발송)
+        let single = obs(1, 0, Some(("t10", true)));
+        let (s_single, due_single) = mgr.evaluate(&[single.clone()], 1_000_000);
+        assert!(due_single.is_empty());
+        assert_eq!(s_single["repos"]["/tmp/sample-repo"]["state"], "lead_working");
+        let (_, due_single2) = mgr.evaluate(&[single], 1_200_000);
+        assert!(due_single2.is_empty());
+
+        // 리드 혼자 작업 중(active=true) + 하위 에이전트 0개 + 미완료 TODO 2건 → lead_solo 유예 시작!
+        let solo = obs(2, 0, Some(("t10", true)));
+        let (s0, due0) = mgr.evaluate(&[solo.clone()], 2_000_000);
+        assert!(due0.is_empty());
+        assert_eq!(s0["repos"]["/tmp/sample-repo"]["state"], "grace");
+        assert_eq!(s0["repos"]["/tmp/sample-repo"]["trigger_reason"], "lead_solo");
+
+        // 60초 경과 → 병렬 배차 깨우기 자동 발송!
+        let (s1, due1) = mgr.evaluate(&[solo], 2_060_000);
+        assert_eq!(due1.len(), 1);
+        assert_eq!(due1[0].lead_address, "t10");
+        assert_eq!(due1[0].reason, "lead_solo");
+        assert!(due1[0].message.contains("[dgate 병렬 배차 깨우기]"));
+        assert!(due1[0].message.contains("리드 혼자 작업 중"));
+        assert_eq!(s1["repos"]["/tmp/sample-repo"]["state"], "waking");
     }
 
     #[test]
@@ -507,7 +601,7 @@ mod tests {
             max_consecutive: 2,
         });
         mgr.set_enabled("/tmp/sample-repo", true);
-        let o = obs(2, 0, Some("t10"), true);
+        let o = obs(2, 0, Some(("t10", false)));
 
         // t=0: 유예 시작(60s 남음)
         let (s0, due0) = mgr.evaluate(&[o.clone()], 1_000_000);
@@ -525,6 +619,7 @@ mod tests {
         let (s2, due2) = mgr.evaluate(&[o.clone()], 1_060_000);
         assert_eq!(due2.len(), 1);
         assert_eq!(due2[0].lead_address, "t10");
+        assert_eq!(due2[0].reason, "lead_idle");
         assert_eq!(due2[0].attempt, 1);
         assert_eq!(s2["repos"]["/tmp/sample-repo"]["state"], "waking");
 
@@ -534,7 +629,7 @@ mod tests {
         assert_eq!(s_inflight["repos"]["/tmp/sample-repo"]["state"], "waking");
 
         // 전송 완료 → 쿨다운 진입(300s)
-        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", true, None, 1_066_000);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_idle", true, None, 1_066_000);
         let (s3, due3) = mgr.evaluate(&[o.clone()], 1_100_000);
         assert!(due3.is_empty());
         assert_eq!(s3["repos"]["/tmp/sample-repo"]["state"], "cooldown");
@@ -545,7 +640,7 @@ mod tests {
         let (_, due4) = mgr.evaluate(&[o.clone()], 1_400_000);
         assert_eq!(due4.len(), 1);
         assert_eq!(due4[0].attempt, 2);
-        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", true, None, 1_401_000);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_idle", true, None, 1_401_000);
 
         // max_consecutive(2) 도달 → 이후 진전 없으면 capped로 안전 정지
         let (s5, due5) = mgr.evaluate(&[o], 2_000_000);
@@ -554,35 +649,35 @@ mod tests {
     }
 
     #[test]
-    fn active_agents_or_todo_progress_resets_cap_and_grace() {
+    fn active_sub_agents_or_todo_progress_resets_cap_and_grace() {
         let mgr = WakeManager::new(WakeConfig {
             default_enabled: true,
             idle_grace_secs: 30,
             cooldown_secs: 60,
             max_consecutive: 1,
         });
-        let idle = obs(3, 0, Some("t10"), true);
-        let _ = mgr.evaluate(&[idle.clone()], 100_000);
-        let (_, due) = mgr.evaluate(&[idle.clone()], 131_000);
+        let solo = obs(3, 0, Some(("t10", true)));
+        let _ = mgr.evaluate(&[solo.clone()], 100_000);
+        let (_, due) = mgr.evaluate(&[solo.clone()], 131_000);
         assert_eq!(due.len(), 1);
-        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", true, None, 132_000);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_solo", true, None, 132_000);
         // 상한 1회 도달 → capped
-        let (s_cap, due_cap) = mgr.evaluate(&[idle.clone()], 300_000);
+        let (s_cap, due_cap) = mgr.evaluate(&[solo.clone()], 300_000);
         assert!(due_cap.is_empty());
         assert_eq!(s_cap["repos"]["/tmp/sample-repo"]["state"], "capped");
 
-        // 에이전트가 동작 시작 → working + consecutive_wakes 리셋
-        let busy = obs(3, 1, None, true);
-        let (s_work, _) = mgr.evaluate(&[busy], 310_000);
+        // 하위 에이전트가 투입됨 → working + consecutive_wakes 리셋
+        let with_worker = obs(3, 1, Some(("t10", true)));
+        let (s_work, _) = mgr.evaluate(&[with_worker], 310_000);
         assert_eq!(s_work["repos"]["/tmp/sample-repo"]["state"], "working");
         assert_eq!(s_work["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
 
         // TODO가 3 → 2로 줄었을 때도 cap 리셋
-        let _ = mgr.evaluate(&[idle.clone()], 400_000);
-        let (_, due2) = mgr.evaluate(&[idle.clone()], 431_000);
+        let _ = mgr.evaluate(&[solo.clone()], 400_000);
+        let (_, due2) = mgr.evaluate(&[solo.clone()], 431_000);
         assert_eq!(due2.len(), 1);
-        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", true, None, 432_000);
-        let progressed = obs(2, 0, Some("t10"), true);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_solo", true, None, 432_000);
+        let progressed = obs(2, 0, Some(("t10", true)));
         let (s_prog, _) = mgr.evaluate(&[progressed], 500_000);
         assert_eq!(s_prog["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
     }
@@ -591,7 +686,7 @@ mod tests {
     fn no_live_lead_and_manual_wake_guards() {
         let mgr = WakeManager::new(WakeConfig::default());
         // 살아 있는 리드가 없으면 no_lead + 수동 깨우기도 거절(새 세션 미기동).
-        let no_lead = obs(2, 0, None, false);
+        let no_lead = obs(2, 0, None);
         let (s, due) = mgr.evaluate(&[no_lead], 10_000);
         assert!(due.is_empty());
         assert_eq!(s["repos"]["/tmp/sample-repo"]["state"], "no_lead");
@@ -600,8 +695,8 @@ mod tests {
             "no_lead"
         );
 
-        // 실행 중인 에이전트가 있으면 busy로 거절(force=false).
-        let busy = obs(2, 2, Some("t10"), true);
+        // 실행 중인 하위 에이전트가 있으면 busy로 거절(force=false).
+        let busy = obs(2, 2, Some(("t10", true)));
         let _ = mgr.evaluate(&[busy], 20_000);
         assert_eq!(
             mgr.begin_manual_wake("/tmp/sample-repo", None, false).unwrap_err().0,
@@ -609,21 +704,22 @@ mod tests {
         );
 
         // TODO 0건이면 no_todo로 거절(force=false).
-        let done = obs(0, 0, Some("t10"), true);
+        let done = obs(0, 0, Some(("t10", false)));
         let _ = mgr.evaluate(&[done], 30_000);
         assert_eq!(
             mgr.begin_manual_wake("/tmp/sample-repo", None, false).unwrap_err().0,
             "no_todo"
         );
 
-        // 유휴 리드 + 미완료 TODO → 수동 깨우기 예약 성공 + 메시지 내용 확인.
-        let ready = obs(2, 0, Some("t10"), true);
-        let _ = mgr.evaluate(&[ready], 40_000);
+        // 리드 혼자 작업 중(active=true, sub=0)이라도 수동 깨우기는 허용(lead_solo 메시지)!
+        let solo_ready = obs(2, 0, Some(("t10", true)));
+        let _ = mgr.evaluate(&[solo_ready], 40_000);
         let pending = mgr
             .begin_manual_wake("/tmp/sample-repo", None, false)
-            .expect("manual wake should proceed");
+            .expect("manual wake should allow nudging solo working lead");
         assert_eq!(pending.lead_address, "t10");
-        assert!(pending.message.contains("[dgate 리드 깨우기]"));
+        assert_eq!(pending.reason, "lead_solo");
+        assert!(pending.message.contains("[dgate 병렬 배차 요청]"));
         assert!(pending.message.contains("남은 작업 1"));
         assert!(pending.message.contains("사용자 확인 대기 중이면"));
         // 인플라이트 중 중복 요청 차단
@@ -631,6 +727,6 @@ mod tests {
             mgr.begin_manual_wake("/tmp/sample-repo", None, false).unwrap_err().0,
             "in_flight"
         );
-        mgr.finish_wake("/tmp/sample-repo", "t10", "manual", true, None, 41_000);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "manual", "lead_solo", true, None, 41_000);
     }
 }
