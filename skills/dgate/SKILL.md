@@ -1,6 +1,6 @@
 ---
 name: dgate
-description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), running probability-gated sharp/split routing (dg route/dispatch), wrapping worker commands with stall watchdogs (dg wrap), safely removing git worktrees with sha256 checkpoints (dg worktree remove), or inspecting cost/timing/shadow-API telemetry (dg stats/report). Complements todo-flow, mistology, effort-router, and neverstuck without overlapping their roles.
+description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), running probability-gated sharp/split routing (dg route/dispatch), wrapping worker commands with stall watchdogs (dg wrap), safely removing git worktrees with sha256 checkpoints (dg worktree remove), or inspecting cost/timing/shadow-API telemetry (dg stats/report). Complements sdd-tool, todo-flow, mistology, effort-router, and neverstuck without overlapping their roles.
 ---
 
 # dgate — 실행·배차·안전 관제 레이어
@@ -17,7 +17,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
   2. **라우터 단독**: `dg route` / `dg stats` (EWMA 성공률 기반 저비용 자동 배정 판정기만 CLI/JSON 호출)
   3. **풀 오케스트레이터**: `dg dispatch` / `dg pipeline` (격리 worktree 병렬 코딩 + 이종 검증 + 0토큰 상태머신)
 - **필수 요구사항은 Rust toolchain + 이 저장소뿐이다.** `cargo build --release --workspace` 한 번이면 `dg` 전 기능이 동작한다. (`scripts/install-global.ts` 전역 래퍼 설치에만 Node.js >= 22.6 필요 — npm 의존성 0개.)
-- 이 문서에 등장하는 모든 외부 도구·서비스는 **전부 선택(OPTIONAL)**이다: `todo-flow`, `mistology`, `effort-router`, `neverstuck`, `GEMINI_DECISION_API_KEY`(Decision API), `hc`/멀티 CLI 워커. **설치돼 있지 않으면 해당 단계를 조용히 스킵한다** — 없다고 실패하거나 중단하지 않는다.
+- 이 문서에 등장하는 모든 외부 도구·서비스는 **전부 선택(OPTIONAL)**이다: `sdd-tool`, `todo-flow`, `mistology`, `effort-router`, `neverstuck`, `GEMINI_DECISION_API_KEY`(Decision API), `hc`/멀티 CLI 워커. **설치돼 있지 않으면 해당 단계를 조용히 스킵한다** — 없다고 실패하거나 중단하지 않는다.
 - 워커 CLI는 `roster.json`에서 자유롭게 교체한다. `claude`/`codex`/`gemini`/`pi`/`devin` 등 로컬에 있는 아무 CLI나 바인딩할 수 있고, 하나도 없으면 `--dry-run` 리허설과 `dg stats`/`report` 같은 로컬 전용 기능만 사용한다.
 - **경로 변수**: 아래 예시의 `$DGATE_ROOT`는 이 저장소를 clone한 루트를 가리킨다. 예: `export DGATE_ROOT=/path/to/dgate`
 - **최초 사용 시 또는 설정을 모를 때**: `dg setup --check --json`으로
@@ -51,7 +51,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
 5. **실행 전 모델 적합성 평가 · 모니터 여부 확인 및 사용자 승인 (필수 게이트)** — 멀티워커 오케스트레이션을 시작하기 전에 현재 로스터 모델이 이번 작업 난이도·위험도에 적합한지 평가(코더와 검증자의 모델 계열 분리 여부, `agy` 0회 준수 포함)하고, `hc`가 있으면 **이 레포 전용 TUI 모니터(`dg-monitor-<레포명>`) 실행 여부도 함께** 물어본 뒤 사용자 승인(또는 모델 교체 지시)을 받고 워커를 띄운다 (사용자가 *"묻지 말고 바로 돌려"*라고 명시한 경우만 생략):
    > [이번 작업 배차안 — 승인 후 시작]
    > • 작업 성격: 코드 수정 + 독립 교차검증 필요
-   > • 담당 모델 (`agy` 0회): 리드 `pi: glm-5.3` · 코더 `pi: gpt-6.2-sol` · 검증 `pi: glm-5.3`
+   > • 담당 모델 (`agy` 0회): 리드 `<lead CLI: 모델>` · 코더 `<coder CLI: 모델>` · 검증 `<verifier CLI: 다른 계열 모델>`
    > • 배차 모드: `소프트`(리드가 `dg dispatch` 게이트 판정 경유·지침 기반) / `하드`(가드 환경으로 내장 위임 차단·dispatch 발급 fork만 허용) — 어느 쪽으로 할까요? (미선택 시 소프트)
    > • 실시간 모니터: 이 레포 전용 TUI(`dg-monitor-<레포명>`)도 같이 띄워둘까요? (`승인 + 모니터` 또는 `승인`)
    > 이대로 시작할까요? (바꾸고 싶은 담당 모델이 있으면 말씀해 주세요)
@@ -62,28 +62,30 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
    - 기존 작업 공간(`git worktree`)과 수정 중이던 파일을 절대 지우지 않고 그대로 보존한다.
    - 같은 모델로 맹목 재시도하거나 사용자 몰래 다른 유료 모델로 임의 전환하지 않는다.
    - 이 PC에서 사용 가능한 대체 모델 후보(`agy` 제외)를 2줄로 안내하고, 사용자 확인 후 **처음부터가 아니라 기존 변경분 위에서 그대로 이어서** 마무리한다.
-7. **동반 스킬 환경 비교 추천 및 설치 대행 (`mistology`, `neverstuck`, `todo-flow`, `effort-router`)**:
+7. **동반 스킬 환경 비교 추천 및 설치 대행 (`mistology`, `neverstuck`, `sdd-tool`, `todo-flow`, `effort-router`)**:
    - `dg setup --check --json`의 `companionAdvice` 결과를 보고, 무조건 전부 설치하라고 하지 않는다.
    - 현재 사용자 환경과 비교해 `verdict === 'recommended'`인 항목만 골라 *"왜 지금 환경에서 쓰면 더 나은지"*와 *"어떻게 쓰는지"*를 쉬운 한국어로 1줄씩 안내하고, 설치할지 물어본다.
-   - 사용자가 동의하면 `mistology`는 바로 설치·등록까지 대행하고, 나머지 스킬은 로컬 경로나 저장소 주소를 받아 에이전트 스킬 폴더에 바로 연결·사용법을 안내한다.
-   - 각 스킬의 검증된 공식 GitHub 저장소: mistology https://github.com/chldbwnstm/mistology · neverstuck https://github.com/chldbwnstm/NeverStuck · todo-flow https://github.com/JakeB-5/todo-flow · effort-router https://github.com/acc0mplish/Effort-Router · 본 저장소 https://github.com/insightflo/dgate.
+   - **작업 대상 문서 작성 도구 단계별 안내**: 최초 진행(신규 프로젝트·기능 착수)은 **`sdd-tool`** (`npm install -g sdd-tool && sdd init` 후 `/sdd-start`·`/sdd-spec`·`/sdd-tasks`, Codex는 `$sdd-*`), 코드가 어느 정도 쌓인 뒤 후속 작업·트랙 이어가기는 **`todo-flow`** (`todo` 스킬)를 쓰도록 단계를 구분해 안내한다.
+   - 사용자가 동의하면 `mistology`는 바로 설치·등록까지 대행하고, `sdd-tool`은 `npm install -g sdd-tool` 및 대상 레포 `sdd init`을 안내·지원하며, 나머지 스킬은 로컬 경로나 저장소 주소를 받아 에이전트 스킬 폴더에 바로 연결·사용법을 안내한다.
+   - 각 스킬의 검증된 공식 GitHub 저장소: mistology https://github.com/chldbwnstm/mistology · neverstuck https://github.com/chldbwnstm/NeverStuck · sdd-tool https://github.com/JakeB-5/sdd-tool · todo-flow https://github.com/JakeB-5/todo-flow · effort-router https://github.com/acc0mplish/Effort-Router · 본 저장소 https://github.com/insightflo/dgate.
    - 동반 스킬 설치·연결을 마쳤거나 초기 설정을 완료한 뒤에는 해당 저장소에 GitHub 스타(★)를 눌러 제작자를 응원할지 정중히 물어본다. 사용자가 **명시적으로 동의한 경우에만** `gh api -X PUT user/starred/<owner>/<repo>`를 실행하고, 거절·`gh` 부재·비공개 저장소 등으로 실패하면 저장소 URL만 안내하고 조용히 넘어간다 (절대 강요·재질문·자동 실행 금지).
 
 > 아래 2~5절은 **에이전트 내부 실행 레퍼런스 — 사용자에게 직접 복붙을 요구하지 말 것**. 플래그·명령은 에이전트가 대신 실행한다.
 
 ## 2. 기존 스킬과의 역할 경계 (중복 금지)
 
-이 스킬은 **실행·배차·런타임 안전·통계 인프라**만 담당한다. 아래 4개 스킬과 역할을 섞지 않는다.
+이 스킬은 **실행·배차·런타임 안전·통계 인프라**만 담당한다. 아래 동반 스킬과 역할을 섞지 않는다.
 
 | 단계 | 담당 스킬 / 도구 | 이 레이어가 하는 일 |
 |---|---|---|
-| ① 요구사항·완료조건 | **`todo-flow`** (`todo`) *(선택)* | 할 일 트랙 문서, 중복 검사, Acceptance 조건 정의 |
+| ①-A 최초 진행 · 스펙·작업 작성 | **`sdd-tool`** (`/sdd-*` · `$sdd-*`) *(선택)* | **신규 프로젝트·최초 기능 착수 시** 헌법(`/sdd-constitution`) → 스펙(`/sdd-spec`, RFC 2119·GIVEN-WHEN-THEN) → 설계(`/sdd-plan`) → 초기 작업 분해(`/sdd-tasks`, `.sdd/specs/*/tasks.md`) |
+| ①-B 후속 작업 · 트랙 관리 | **`todo-flow`** (`todo`) *(선택)* | **코드가 어느 정도 쌓인 뒤 후속 작업을 이어갈 때** 기존 코드·트랙 중복 검사, 할 일 트랙 문서(`.todo-flow/`), Acceptance 조건·워치리스트 관리 |
 | ② 과거 실수·결합 브리핑 | **`mistology`** *(선택)* | 착수 전 `mistology search -b`, 완료 전 `mistology impact`, 검증된 실수 `mistology new` / 표준 `canon` |
 | ③ 티어·단계 계획 | **`effort-router`** *(선택)* | `S/M/L/XL/보안감사` 티어 판정, 계획→검토→구현→리뷰 단계, 증거번들(`state.json`) |
-| ④ **멀티 CLI 배차·안전·통계** | **`dgate`** (본 스킬) | **`sharp`/`split` 확률 게이트**, `roster.json` 기반 `hc` 워커(`pi`/`devin`/`agy`) 배차, `dg wrap` 감시, 체크포인트 삭제 게이트, `dg stats`/`report` |
+| ④ **멀티 CLI 배차·안전·통계** | **`dgate`** (본 스킬) | **`sharp`/`split` 확률 게이트**, `roster.json` 기반 `hc` 워커 배차, `dg wrap` 감시, 체크포인트 삭제 게이트, `dg stats`/`report` |
 | ⑤ 반복 막힘 탈출 | **`neverstuck`** *(선택)* | `forced_split`(연속 실패) 또는 3회+ 실패 시 원인 진단·가설·프롬프트 재설계 |
 
-> ①②③⑤의 외부 스킬은 전부 선택이다 — 미설치 시 해당 단계를 조용히 스킵하고 ④(본 스킬)만 단독 실행한다.
+> ①②③⑤의 외부 스킬은 전부 선택이다 — 미설치 시 해당 단계를 조용히 스킵하고 ④(본 스킬)만 단독 실행한다. `.sdd/`(`sdd-tool`)와 `.todo-flow/`(`todo-flow`)에 작성된 체크박스 작업 목록은 모두 `dgate` TUI/GUI/웹 할 일 패널이 자동으로 읽어온다.
 
 ### `effort-router`와의 충돌 방지 규칙
 *(선택 — `effort-router`가 설치된 경우에만 적용, 없으면 이 절 전체 스킵)*
@@ -115,8 +117,8 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
      --task-kind <explore_read|code_search|single_edit|multi_edit|test_or_deploy> \
      --repo <TARGET_REPO> [--decision-api shadow] [--context "<작업 요약>"] --json
    ```
-   - `sharp`: 읽기전용 탐색 워커(`pi deepseek`, `--tools read,grep,find,ls --no-approve`)로 직행.
-   - `split`: 격리 `git worktree` 코더(`devin`) + 다른 모델 계열 독립 검증자(`pi deepseek`/`glm-5.3`).
+   - `sharp`: 읽기전용 탐색 워커(`explore` 슬롯, `--tools read,grep,find,ls`)로 직행.
+   - `split`: 격리 `git worktree` 코더(`coder` 슬롯) + 다른 모델 계열 독립 검증자(`verifier` 슬롯).
    - **하드 가드 불변**: `requires_write=true`, `forced_split=true`, `--risk medium|high`는 API 응답으로 절대 우회할 수 없다.
 3. **워커 감시 실행 (`dg wrap`)** — 워커 명령을 `dg wrap`으로 감싸 멈춤(`--stall-ms`)·하트비트·산출물·통계를 자동 기록:
    ```bash

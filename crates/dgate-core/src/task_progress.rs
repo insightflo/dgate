@@ -193,6 +193,9 @@ const ROOT_CANDIDATES: [&str; 6] = [
 ];
 /// 하위 디렉터리 후보 — 각각 안의 `.md` 파일을 mtime 내림차순으로 확인.
 const SUBDIR_CANDIDATES: [&str; 2] = [".todo-flow", "todo"];
+/// `sdd-tool` 산출물 디렉터리(`.sdd/specs/<feature>/tasks.md`, `.sdd/changes/CHG-xxx/tasks.md`).
+const SDD_DIR: &str = ".sdd";
+const SDD_MAX_DEPTH: usize = 4;
 
 /// `path` 파일을 읽기전용으로 열어 최대 64KiB까지만 읽고 진행률을 계산.
 /// 체크박스가 하나도 없으면(total == 0) None.
@@ -265,10 +268,48 @@ fn newest_md_files(dir: &Path) -> Vec<(SystemTime, PathBuf)> {
     out
 }
 
+/// `.sdd/` 아래 중첩된 `.md` 파일 수집(깊이 상한 `SDD_MAX_DEPTH`, `tasks.md` 우선 · 최신 mtime 순).
+fn newest_sdd_md_files(root: &Path) -> Vec<(bool, SystemTime, PathBuf)> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(bool, SystemTime, PathBuf)>) {
+        if depth > SDD_MAX_DEPTH || out.len() >= MAX_FILES_PER_DIR * 4 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("md")
+            {
+                let is_tasks = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("tasks.md"))
+                    .unwrap_or(false);
+                if let Ok(mtime) = meta.modified() {
+                    out.push((is_tasks, mtime, path));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out);
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    out.truncate(MAX_FILES_PER_DIR);
+    out
+}
+
 /// 레포 디렉터리에서 태스크 진행률을 찾는다 — 엄격 읽기전용.
 ///
 /// 우선순위: ① 루트 `TODO.md`→`todo.md`→`TASKS.md`→`PLAN.md`→`plan.md`→
-/// `.herdr/plan.md` ② `todo/`·`.todo-flow/` 안의 최신 mtime `.md`.
+/// `.herdr/plan.md` ② `.todo-flow/`·`todo/` 안의 최신 mtime `.md`
+/// ③ `.sdd/`(`sdd-tool`) 아래 `tasks.md` 우선·최신 mtime `.md`.
 /// 체크박스가 있는(total > 0) 첫 파일을 반환하고, 없으면 `None`.
 /// 어떤 파일도 만들거나 쓰지 않는다.
 pub fn read_repo_task_progress(repo_dir: &Path) -> Option<TaskProgress> {
@@ -282,7 +323,7 @@ pub fn read_repo_task_progress(repo_dir: &Path) -> Option<TaskProgress> {
             return Some(p);
         }
     }
-    // 2) 하위 디렉터리 — 최신 mtime .md 먼저.
+    // 2) 하위 디렉터리(.todo-flow, todo) — 최신 mtime .md 먼저.
     for dir_rel in SUBDIR_CANDIDATES {
         let dir = repo_dir.join(dir_rel);
         if !dir.is_dir() {
@@ -292,6 +333,20 @@ pub fn read_repo_task_progress(repo_dir: &Path) -> Option<TaskProgress> {
             let name = path.file_name()?.to_string_lossy().into_owned();
             let source_name = format!("{}/{}", dir_rel, name);
             if let Some(p) = progress_from_file(&path, &source_name) {
+                return Some(p);
+            }
+        }
+    }
+    // 3) sdd-tool `.sdd/` — `tasks.md` 우선, 최신 mtime 순.
+    let sdd_root = repo_dir.join(SDD_DIR);
+    if sdd_root.is_dir() {
+        for (_, _, path) in newest_sdd_md_files(&sdd_root) {
+            let rel = path
+                .strip_prefix(repo_dir)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            if let Some(p) = progress_from_file(&path, &rel) {
                 return Some(p);
             }
         }
@@ -828,6 +883,17 @@ mod tests {
         let (done, total) = parse_markdown_checkboxes(md);
         let pct = ((done * 100) / total).min(100) as u8;
         assert_eq!(pct, 100);
+    }
+
+    #[test]
+    fn auto_detects_sdd_tool_tasks_md() {
+        let repo = TempRepo::new("sdd-tasks");
+        // spec.md가 체크박스를 갖더라도 tasks.md가 우선 선택되어야 한다.
+        repo.write(".sdd/specs/auth/spec.md", "- [ ] spec item\n");
+        repo.write(".sdd/specs/auth/tasks.md", "- [x] init schema\n- [ ] add login\n- [ ] add tests\n");
+        let tp = read_repo_task_progress(&repo.0).expect("should detect .sdd tasks.md");
+        assert_eq!(tp.source_name, ".sdd/specs/auth/tasks.md");
+        assert_eq!((tp.done, tp.total, tp.pct), (1, 3, 33));
     }
 
     #[test]

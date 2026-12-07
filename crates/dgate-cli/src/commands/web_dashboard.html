@@ -3429,7 +3429,7 @@
     }, { done: 0, total: 0 });
     const hasTasks = blocks.some(b => b.tasks && num(b.tasks.total) > 0);
     const scopeLabel = repoFilter === 'all' ? '전체 범위' : `범위: ${repoFilter}`;
-    const emptyHint = hasTasks ? '' : `<div class="empty-detail">체크박스 할 일 파일이 없습니다.<br/><span class="local-link-meta">TODO.md · PLAN.md · .herdr/plan.md · todo/ · .todo-flow/ 의 <code>- [ ]</code> 줄을 읽습니다</span></div>`;
+    const emptyHint = hasTasks ? '' : `<div class="empty-detail">체크박스 할 일 파일이 없습니다.<br/><span class="local-link-meta">TODO.md · PLAN.md · .herdr/plan.md · .sdd/ · todo/ · .todo-flow/ 의 <code>- [ ]</code> 줄을 읽습니다</span></div>`;
     const cards = blocks.map(b => taskRepoBlockHtml(b, pinned.has(b.path))).join('');
     const template = document.createElement('template');
     template.innerHTML = `<div class="detail-card local-panel">

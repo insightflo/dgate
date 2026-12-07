@@ -4,7 +4,10 @@
 
 ## 요약 순서
 
-1. **PRD 뼈대 작성** — 무엇을 만들지, task를 어떻게 나눌지 먼저 정리한다.
+1. **작업 대상 문서 작성 (프로젝트 단계별 도구 선택, 선택 사항)**
+   - **최초 진행 · 신규 프로젝트/기능 착수 시 → [`sdd-tool`](https://github.com/JakeB-5/sdd-tool)**: 코드가 아직 없거나 처음 구조를 잡을 때 `npm install -g sdd-tool && sdd init` 후 `/sdd-constitution` → `/sdd-spec` → `/sdd-plan` → `/sdd-tasks`(Codex는 `$sdd-*`) 순으로 스펙과 초기 작업 목록(`.sdd/specs/<feature>/tasks.md`)을 먼저 고정한다.
+   - **코드가 어느 정도 쌓인 뒤 후속 작업·트랙을 이어갈 때 → [`todo-flow`](https://github.com/JakeB-5/todo-flow)**: 기존 코드베이스와 기존 트랙·워치리스트의 중복을 조사한 뒤 할 일 트랙 문서(`.todo-flow/`)와 수용 조건(Acceptance)을 등록해 후속 작업을 이어간다.
+   - 별도 도구를 쓰지 않는 경우에도 루트 `TODO.md` / `PLAN.md` 또는 PRD 문서로 뼈대를 정리하면 된다(`.sdd/`, `.todo-flow/`, `TODO.md`는 모두 `dgate` 할 일 패널이 자동 인식한다).
 2. **첫 task 시범 (소유주 직접)** — 소유주가 첫 task를 직접 수행해 본보기를 만든다.
 3. **둘째 task부터 워크플로우 위임** — 시범 패턴을 따라 에이전트가 자율 진행한다.
 

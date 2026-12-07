@@ -209,6 +209,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **`dg suggest-sublead`** — Evaluates 3-axis signals from `decision.db` or pre-flight `--scopes <p1,p2,...>` with 0 LLM calls to recommend parallel worktree partitioning ([docs/sublead-design.md](docs/sublead-design.md)).
 - **`dg suggest-session`** — Decides **ephemeral (1-task)** vs. **warm reuse (prompt cache)** for coders with 0 LLM calls (`verifier`/`advisor` are always ephemeral; auto-resets on 2× consecutive failure, compaction, 5 tasks / 35 turns, or <70% first-pass rate).
 - **`dg merge-train`** — Serializes `READY_PR` merges under strict branch protection with CI re-check and sublead merge-blocking guards.
+- **Task Authoring Companions (Optional, Stage-Based)** — Use [sdd-tool](https://github.com/JakeB-5/sdd-tool) (`sdd init` → `/sdd-spec` · `/sdd-tasks`, `.sdd/`) when starting greenfield projects or initial feature specs, and [todo-flow](https://github.com/JakeB-5/todo-flow) (`.todo-flow/`) for follow-up tracks once code matures; `dgate` auto-detects both checklists in TUI/GUI/Web dashboards and recommends them contextually in `dg setup --check`.
 - **Dispatcher Gates** — `--brief-file <path>` mechanically validates `## Standards` / `## Spec` / `## Merge Danger`, `door: one-way|two-way`, and `blast_radius` (≤500 chars, ≤64KB UTF-8; template: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)); `--after <fork_id>` defers dispatch until predecessor forks close.
 
 <details>
@@ -344,10 +345,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **528 tests** | `cargo test --workspace` |
+| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **536 tests** | `cargo test --workspace` |
 | **Global Installer Contract** (wrappers · idempotency · win32) | **10 tests** | `node --test tests/install-global.test.ts` |
 
-Run all **538 tests** in one command with `npm test`.
+Run all **546 tests** in one command with `npm test`.
 
 ---
 
@@ -356,4 +357,4 @@ Run all **538 tests** in one command with `npm test`.
 - **License** — [MIT License](LICENSE) (independent Rust v2 codebase; third-party Cargo crates retain their respective permissive licenses).
 - **Visual Layout Inspiration** — Early TUI topology concepts were visually inspired by [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick); all `dgate` v2 Rust code, Decision Gate logic, rosters, and web/GPUI dashboards are independently implemented.
 - **Guardrail Inspiration** — Execution guardrails, checkpoints, and telemetry patterns inspired by [Tencent/LoopForge](https://github.com/Tencent/LoopForge) (analysis: [docs/loopforge-references.md](docs/loopforge-references.md)).
-- **Optional Companion Skills** *(under their respective licenses)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)
+- **Optional Companion Skills** *(under their respective licenses)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [sdd-tool](https://github.com/JakeB-5/sdd-tool) *(initial specs)* · [todo-flow](https://github.com/JakeB-5/todo-flow) *(follow-up tracks)* · [Effort-Router](https://github.com/acc0mplish/Effort-Router)

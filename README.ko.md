@@ -209,6 +209,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **`dg suggest-sublead`** — `decision.db` 3축 신호 또는 착수 전 `--scopes <p1,p2,...>`로 비겹침 병렬 그룹 수와 sublead 분리 여부를 LLM 호출 0회로 판정합니다([docs/sublead-design.md](docs/sublead-design.md)).
 - **`dg suggest-session`** — 코더 세션의 **에페머럴(1작업 1세션) vs Warm 재사용(프롬프트 캐시)**을 LLM 호출 0회로 판정합니다(`verifier`/`advisor`는 항상 에페머럴, 연속 실패 2회·컴팩션·5작업/35턴·1차 통과율 <70% 시 자동 리셋).
 - **`dg merge-train`** — strict 브랜치 보호 환경에서 `READY_PR`들을 직렬 머지하며 CI 재실행·sublead 머지 차단 가드를 적용합니다.
+- **작업 문서 작성 동반 도구 (선택 · 단계별 조합)** — 신규 프로젝트·최초 진행 시에는 [sdd-tool](https://github.com/JakeB-5/sdd-tool)(`sdd init` → `/sdd-spec` · `/sdd-tasks`, `.sdd/`)으로 스펙·초기 작업 목록을 먼저 작성하고, 코드가 어느 정도 쌓인 뒤 후속 작업·트랙을 이어갈 때는 [todo-flow](https://github.com/JakeB-5/todo-flow)(`.todo-flow/`)를 사용합니다. `dgate`는 `.sdd/`와 `.todo-flow/` 체크박스를 모두 TUI/GUI/웹 할 일 패널에서 자동 인식하며 `dg setup --check`에서 환경에 맞게 안내합니다.
 - **디스패처 게이트** — `--brief-file <path>`는 `## Standards` · `## Spec` · `## Merge Danger`, `door: one-way|two-way`, `blast_radius`(≤500자, ≤64KB UTF-8)를 입구에서 기계 검증하며(템플릿: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)), `--after <fork_id>`는 선행 fork가 닫힐 때까지 발행을 보류합니다.
 
 <details>
@@ -344,10 +345,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **528건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **536건** | `cargo test --workspace` |
 | **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
 
-`npm test`로 **538건** 전수를 한 번에 실행합니다.
+`npm test`로 **546건** 전수를 한 번에 실행합니다.
 
 ---
 
@@ -356,4 +357,4 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 - **라이선스** — [MIT License](LICENSE) (독립 구현된 Rust v2 코드베이스; 서드파티 Cargo 크레이트는 각 퍼미시브 라이선스 적용).
 - **시각 레이아웃 영감** — 초기 TUI 토폴로지 구도는 [leecg39/Gemini_trick](https://github.com/leecg39/Gemini_trick)에서 시각적 영감을 받았으며, `dgate` v2의 모든 Rust 코드·Decision Gate·로스터·웹/GPUI 관제 화면은 독립적으로 구현했습니다.
 - **설계 영감** — [Tencent/LoopForge](https://github.com/Tencent/LoopForge)의 실행 가드레일·체크포인트·텔레메트리 패턴([docs/loopforge-references.md](docs/loopforge-references.md)).
-- **선택 동반 스킬** *(각 저장소 라이선스 적용)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [todo-flow](https://github.com/JakeB-5/todo-flow) · [Effort-Router](https://github.com/acc0mplish/Effort-Router)
+- **선택 동반 스킬** *(각 저장소 라이선스 적용)*: [mistology](https://github.com/chldbwnstm/mistology) · [NeverStuck](https://github.com/chldbwnstm/NeverStuck) · [sdd-tool](https://github.com/JakeB-5/sdd-tool) *(최초 진행)* · [todo-flow](https://github.com/JakeB-5/todo-flow) *(후속 작업)* · [Effort-Router](https://github.com/acc0mplish/Effort-Router)

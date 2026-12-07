@@ -4,7 +4,7 @@
 //! 목적: 첫 사용자 머신(macOS/Linux)의 런타임·코딩 CLI·에이전트 스킬 디렉터리·선택
 //! 도구를 자동 감지해, 실제 설치 조합에 맞는 roster 프로필을 결정적으로 추천한다.
 //! v2: 설치 CLI의 로컬 설정·카탈로그에서 사용 가능 모델을 발견(0 네트워크/0 토큰)해
-//! 역할별 적합 가이드와 함께 보여준다. v3: 동반 스킬(mistology·neverstuck·todo-flow·
+//! 역할별 적합 가이드와 함께 보여준다. v3: 동반 스킬(mistology·neverstuck·sdd-tool·todo-flow·
 //! effort-router)을 설치 여부·현재 환경과 비교해 개별 verdict로 추천한다. v4: 검증된
 //! 공식 GitHub 주소(repoSlug·repoUrl) 노출 + opt-in 스타 응원(`star_github_repo`)을
 //! 지원한다.
@@ -47,8 +47,9 @@ pub const CLI_IDS: [&str; 8] = ["claude", "codex", "devin", "pi", "gemini", "agy
 /// 멀티CLI 워커로 인정되는 CLI — agy·hc·cargo는 워커 슬롯에 자동 배정되지 않는다.
 pub const WORKER_CLI_IDS: [&str; 5] = ["claude", "codex", "devin", "pi", "gemini"];
 
-pub const COMPANION_IDS: [&str; 6] = [
+pub const COMPANION_IDS: [&str; 7] = [
     "mistology",
+    "sdd-tool",
     "todo-flow",
     "effort-router",
     "neverstuck",
@@ -73,7 +74,7 @@ pub const AGENT_SKILL_DIRS: [(&str, &str); 6] = [
     ("cursor", ".cursor"),
 ];
 
-/// todo-flow·effort-router·neverstuck 스킬을 찾는 에이전트 부모 디렉터리.
+/// sdd-tool·todo-flow·effort-router·neverstuck 스킬을 찾는 에이전트 부모 디렉터리.
 const SKILL_COMPANION_DIRS: [&str; 4] = [".agents", ".gemini", ".claude", ".codex"];
 /// mistology 스킬을 찾는 에이전트 부모 디렉터리 (brief §2.5 — .agents/.gemini만).
 const MISTOLOGY_SKILL_DIRS: [&str; 2] = [".agents", ".gemini"];
@@ -81,6 +82,8 @@ const MISTOLOGY_SKILL_DIRS: [&str; 2] = [".agents", ".gemini"];
 pub const MISTOLOGY_INSTALL_CMD: &str =
     "cargo install --git https://github.com/chldbwnstm/mistology --locked && mistology setup";
 pub const MISTOLOGY_GUIDE_URL: &str = "https://github.com/chldbwnstm/mistology";
+pub const SDD_TOOL_INSTALL_CMD: &str = "npm install -g sdd-tool && sdd init";
+pub const SDD_TOOL_GUIDE_URL: &str = "https://github.com/JakeB-5/sdd-tool";
 pub const DECISION_API_KEY_ENV: &str = "GEMINI_DECISION_API_KEY";
 
 /// 본 저장소의 검증된 공식 GitHub 주소 (안내·opt-in 스타 전용).
@@ -88,9 +91,10 @@ pub const SELF_REPO_SLUG: &str = "insightflo/dgate";
 pub const SELF_REPO_URL: &str = "https://github.com/insightflo/dgate";
 
 /// 동반 스킬별 검증된 공식 GitHub 저장소 — 가짜·미검증 URL 발명 금지.
-pub const COMPANION_REPOS: [(CompanionSkillId, &str, &str); 4] = [
+pub const COMPANION_REPOS: [(CompanionSkillId, &str, &str); 5] = [
     ("mistology", "chldbwnstm/mistology", "https://github.com/chldbwnstm/mistology"),
     ("neverstuck", "chldbwnstm/NeverStuck", "https://github.com/chldbwnstm/NeverStuck"),
+    ("sdd-tool", "JakeB-5/sdd-tool", "https://github.com/JakeB-5/sdd-tool"),
     ("todo-flow", "JakeB-5/todo-flow", "https://github.com/JakeB-5/todo-flow"),
     ("effort-router", "acc0mplish/Effort-Router", "https://github.com/acc0mplish/Effort-Router"),
 ];
@@ -643,11 +647,36 @@ pub fn detect_environment(deps: &DetectDeps) -> EnvironmentReport {
         },
     );
 
+    let sdd_bin = find_on_path("sdd", &search_dirs);
+    let sdd_skill = skill_file_in(&home_dir, "sdd-start", &SKILL_COMPANION_DIRS).or_else(|| {
+        deps.repo_dir.as_ref().and_then(|r| {
+            let sdd_dir = r.join(".sdd");
+            if sdd_dir.is_dir() {
+                return Some(sdd_dir.to_string_lossy().into_owned());
+            }
+            skill_file_in(r, "sdd-start", &SKILL_COMPANION_DIRS)
+        })
+    });
+    companions.insert(
+        "sdd-tool".to_string(),
+        CompanionStatus {
+            id: "sdd-tool".to_string(),
+            installed: sdd_bin.is_some() || sdd_skill.is_some(),
+            required: false,
+            role: "신규 프로젝트·최초 진행 시 스펙·설계·작업 분해(.sdd/) 작성 CLI + 스킬".to_string(),
+            detail: sdd_bin
+                .or(sdd_skill)
+                .unwrap_or_else(|| "미설치".to_string()),
+            install_hint: Some(SDD_TOOL_INSTALL_CMD.to_string()),
+            guide_url: Some(SDD_TOOL_GUIDE_URL.to_string()),
+        },
+    );
+
     let skill_companions: [(&str, &str, &str, &str); 3] = [
         (
             "todo-flow",
             "todo",
-            "요구사항 조사·할 일 트랙·완료조건(Acceptance) 문서 관리 스킬",
+            "코드가 쌓인 뒤 후속 작업·트랙 중복 점검·완료조건(Acceptance) 관리 스킬",
             "각 에이전트의 skills/todo/ 에 todo 스킬 폴더를 배치하거나 심볼릭 링크",
         ),
         (
@@ -1331,7 +1360,7 @@ pub fn role_fit_guide(slot: &RoleSlot) -> RoleFitGuide {
 // Step 2c: 동반 스킬 환경 비교 추천 (companion advisor)
 // ---------------------------------------------------------------------------
 
-const COMPANION_HOW_TO_USE: [(CompanionSkillId, &str); 4] = [
+const COMPANION_HOW_TO_USE: [(CompanionSkillId, &str); 5] = [
     (
         "mistology",
         "작업 착수 전에 \"과거 실수·연관 모듈 확인해줘\"라고 하면 저장소별 브리핑을 자동 조회하고, 완료 전 결합 파급도 점검합니다.",
@@ -1341,8 +1370,12 @@ const COMPANION_HOW_TO_USE: [(CompanionSkillId, &str); 4] = [
         "같은 오류가 3회 이상 반복될 때 \"neverstuck으로 탈출해줘\"라고 하면 원인 진단·프롬프트 재설계로 막힘 루프를 끊습니다.",
     ),
     (
+        "sdd-tool",
+        "신규 프로젝트나 큰 기능을 최초 진행할 때 `sdd init` 후 `/sdd-start`·`/sdd-spec`·`/sdd-tasks`(Codex는 `$sdd-*`)로 스펙과 초기 작업 목록(.sdd/)을 먼저 작성합니다.",
+    ),
+    (
         "todo-flow",
-        "중대형 작업 전에 \"할 일 트랙으로 잡아줘\"라고 하면 요구사항·완료 조건을 문서로 먼저 고정해 방향 이탈을 막습니다.",
+        "코드가 어느 정도 쌓인 뒤 후속 작업을 이어갈 때 \"할 일 트랙으로 잡아줘\"라고 하면 기존 트랙과 중복을 확인하고 완료 조건을 문서(.todo-flow/)로 고정합니다.",
     ),
     (
         "effort-router",
@@ -1482,7 +1515,50 @@ pub fn recommend_companion_tools(report: &EnvironmentReport) -> Vec<CompanionAdv
         });
     }
 
-    // 3) todo-flow — 멀티 워커·중대형 작업 전 요구사항 문서화
+    // 3) sdd-tool — 신규 프로젝트·최초 진행 시 스펙·설계·초기 작업 분해(.sdd/)
+    let (s_slug, s_url) = companion_repo("sdd-tool");
+    let sdd_guide = format!(
+        "Node.js(>=20) 환경에서 `{}` 실행 후 Claude Code(`/sdd-start`) 또는 Codex(`$sdd-start`)로 초기 스펙·작업을 작성하세요 — 가이드: {}",
+        SDD_TOOL_INSTALL_CMD, s_url
+    );
+    if installed("sdd-tool") {
+        out.push(CompanionAdvice {
+            id: "sdd-tool".into(),
+            name: "sdd-tool".into(),
+            verdict: CompanionVerdict::AlreadyInstalled,
+            reason: "이미 설치됨 — 신규 프로젝트·최초 진행 시 스펙(/sdd-spec)·작업 분해(/sdd-tasks)에 활용합니다.".into(),
+            how_to_use: how_to_use("sdd-tool").into(),
+            can_auto_install: false,
+            install_command: None,
+            install_guide: String::new(),
+            repo_slug: s_slug.into(),
+            repo_url: s_url.into(),
+        });
+    } else {
+        let sdd_fit = multi_cli || cli_installed("claude") || cli_installed("codex");
+        out.push(CompanionAdvice {
+            id: "sdd-tool".into(),
+            name: "sdd-tool".into(),
+            verdict: if sdd_fit {
+                CompanionVerdict::Recommended
+            } else {
+                CompanionVerdict::Optional
+            },
+            reason: if sdd_fit {
+                "신규 프로젝트·기능을 처음 착수할 때 헌법·스펙·설계·작업 목록(.sdd/)을 먼저 고정하는 데 적합합니다 (코드가 쌓인 뒤 후속 작업은 todo-flow 활용).".into()
+            } else {
+                "신규 프로젝트를 스펙 우선(SDD)으로 시작할 때 선택하세요 — Claude Code/Codex와 특히 잘 맞습니다.".into()
+            },
+            how_to_use: how_to_use("sdd-tool").into(),
+            can_auto_install: false,
+            install_command: None,
+            install_guide: sdd_guide,
+            repo_slug: s_slug.into(),
+            repo_url: s_url.into(),
+        });
+    }
+
+    // 4) todo-flow — 코드가 어느 정도 쌓인 뒤 후속 작업·트랙 이어가기
     let (t_slug, t_url) = companion_repo("todo-flow");
     let todo_guide = skill_folder_guide("todo", "SKILL.md", t_url);
     if installed("todo-flow") {
@@ -1490,7 +1566,7 @@ pub fn recommend_companion_tools(report: &EnvironmentReport) -> Vec<CompanionAdv
             id: "todo-flow".into(),
             name: "todo-flow".into(),
             verdict: CompanionVerdict::AlreadyInstalled,
-            reason: "이미 설치됨 — 할 일 트랙 문서로 요구사항·완료 조건을 관리합니다.".into(),
+            reason: "이미 설치됨 — 코드가 쌓인 프로젝트의 후속 작업 트랙·완료 조건을 관리합니다.".into(),
             how_to_use: how_to_use("todo-flow").into(),
             can_auto_install: false,
             install_command: None,
@@ -1509,9 +1585,9 @@ pub fn recommend_companion_tools(report: &EnvironmentReport) -> Vec<CompanionAdv
                 CompanionVerdict::Optional
             },
             reason: if useful {
-                "멀티 워커·중대형 기능 개발 전에 요구사항과 완료 조건을 문서로 먼저 고정해 방향 이탈을 막아줍니다.".into()
+                "코드가 어느 정도 쌓인 뒤 멀티 워커·후속 작업을 이어갈 때 기존 트랙 중복 점검과 완료 조건 고정에 유리합니다 (최초 착수는 sdd-tool 활용).".into()
             } else {
-                "단독 소규모 작업이면 생략 가능하며, 프로젝트가 커질 때 도입하면 좋습니다.".into()
+                "단독 소규모 작업이면 생략 가능하며, 코드가 쌓인 뒤 후속 작업 트랙을 관리할 때 도입하면 좋습니다.".into()
             },
             how_to_use: how_to_use("todo-flow").into(),
             can_auto_install: false,
@@ -2363,8 +2439,9 @@ mod tests {
         assert!(!report.secrets.env_set);
         assert!(report.secrets.secrets_file_exists);
         assert!(report.secrets.configured);
-        // 동반 스킬: todo 설치됨, neverstuck 미설치
+        // 동반 스킬: todo 설치됨, sdd-tool·neverstuck·mistology 미설치
         assert!(report.companions["todo-flow"].installed);
+        assert!(!report.companions["sdd-tool"].installed);
         assert!(!report.companions["neverstuck"].installed);
         assert!(!report.companions["mistology"].installed);
         // 추천: hc + pi + devin → zero-agy
@@ -2373,6 +2450,50 @@ mod tests {
         assert_eq!(report.recommendation.agy, 0);
         assert!(report.repo_hooks.is_none());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detect_sdd_tool_via_cli_or_repo_dir() {
+        // 1) PATH에 `sdd` CLI가 있으면 sdd-tool 감지
+        let home = fake_home("sdd-cli");
+        make_exec(&home.join("bin"), "sdd");
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), home.join("bin").to_string_lossy().into_owned());
+        let rep = detect_environment(&DetectDeps {
+            env: Some(env),
+            home_dir: Some(home.clone()),
+            path_dirs: None,
+            system_dirs: Some(vec![home.join("sysbin")]),
+            node_version: None,
+            node_sqlite_ok: None,
+            repo_dir: None,
+            orchestrator_root: None,
+        });
+        assert!(rep.companions["sdd-tool"].installed);
+        assert_eq!(
+            rep.companion_advice.iter().find(|a| a.id == "sdd-tool").unwrap().verdict,
+            CompanionVerdict::AlreadyInstalled
+        );
+        let _ = std::fs::remove_dir_all(&home);
+
+        // 2) 전역 sdd CLI 없이도 대상 저장소에 `.sdd/`가 있으면 감지
+        let home2 = fake_home("sdd-repo");
+        let repo = home2.join("target-repo");
+        std::fs::create_dir_all(repo.join(".sdd")).unwrap();
+        let mut env2 = BTreeMap::new();
+        env2.insert("PATH".to_string(), home2.join("bin").to_string_lossy().into_owned());
+        let rep2 = detect_environment(&DetectDeps {
+            env: Some(env2),
+            home_dir: Some(home2.clone()),
+            path_dirs: None,
+            system_dirs: Some(vec![home2.join("sysbin")]),
+            node_version: None,
+            node_sqlite_ok: None,
+            repo_dir: Some(repo),
+            orchestrator_root: None,
+        });
+        assert!(rep2.companions["sdd-tool"].installed);
+        let _ = std::fs::remove_dir_all(&home2);
     }
 
     #[test]
@@ -2802,12 +2923,16 @@ mod tests {
     #[test]
     fn companion_advice_verdicts_by_environment() {
         // ① 설치됨 — 전부 already_installed
-        let r = report_for(&["hc", "pi", "devin"], true, &["mistology", "neverstuck", "todo-flow", "effort-router"]);
-        assert_eq!(r.companion_advice.len(), 4);
+        let r = report_for(
+            &["hc", "pi", "devin"],
+            true,
+            &["mistology", "neverstuck", "sdd-tool", "todo-flow", "effort-router"],
+        );
+        assert_eq!(r.companion_advice.len(), 5);
         assert!(r.companion_advice.iter().all(|a| a.verdict == CompanionVerdict::AlreadyInstalled));
         assert!(r.companion_advice.iter().all(|a| a.install_command.is_none()));
 
-        // ② git 있음 + 코딩 CLI 있음(단일) — mistology 추천(cargo 없으면 수동)
+        // ② git 있음 + 코딩 CLI 있음(단일 pi) — mistology·neverstuck·effort-router 추천, sdd-tool·todo-flow 선택
         let r2 = report_for(&["pi"], true, &[]);
         let mist = r2.companion_advice.iter().find(|a| a.id == "mistology").unwrap();
         assert_eq!(mist.verdict, CompanionVerdict::Recommended);
@@ -2815,12 +2940,21 @@ mod tests {
         assert!(mist.install_guide.contains("Rust(rustup)"));
         let ns = r2.companion_advice.iter().find(|a| a.id == "neverstuck").unwrap();
         assert_eq!(ns.verdict, CompanionVerdict::Recommended);
+        let sdd = r2.companion_advice.iter().find(|a| a.id == "sdd-tool").unwrap();
+        assert_eq!(sdd.verdict, CompanionVerdict::Optional);
         let tf = r2.companion_advice.iter().find(|a| a.id == "todo-flow").unwrap();
         assert_eq!(tf.verdict, CompanionVerdict::Optional); // coding 1개 + 비멀티
         let er = r2.companion_advice.iter().find(|a| a.id == "effort-router").unwrap();
         assert_eq!(er.verdict, CompanionVerdict::Recommended); // 단일 세션 중심
 
-        // ③ git 없음 + 코딩 CLI 없음 — mistology·neverstuck optional, effort-router skip
+        // ②b claude 또는 codex 단독이어도 sdd-tool은 초기 착수용으로 추천
+        let r2b = report_for(&["claude"], true, &[]);
+        assert_eq!(
+            r2b.companion_advice.iter().find(|a| a.id == "sdd-tool").unwrap().verdict,
+            CompanionVerdict::Recommended
+        );
+
+        // ③ git 없음 + 코딩 CLI 없음 — mistology·neverstuck·sdd-tool optional, effort-router skip
         let r3 = report_for(&[], false, &[]);
         assert_eq!(
             r3.companion_advice.iter().find(|a| a.id == "mistology").unwrap().verdict,
@@ -2832,12 +2966,20 @@ mod tests {
             CompanionVerdict::Optional
         );
         assert_eq!(
+            r3.companion_advice.iter().find(|a| a.id == "sdd-tool").unwrap().verdict,
+            CompanionVerdict::Optional
+        );
+        assert_eq!(
             r3.companion_advice.iter().find(|a| a.id == "effort-router").unwrap().verdict,
             CompanionVerdict::SkipOverlap
         );
 
-        // ④ 멀티 CLI — todo-flow 추천, effort-router는 중복 생략(optional)
+        // ④ 멀티 CLI — sdd-tool(초기 착수)·todo-flow(후속 작업) 모두 추천, effort-router는 중복 생략(optional)
         let r4 = report_for(&["hc", "pi", "devin"], true, &[]);
+        assert_eq!(
+            r4.companion_advice.iter().find(|a| a.id == "sdd-tool").unwrap().verdict,
+            CompanionVerdict::Recommended
+        );
         assert_eq!(
             r4.companion_advice.iter().find(|a| a.id == "todo-flow").unwrap().verdict,
             CompanionVerdict::Recommended
@@ -2857,9 +2999,10 @@ mod tests {
     #[test]
     fn companion_advice_carries_verified_repo_urls() {
         let r = report_for(&["hc", "pi"], true, &[]);
-        let expect: [(&str, &str, &str); 4] = [
+        let expect: [(&str, &str, &str); 5] = [
             ("mistology", "chldbwnstm/mistology", "https://github.com/chldbwnstm/mistology"),
             ("neverstuck", "chldbwnstm/NeverStuck", "https://github.com/chldbwnstm/NeverStuck"),
+            ("sdd-tool", "JakeB-5/sdd-tool", "https://github.com/JakeB-5/sdd-tool"),
             ("todo-flow", "JakeB-5/todo-flow", "https://github.com/JakeB-5/todo-flow"),
             ("effort-router", "acc0mplish/Effort-Router", "https://github.com/acc0mplish/Effort-Router"),
         ];
