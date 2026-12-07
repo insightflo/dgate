@@ -2724,6 +2724,27 @@ mod tests {
     }
 
     #[test]
+    fn embedded_web_html_contains_mobile_compact_chat_contract() {
+        for needle in [
+            "body.mtab-chat .topchrome",
+            "body.mtab-chat.mob-kb .app",
+            "data-lc-act=\"quick-toggle\"",
+            "data-lc-act=\"meta-toggle\"",
+            "lc-quick-open",
+            "lc-meta-open",
+            "function autoSizeLeadTextarea()",
+            "dgate.lead.mobQuick",
+            "dgate.lead.mobMeta",
+            "--mob-vvh",
+        ] {
+            assert!(
+                WEB_HTML.contains(needle),
+                "모바일 채팅 컴팩트 레이아웃 계약 누락: {needle}"
+            );
+        }
+    }
+
+    #[test]
     fn tasks_json_lists_items_with_done_flags() {
         let dir = tempfile::tempdir().expect("temp tasks repo");
         std::fs::write(dir.path().join("TODO.md"), "- [x] 파서 확장\n- [ ] 웹 UI 표시\n- [ ] README 동기화\n").expect("write TODO.md");
