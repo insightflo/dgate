@@ -7,7 +7,7 @@
 //! 안전 원칙:
 //! - **기본 OFF**: `--auto-wake` 또는 웹 UI 저장소별 토글로 켠 저장소만 자동 발송.
 //! - **살아 있는 `hc` 리드 전용**: 리드 세션 자체가 없으면 새 세션을 임의로 기동하지 않는다.
-//! - **폭주 차단 3중 가드**: 유예 시간(`idle_grace_secs`, 기본 60s) + 쿨다운(`cooldown_secs`, 기본 300s)
+//! - **폭주 차단 3중 가드**: 유예 시간(`idle_grace_secs` 기본 60s / `solo_grace_secs` 기본 180s) + 쿨다운(`cooldown_secs`, 기본 300s)
 //!   + 연속 깨우기 상한(`max_consecutive`, 기본 3회 — 하위 워커 기동이나 TODO 진전 시 자동 리셋).
 //! - **인플라이트 잠금**: `hc send` 전송 중 중복 발송을 막고 SSE 폴러를 차단하지 않는다.
 
@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 pub const DEFAULT_IDLE_GRACE_SECS: u64 = 60;
+pub const DEFAULT_SOLO_GRACE_SECS: u64 = 180;
 pub const DEFAULT_COOLDOWN_SECS: u64 = 300;
 pub const DEFAULT_MAX_CONSECUTIVE: u32 = 3;
 
@@ -24,8 +25,10 @@ pub const DEFAULT_MAX_CONSECUTIVE: u32 = 3;
 pub struct WakeConfig {
     /// `--auto-wake` 지정 시 모든 관측 저장소에 기본 ON, 미지정 시 기본 OFF.
     pub default_enabled: bool,
-    /// 조건 충족 상태가 이 시간(초) 이상 유지돼야 자동 깨움(워커 스폰 전 초기 탐색 오탐 방지).
+    /// 리드 유휴(`lead_idle`) 상태가 이 시간(초) 이상 유지돼야 자동 깨움.
     pub idle_grace_secs: u64,
+    /// 리드 단독 작업(`lead_solo`) 상태가 이 시간(초) 이상 유지돼야 자동 깨움(웨이브 전환·브리프 작성 오탐 방지).
+    pub solo_grace_secs: u64,
     /// 같은 저장소 연속 자동 깨움 사이 최소 간격(초).
     pub cooldown_secs: u64,
     /// 하위 워커 기동·TODO 진전 없이 허용하는 최대 연속 자동 깨움 횟수(초과 시 안전 정지).
@@ -37,6 +40,7 @@ impl Default for WakeConfig {
         Self {
             default_enabled: false,
             idle_grace_secs: DEFAULT_IDLE_GRACE_SECS,
+            solo_grace_secs: DEFAULT_SOLO_GRACE_SECS,
             cooldown_secs: DEFAULT_COOLDOWN_SECS,
             max_consecutive: DEFAULT_MAX_CONSECUTIVE,
         }
@@ -176,7 +180,8 @@ impl WakeManager {
                 Vec::new(),
             );
         };
-        let grace_ms = (self.config.idle_grace_secs as i64).saturating_mul(1000);
+        let idle_grace_ms = (self.config.idle_grace_secs as i64).saturating_mul(1000);
+        let solo_grace_ms = (self.config.solo_grace_secs as i64).saturating_mul(1000);
         let cooldown_ms = (self.config.cooldown_secs as i64).saturating_mul(1000);
 
         let mut repos_json: BTreeMap<String, Value> = BTreeMap::new();
@@ -212,6 +217,11 @@ impl WakeManager {
                     st.last_remaining = Some(remaining);
                     let idle_since = *st.idle_since_ms.get_or_insert(now_ms);
                     let idle_elapsed = now_ms.saturating_sub(idle_since);
+                    let grace_ms = if reason == "lead_solo" {
+                        solo_grace_ms
+                    } else {
+                        idle_grace_ms
+                    };
 
                     if st.in_flight {
                         "waking"
@@ -351,6 +361,7 @@ impl WakeManager {
         let summary = json!({
             "default_enabled": self.config.default_enabled,
             "idle_grace_secs": self.config.idle_grace_secs,
+            "solo_grace_secs": self.config.solo_grace_secs,
             "cooldown_secs": self.config.cooldown_secs,
             "max_consecutive": self.config.max_consecutive,
             "repos": repos_json,
@@ -499,9 +510,9 @@ pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -
         }
     }
     let guidance = if reason == "lead_solo" {
-        "파일 영역이 겹치지 않는 TODO들을 격리 워크트리·하위 워커(dg dispatch / hc run)로 병렬 배차해 진행해 주세요. (직렬 진행이 불가피하거나 사용자 확인 대기 중이면 임의 진행하지 말고 사유만 보고해 주세요.)"
+        "파일 영역이 겹치지 않는 TODO들을 격리 워크트리·하위 워커(dg dispatch / hc run)로 병렬 배차해 끝까지 완료해 주세요. 깨워서 작업을 재개하는 것이므로 설계·선택지가 나와도 사용자 결정을 기다리며 멈추지 말고, 권장안(합리적 기본값)으로 자율 결정해 연속 진행한 뒤 최종 보고에 결정 내용만 정리해 주세요. (단, 되돌리기 어려운 파괴적 외부 작업이나 로컬에 없는 인증 정보·시크릿이 꼭 필요한 항목만 건너뛰고 나머지 TODO를 계속 진행하세요.)"
     } else {
-        "현재 상태를 확인하고 다음 미완료 TODO를 진행해 주세요. 독립 작업이 2건 이상이면 하위 워커를 병렬 배차해 주세요. (이미 보류·사용자 확인 대기 중이면 임의 진행하지 말고 사유만 보고해 주세요.)"
+        "현재 상태를 확인하고 남은 TODO를 끝까지 연속 진행해 주세요. 독립 작업이 2건 이상이면 격리 워크트리·하위 워커(dg dispatch / hc run)로 병렬 배차하세요. 깨워서 작업을 시키는 것이므로 중간에 사용자 확인·결정을 물으며 멈추지 말고, 권장안(합리적 기본값)으로 자율 선택해 완료까지 진행한 뒤 최종 보고에 결정 내역을 요약해 주세요. (되돌리기 어려운 파괴적 외부 작업이나 누락된 인증·시크릿이 필요한 항목만 건너뛰고 나머지 TODO를 계속 처리하세요.)"
     };
     lines.push(guidance.to_string());
     lines.join("\n")
@@ -564,6 +575,7 @@ mod tests {
         let mgr = WakeManager::new(WakeConfig {
             default_enabled: true,
             idle_grace_secs: 60,
+            solo_grace_secs: 180,
             cooldown_secs: 300,
             max_consecutive: 3,
         });
@@ -572,23 +584,32 @@ mod tests {
         let (s_single, due_single) = mgr.evaluate(&[single.clone()], 1_000_000);
         assert!(due_single.is_empty());
         assert_eq!(s_single["repos"]["/tmp/sample-repo"]["state"], "lead_working");
-        let (_, due_single2) = mgr.evaluate(&[single], 1_200_000);
+        let (_, due_single2) = mgr.evaluate(&[single], 1_300_000);
         assert!(due_single2.is_empty());
 
-        // 리드 혼자 작업 중(active=true) + 하위 에이전트 0개 + 미완료 TODO 2건 → lead_solo 유예 시작!
+        // 리드 혼자 작업 중(active=true) + 하위 에이전트 0개 + 미완료 TODO 2건 → lead_solo 180s 유예 시작!
         let solo = obs(2, 0, Some(("t10", true)));
         let (s0, due0) = mgr.evaluate(&[solo.clone()], 2_000_000);
         assert!(due0.is_empty());
         assert_eq!(s0["repos"]["/tmp/sample-repo"]["state"], "grace");
         assert_eq!(s0["repos"]["/tmp/sample-repo"]["trigger_reason"], "lead_solo");
+        assert_eq!(s0["repos"]["/tmp/sample-repo"]["grace_remaining_secs"], 180);
+        assert_eq!(s0["solo_grace_secs"], 180);
 
-        // 60초 경과 → 병렬 배차 깨우기 자동 발송!
-        let (s1, due1) = mgr.evaluate(&[solo], 2_060_000);
+        // 60초·179초 경과 시점에는 아직 웨이브 전환 유예 중(미발송)
+        let (s_mid, due_mid) = mgr.evaluate(&[solo.clone()], 2_179_000);
+        assert!(due_mid.is_empty());
+        assert_eq!(s_mid["repos"]["/tmp/sample-repo"]["state"], "grace");
+        assert_eq!(s_mid["repos"]["/tmp/sample-repo"]["grace_remaining_secs"], 1);
+
+        // 180초 경과 → 병렬 배차 깨우기 자동 발송!
+        let (s1, due1) = mgr.evaluate(&[solo], 2_180_000);
         assert_eq!(due1.len(), 1);
         assert_eq!(due1[0].lead_address, "t10");
         assert_eq!(due1[0].reason, "lead_solo");
         assert!(due1[0].message.contains("[dgate 병렬 배차 깨우기]"));
         assert!(due1[0].message.contains("리드 혼자 작업 중"));
+        assert!(due1[0].message.contains("권장안(합리적 기본값)으로 자율 결정"));
         assert_eq!(s1["repos"]["/tmp/sample-repo"]["state"], "waking");
     }
 
@@ -597,6 +618,7 @@ mod tests {
         let mgr = WakeManager::new(WakeConfig {
             default_enabled: false,
             idle_grace_secs: 60,
+            solo_grace_secs: 180,
             cooldown_secs: 300,
             max_consecutive: 2,
         });
@@ -653,6 +675,7 @@ mod tests {
         let mgr = WakeManager::new(WakeConfig {
             default_enabled: true,
             idle_grace_secs: 30,
+            solo_grace_secs: 30,
             cooldown_secs: 60,
             max_consecutive: 1,
         });
@@ -721,7 +744,8 @@ mod tests {
         assert_eq!(pending.reason, "lead_solo");
         assert!(pending.message.contains("[dgate 병렬 배차 요청]"));
         assert!(pending.message.contains("남은 작업 1"));
-        assert!(pending.message.contains("사용자 확인 대기 중이면"));
+        assert!(pending.message.contains("사용자 결정을 기다리며 멈추지 말고"));
+        assert!(!pending.message.contains("사용자 확인 대기 중이면"));
         // 인플라이트 중 중복 요청 차단
         assert_eq!(
             mgr.begin_manual_wake("/tmp/sample-repo", None, false).unwrap_err().0,

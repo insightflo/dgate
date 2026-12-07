@@ -2711,6 +2711,9 @@ pub struct LiveSyncSnapshotter {
     subagent_cache: HashMap<String, TranscriptCacheEntry>,
     /// 최근 `hc ls`의 터미널별 parent 주소(서브리드→리드 체인 추적용, 관측 대상 외 터미널 포함).
     terminal_parents: HashMap<String, String>,
+    /// 최근 `hc ls`의 활성(live) 자식 터미널 목록(`parent`가 있고 `done`/`idle`/`error`가 아닌 것).
+    /// `bash` 래퍼 자문/검증기·코더가 OS 워커로 잡히기 전후에도 리드 산하 활성 하위 작업으로 집계한다.
+    live_child_terminals: Vec<HcTerminalSummary>,
     in_flight: bool,
     stopped: bool,
 }
@@ -2733,6 +2736,7 @@ impl LiveSyncSnapshotter {
             screen_cache: HashMap::new(),
             subagent_cache: HashMap::new(),
             terminal_parents: HashMap::new(),
+            live_child_terminals: Vec::new(),
             in_flight: false,
             stopped: false,
         }
@@ -2763,6 +2767,32 @@ impl LiveSyncSnapshotter {
                 None => return Some(cur),
             }
         }
+    }
+
+    /// 지정한 리드 주소 집합(`lead_addrs`) 산하에서 현재 실행 중인 `hc` 자식 터미널 주소 목록을 반환한다.
+    /// 직계 자식뿐 아니라 서브리드→자식 등 다단계 조상 체인(`top_level_ancestor`)까지 포함한다.
+    pub fn live_descendant_terminals<'a>(&'a self, lead_addrs: &HashSet<&str>) -> Vec<&'a str> {
+        if lead_addrs.is_empty() {
+            return Vec::new();
+        }
+        self.live_child_terminals
+            .iter()
+            .filter(|t| {
+                if lead_addrs.contains(t.address.as_str()) {
+                    return false;
+                }
+                let direct = t
+                    .parent
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| lead_addrs.contains(p));
+                let ancestor = self
+                    .top_level_ancestor(&t.address)
+                    .is_some_and(|top| lead_addrs.contains(top.as_str()));
+                direct || ancestor
+            })
+            .map(|t| t.address.as_str())
+            .collect()
     }
 
     /// 현재 캐시 상태를 그대로 병합한 스냅숏(네트워크·프로세스 호출 없음).
@@ -2807,6 +2837,22 @@ impl LiveSyncSnapshotter {
                     let p = t.parent.as_deref().map(str::trim).filter(|p| !p.is_empty())?;
                     Some((t.address.clone(), p.to_string()))
                 })
+                .collect();
+            self.live_child_terminals = ts
+                .iter()
+                .filter(|t| {
+                    let has_parent = t
+                        .parent
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|p| !p.is_empty());
+                    let is_live_state =
+                        matches!(t.state.as_deref(), None | Some("live" | "running"));
+                    let is_active_status =
+                        !matches!(t.status.as_deref(), Some("done" | "idle" | "error"));
+                    has_parent && is_live_state && is_active_status
+                })
+                .cloned()
                 .collect();
         }
         let repo_scope_str = self.repo_filter_dir.as_deref().and_then(|p| p.to_str());
@@ -5333,6 +5379,52 @@ mod tests {
             detail.cwd.as_deref(),
             Some("/Users/tester/Projects/skills/sample_bridge")
         );
+    }
+
+    #[test]
+    fn snapshotter_tracks_live_descendant_terminals_including_bash_wrappers() {
+        let _g: MutexGuard<'_, ()> = env_lock();
+        let tmp = temp_dir("live-descendants");
+        std::fs::create_dir_all(&tmp).unwrap();
+        isolate_env(&tmp);
+
+        struct MockLs {
+            ls_json: String,
+        }
+        impl HcExecRunner for MockLs {
+            fn exec(&self, bin: &str, args: &[&str], _timeout_ms: u64) -> Result<String, String> {
+                if bin == "hc" && args.first().copied() == Some("ls") {
+                    return Ok(self.ls_json.clone());
+                }
+                Err("not mocked".to_string())
+            }
+        }
+
+        let ls_json = serde_json::json!({
+            "terminals": [
+                {"address": "t155", "agent": "antigravity", "state": "live", "status": "working", "cwd": tmp.to_string_lossy()},
+                {"address": "t7b3", "agent": "bash", "name": "advisor-g1", "parent": "t155", "state": "live", "cwd": tmp.to_string_lossy()},
+                {"address": "t7sub", "agent": "dg", "name": "sublead-a", "parent": "t155", "state": "live", "cwd": tmp.to_string_lossy()},
+                {"address": "t7gc", "agent": "bash", "name": "verifier-a", "parent": "t7sub", "state": "live", "cwd": tmp.to_string_lossy()},
+                {"address": "t7done", "agent": "bash", "name": "advisor-done", "parent": "t155", "state": "live", "status": "done", "cwd": tmp.to_string_lossy()},
+                {"address": "t7fin", "agent": "bash", "name": "advisor-fin", "parent": "t155", "state": "finished", "cwd": tmp.to_string_lossy()},
+                {"address": "t999", "agent": "bash", "name": "other-repo", "parent": "tother", "state": "live", "cwd": tmp.to_string_lossy()}
+            ]
+        })
+        .to_string();
+
+        let mut opts = LiveSyncOptions::new(tmp.clone());
+        opts.exec_runner = Arc::new(MockLs { ls_json });
+        opts.proc_lister = Arc::new(|| Some(String::new()));
+        let mut snap = LiveSyncSnapshotter::new(opts);
+        let _ = snap.tick_now();
+
+        let leads: HashSet<&str> = ["t155"].into_iter().collect();
+        let mut desc = snap.live_descendant_terminals(&leads);
+        desc.sort();
+        assert_eq!(desc, vec!["t7b3", "t7gc", "t7sub"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
 }

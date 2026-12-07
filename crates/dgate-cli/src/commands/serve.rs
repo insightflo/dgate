@@ -30,6 +30,7 @@ use crate::commands::cf_access::{
 use crate::commands::lead_wake::{
     LeadCandidate, PendingWake, RepoWakeObservation, WakeConfig, WakeManager,
     DEFAULT_COOLDOWN_SECS, DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE,
+    DEFAULT_SOLO_GRACE_SECS,
 };
 use crate::util::prelude::*;
 use crate::commands::footprint::PipelineScopeLookup;
@@ -1416,7 +1417,9 @@ fn collect_wake_observations(
         });
 
         // 하위 에이전트(리드 본인 제외)만 실행 중으로 센다 — 리드 혼자 작업 중(sub=0)인 상태를 감지하기 위함.
+        // OS/CLI 워커 목록과 `hc ls`의 live 자식 터미널(bash 래퍼 자문/검증기·코더 포함)을 중복 제거 후 합산한다.
         let mut active_sub_agents = 0usize;
+        let mut counted_hc_addrs: HashSet<&str> = HashSet::new();
         for (idx, w) in all_workers.iter().enumerate() {
             if w.slot == LiveWorkerSlot::Lead {
                 continue;
@@ -1433,6 +1436,17 @@ fn collect_wake_observations(
                         .is_some_and(|top| lead_addrs.contains(top.as_str()))
             });
             if same_root || same_tag || owned_by_lead {
+                active_sub_agents += 1;
+                if is_hc_lead_addr(&w.address) {
+                    counted_hc_addrs.insert(w.address.as_str());
+                }
+                if let Some(term) = w.terminal_address.as_deref().filter(|s| !s.is_empty()) {
+                    counted_hc_addrs.insert(term);
+                }
+            }
+        }
+        for child_addr in snapshotter.live_descendant_terminals(&lead_addrs) {
+            if counted_hc_addrs.insert(child_addr) {
                 active_sub_agents += 1;
             }
         }
@@ -2448,6 +2462,15 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         })?,
     }
     .clamp(10, 3600);
+    let auto_wake_solo_secs: u64 = match optional_flag(args, "auto-wake-solo-secs") {
+        None => DEFAULT_SOLO_GRACE_SECS,
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!(
+                "invalid --auto-wake-solo-secs \"{raw}\" (expected integer secs)"
+            )))
+        })?,
+    }
+    .clamp(10, 3600);
     let auto_wake_cooldown_secs: u64 = match optional_flag(args, "auto-wake-cooldown-secs") {
         None => DEFAULT_COOLDOWN_SECS,
         Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
@@ -2469,13 +2492,14 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let wake_mgr = Arc::new(WakeManager::new(WakeConfig {
         default_enabled: auto_wake_default,
         idle_grace_secs: auto_wake_idle_secs,
+        solo_grace_secs: auto_wake_solo_secs,
         cooldown_secs: auto_wake_cooldown_secs,
         max_consecutive: auto_wake_max,
     }));
     if auto_wake_default {
         println!(
-            "[dg serve] auto-wake enabled by default (idle grace {}s, cooldown {}s, max {})",
-            auto_wake_idle_secs, auto_wake_cooldown_secs, auto_wake_max
+            "[dg serve] auto-wake enabled by default (idle grace {}s, solo grace {}s, cooldown {}s, max {})",
+            auto_wake_idle_secs, auto_wake_solo_secs, auto_wake_cooldown_secs, auto_wake_max
         );
     }
 
@@ -3023,6 +3047,109 @@ mod tests {
         let no_lead = send_post("/api/wake/now", &format!("127.0.0.1:{port}"), &now_body);
         assert!(no_lead.starts_with("HTTP/1.1 200 OK\r\n"), "{no_lead}");
         assert!(no_lead.contains(r#""code":"no_lead""#), "{no_lead}");
+    }
+
+    #[test]
+    fn collect_wake_observations_counts_hc_children_without_double_counting() {
+        use dgate_core::live_sync::{HcExecRunner, LiveSyncOptions};
+
+        let (_d, root) = make_git_repo_with_todo("wake-hc-child", "- [ ] task 1\n- [ ] task 2\n");
+        let canon = root.canonicalize().unwrap();
+        let canon_str = canon.to_string_lossy().into_owned();
+
+        struct MockHc(String);
+        impl HcExecRunner for MockHc {
+            fn exec(&self, bin: &str, args: &[&str], _timeout_ms: u64) -> Result<String, String> {
+                if bin == "hc" && args.first().copied() == Some("ls") {
+                    return Ok(self.0.clone());
+                }
+                Err("not mocked".to_string())
+            }
+        }
+        // t10(리드) 산하에 live 자식 2개: t11(이미 OS 워커로 잡힌 코더), t12(bash 래퍼 자문 — OS 워커 미노출)
+        let ls_json = json!({
+            "terminals": [
+                {"address": "t10", "agent": "antigravity", "state": "live", "status": "working", "cwd": canon_str},
+                {"address": "t11", "agent": "dg", "name": "coder-a", "parent": "t10", "state": "live", "cwd": canon_str},
+                {"address": "t12", "agent": "bash", "name": "advisor-g1", "parent": "t10", "state": "live", "cwd": canon_str}
+            ]
+        })
+        .to_string();
+        let mut opts = LiveSyncOptions::new(canon.clone());
+        opts.exec_runner = Arc::new(MockHc(ls_json));
+        opts.proc_lister = Arc::new(|| Some(String::new()));
+        let mut snapshotter = LiveSyncSnapshotter::new(opts);
+        let _ = snapshotter.tick_now();
+
+        let make_worker = |addr: &str,
+                           owner: Option<&str>,
+                           term: Option<&str>,
+                           slot: LiveWorkerSlot,
+                           name: &str,
+                           cli: &str| LiveWorkerInfo {
+            slot,
+            badge: name.to_string(),
+            short_model: cli.to_string(),
+            model_name: cli.to_string(),
+            address: addr.to_string(),
+            owner_address: owner.map(str::to_string),
+            terminal_address: term.map(str::to_string),
+            name: name.to_string(),
+            cwd: Some(canon_str.clone()),
+            repo_tag: "wake-hc-child".to_string(),
+            activity: String::new(),
+            status: Some("working".to_string()),
+            turn: None,
+            cli: cli.to_string(),
+            model: None,
+            effort: None,
+            subagent_warning: None,
+            recent_io: Vec::new(),
+            recent_output: Vec::new(),
+        };
+        let lead = make_worker("t10", None, None, LiveWorkerSlot::Lead, "lead", "agy");
+        let os_coder = make_worker(
+            "pid:99999",
+            Some("t10"),
+            Some("t11"),
+            LiveWorkerSlot::Coder,
+            "coder-a",
+            "devin",
+        );
+        let local_repo = json!({
+            "name": "wake-hc-child",
+            "tasks": collect_tasks_json(&canon),
+        });
+        let all_workers = vec![lead.clone(), os_coder];
+        let leads = vec![&all_workers[0]];
+        let mut cache = TaskRepoCache::default();
+        let obs = collect_wake_observations(
+            &canon,
+            &local_repo,
+            &[],
+            &all_workers,
+            &leads,
+            &snapshotter,
+            &mut cache,
+        );
+        assert_eq!(obs.len(), 1);
+        // t11(os_coder 중복 제거) + t12(bash 래퍼 live 자식) = 정확히 2개!
+        assert_eq!(obs[0].active_sub_agents, 2);
+
+        // OS 워커가 0개여도 t11·t12 live 자식 터미널 2개가 그대로 잡혀 sub=0 오탐을 막는다.
+        let lead_only = vec![lead];
+        let leads2 = vec![&lead_only[0]];
+        let obs2 = collect_wake_observations(
+            &canon,
+            &local_repo,
+            &[],
+            &lead_only,
+            &leads2,
+            &snapshotter,
+            &mut cache,
+        );
+        assert_eq!(obs2[0].active_sub_agents, 2);
+        assert_eq!(obs2[0].auto_wake_reason(), None);
     }
 
     #[test]

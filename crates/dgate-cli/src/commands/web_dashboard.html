@@ -3462,7 +3462,7 @@
     }
     return `<div class="wake-row${alertCls}">
       <span class="wake-pill ${pillCls}">${esc(pillText)}</span>
-      <button class="task-btn wake-btn${enabled ? ' on' : ''}" type="button" data-task-act="wake-toggle" data-path="${esc(b.path)}"${busy ? ' disabled' : ''} title="하위 에이전트가 0개일 때 리드 유휴(TODO≥1) 또는 리드 단독 작업(TODO≥2) 상태를 자동 깨움">자동 깨우기 ${enabled ? 'ON' : 'OFF'}</button>
+      <button class="task-btn wake-btn${enabled ? ' on' : ''}" type="button" data-task-act="wake-toggle" data-path="${esc(b.path)}"${busy ? ' disabled' : ''} title="하위 에이전트 0개일 때 리드 유휴(TODO≥1, 60s) 또는 단독 작업(TODO≥2, 180s)을 깨워 권장안으로 끝까지 자율 진행">자동 깨우기 ${enabled ? 'ON' : 'OFF'}</button>
       <button class="task-btn wake-btn primary" type="button" data-task-act="wake-now" data-path="${esc(b.path)}"${canWakeNow ? '' : ' disabled'} title="${esc(wakeTitle)}">리드 깨우기</button>
       ${noteHtml}
     </div>`;
