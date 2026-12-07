@@ -813,6 +813,19 @@
   .task-badge { font-size: 9px; font-weight: 800; letter-spacing: .6px; text-transform: uppercase; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--soft); white-space: nowrap; }
   .task-btn { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 7px; padding: 3px 8px; font-size: 10.5px; cursor: pointer; font-family: inherit; white-space: nowrap; }
   .task-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+  .wake-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; background: rgba(148,163,184,.045); }
+  body.mode-factory .wake-row { background: #f8fafc; }
+  .wake-row.alert { border-color: rgba(245,158,11,.42); background: rgba(245,158,11,.07); }
+  body.mode-factory .wake-row.alert { border-color: #f59e0b; background: #fffbeb; }
+  .wake-pill { font-size: 10px; font-weight: 750; color: var(--soft); margin-right: auto; }
+  .wake-pill.warn { color: var(--amber); }
+  .wake-pill.ok { color: var(--teal); }
+  .wake-pill.err { color: var(--rose); }
+  .wake-btn.on { border-color: rgba(45,212,191,.5); color: var(--teal); background: rgba(45,212,191,.09); }
+  .wake-btn.primary { border-color: rgba(56,189,248,.48); color: var(--cyan); }
+  .wake-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .wake-note { width: 100%; color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+  .wake-note.err { color: var(--rose); }
   .task-btn.icon { padding: 3px 7px; font-weight: 850; }
   .task-btn.icon:hover { border-color: var(--rose); color: var(--rose); }
   .task-add { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 8px; }
@@ -3042,6 +3055,8 @@
   // 저장소별 "할 일 파일 위치"은 서버가 `<저장소>/.herdr/todo-path`에 들고 있다(브라우저가 바뀌어도 같다).
   // 화면은 스냅숏·GET 응답의 `todo_location`으로 알고, "적용"은 POST /api/tasks/location로 파일에 쓴다.
   const extraTaskData = new Map(); // 정규화 경로 → { tasks, name, error }
+  const wakeBusyPaths = new Set(); // 수동 깨우기/토글 요청 진행 중 경로
+  const wakeFeedback = new Map(); // 경로 → { text, err, at }
   let taskAddOpen = false;
   let taskLocOpenFor = null;
   let taskLocEl = null;
@@ -3237,6 +3252,56 @@
     });
     rz.addEventListener('dblclick', () => { pane.style.removeProperty('--tw-h'); writeWirePref('dgate.tasks.wtH', ''); });
   }
+  function wakeInfoOf(path) {
+    const repos = latest && latest.lead_wake && latest.lead_wake.repos;
+    return (repos && path && repos[path]) || null;
+  }
+  function wakeBarHtml(b, total, done) {
+    const remaining = Math.max(0, total - done);
+    const w = wakeInfoOf(b.path);
+    const enabled = !!(w && w.enabled);
+    const wakeCount = w ? num(w.wake_count) : 0;
+    const fb = wakeFeedback.get(b.path);
+    if (remaining === 0 && !enabled && wakeCount === 0 && !fb) return '';
+    const state = w ? String(w.state || 'no_lead') : 'no_lead';
+    const leadAddr = w && w.lead_address ? String(w.lead_address) : '';
+    const activeAgents = w ? num(w.active_agents) : 0;
+    const busy = wakeBusyPaths.has(b.path) || state === 'waking';
+    let pillText = '리드 대기';
+    let pillCls = '';
+    if (busy) { pillText = '리드 깨우는 중…'; pillCls = 'warn'; }
+    else if (state === 'working') { pillText = `에이전트 실행 중 (${activeAgents})`; pillCls = 'ok'; }
+    else if (state === 'grace') { pillText = `유휴 · ${num(w.grace_remaining_secs)}s 후 자동 깨움`; pillCls = 'warn'; }
+    else if (state === 'cooldown') { pillText = `깨움 완료 · 쿨다운 ${num(w.cooldown_remaining_secs)}s`; pillCls = 'ok'; }
+    else if (state === 'capped') { pillText = `연속 ${num(w.consecutive_wakes)}/${num(w.max_consecutive)}회 한도 정지`; pillCls = 'err'; }
+    else if (state === 'no_lead') { pillText = '살아 있는 리드 없음 (자동 기동 안 함)'; pillCls = 'warn'; }
+    else if (state === 'paused') { pillText = `유휴 · 남은 TODO ${remaining}건 (자동 OFF)`; pillCls = 'warn'; }
+    else if (state === 'complete') { pillText = '미완료 TODO 없음'; pillCls = 'ok'; }
+    const canWakeNow = !!leadAddr && activeAgents === 0 && remaining > 0 && !busy;
+    const wakeTitle = !leadAddr
+      ? '살아 있는 유휴 리드 세션(hc)이 없습니다'
+      : activeAgents > 0
+        ? '실행 중인 에이전트가 있어 대기 중입니다'
+        : remaining === 0
+          ? '미완료 TODO 항목이 없습니다'
+          : `${leadAddr} 리드 터미널에 남은 TODO 깨우기 전송`;
+    const alertCls = remaining > 0 && activeAgents === 0 && !busy ? ' alert' : '';
+    let noteHtml = '';
+    if (fb && fb.text) {
+      noteHtml = `<div class="wake-note${fb.err ? ' err' : ''}">${esc(fb.text)}</div>`;
+    } else if (w && w.last_wake_error) {
+      noteHtml = `<div class="wake-note err">최근 실패: ${esc(w.last_wake_error)}</div>`;
+    } else if (w && w.last_wake_at) {
+      const m = w.last_wake_mode === 'auto' ? '자동' : '수동';
+      noteHtml = `<div class="wake-note">최근 깨움 ${esc(w.last_wake_at)} → ${esc(w.last_wake_addr || '')} (${m} · 누적 ${wakeCount}회)</div>`;
+    }
+    return `<div class="wake-row${alertCls}">
+      <span class="wake-pill ${pillCls}">${esc(pillText)}</span>
+      <button class="task-btn wake-btn${enabled ? ' on' : ''}" type="button" data-task-act="wake-toggle" data-path="${esc(b.path)}"${busy ? ' disabled' : ''} title="TODO 잔여 + 실행 중 에이전트 0일 때 유휴 리드 자동 깨우기">자동 깨우기 ${enabled ? 'ON' : 'OFF'}</button>
+      <button class="task-btn wake-btn primary" type="button" data-task-act="wake-now" data-path="${esc(b.path)}"${canWakeNow ? '' : ' disabled'} title="${esc(wakeTitle)}">리드 깨우기</button>
+      ${noteHtml}
+    </div>`;
+  }
   function taskRepoBlockHtml(b, pinned) {
     const t = b.tasks;
     const total = t ? num(t.total) : 0;
@@ -3280,6 +3345,7 @@
       ${hidden > 0 ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="이 저장소의 할 일을 전부 표시">외 ${hidden}개 항목 보기</button></div>` : ''}
       ${expandable && expanded ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="처음 ${TASK_ITEMS_SHOWN}개만 표시">접기(상위 ${TASK_ITEMS_SHOWN}개)</button></div>` : ''}`;
     }
+    const wakeLine = wakeBarHtml(b, total, done);
     return `<div class="task-repo" data-repo-path="${esc(b.path)}">
       <div class="task-repo-head">
         <span style="min-width:0"><span class="task-repo-name" title="${esc(b.path)}">${esc(b.name)}</span><span class="task-repo-path">${esc(b.path)}</span></span>
@@ -3287,6 +3353,7 @@
       </div>
       ${gitLine}
       ${locLine}
+      ${wakeLine}
       ${body}
     </div>`;
   }
@@ -3414,6 +3481,50 @@
       pinnedTaskRepos = pinnedTaskRepos.filter(p => p !== path); writeTaskPins();
       if (!(extraTaskData.get(path) || {}).todo_location) extraTaskData.delete(path);
       render();
+      return;
+    }
+    if (act === 'wake-toggle' && path) {
+      const cur = !!(wakeInfoOf(path) && wakeInfoOf(path).enabled);
+      const next = !cur;
+      wakeBusyPaths.add(path);
+      wakeFeedback.delete(path);
+      render();
+      fetch('/api/wake/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: path, enabled: next }),
+      })
+        .then(r => r.json())
+        .then(d => {
+          if (!d || !d.ok) {
+            wakeFeedback.set(path, { text: (d && d.error) || '자동 깨우기 변경 실패', err: true });
+          } else {
+            wakeFeedback.set(path, { text: next ? '자동 깨우기 ON (유예 후 발송)' : '자동 깨우기 OFF', err: false });
+          }
+        })
+        .catch(() => wakeFeedback.set(path, { text: '요청 실패', err: true }))
+        .finally(() => { wakeBusyPaths.delete(path); render(); });
+      return;
+    }
+    if (act === 'wake-now' && path) {
+      wakeBusyPaths.add(path);
+      wakeFeedback.set(path, { text: '리드 터미널로 깨우기 전송 중…', err: false });
+      render();
+      fetch('/api/wake/now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: path }),
+      })
+        .then(r => r.json())
+        .then(d => {
+          if (!d || !d.ok) {
+            wakeFeedback.set(path, { text: (d && d.error) || '리드 깨우기 실패', err: true });
+          } else {
+            wakeFeedback.set(path, { text: `깨우기 전송 완료 → ${d.addr || ''} (남은 TODO ${num(d.remaining)}건)`, err: false });
+          }
+        })
+        .catch(() => wakeFeedback.set(path, { text: '전송 오류', err: true }))
+        .finally(() => { wakeBusyPaths.delete(path); render(); });
     }
   }
 

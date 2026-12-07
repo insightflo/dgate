@@ -10,6 +10,7 @@ pub mod dispatch_mode;
 pub mod footprint;
 pub mod gate;
 pub mod hook;
+pub mod lead_wake;
 pub mod merge_train;
 pub mod pipeline;
 pub mod reap;

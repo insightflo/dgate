@@ -92,6 +92,7 @@ dgate-tui                                        # 네이티브 ratatui TUI (현
 dgate-tui --demo                                 # 내장 데모 스냅숏 렌더 (DB·hc 불필요)
 dgate-tui --snapshot                             # 현재 상태 정적 프레임 stdout 출력
 dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보드 (Dark 토폴로지 · Light 팩토리)
+dg serve --port 4747 --auto-wake                 # 미완료 TODO가 남고 실행 중 에이전트가 없으면 살아 있는 유휴 리드 자동 깨우기 (60초 유예·5분 쿨다운·최대 3회)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
@@ -224,7 +225,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `wrap` | 워커 래핑 — 워치독(`--stall-ms`, `--stall-action kill\|warn`), 산출물 계약, 토큰·비용 수집, 자동 재시도, 원자 SSOT 커밋 |
 | `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0토큰 결정적 sublead 상태머신 |
 | `merge-train` | 직렬 머지 트레인 — CI 재실행 확인 및 sublead 머지 차단 가드 |
-| `serve` | localhost SSE 웹 대시보드 (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`, `--cf-access-team/aud/email`) |
+| `serve` | localhost SSE 웹 대시보드 (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`, `--cf-access-team/aud/email`, `--auto-wake`) |
 | `footprint` | `scan\|show` — 파일시스템 디스크·새 파일·DB·워커 범위 밖 변경 감사 |
 | `todo-location` | `<repo>/.herdr/todo-path` 등록/조회/해제 → 웹 할 일 패널 즉시 연동 |
 | `suggest-sublead` | 3축 신호 기반 sublead 분리·병렬 배치 추천 (LLM 0호출) |
@@ -345,10 +346,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **536건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **541건** | `cargo test --workspace` |
 | **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
 
-`npm test`로 **546건** 전수를 한 번에 실행합니다.
+`npm test`로 **551건** 전수를 한 번에 실행합니다.
 
 ---
 

@@ -23,9 +23,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::args::{optional_flag, ParsedArgs};
+use crate::args::{bool_flag, optional_flag, ParsedArgs};
 use crate::commands::cf_access::{
     is_loopback_host, is_loopback_origin, CfAccessConfig, CfAccessVerifier,
+};
+use crate::commands::lead_wake::{
+    LeadCandidate, PendingWake, RepoWakeObservation, WakeConfig, WakeManager,
+    DEFAULT_COOLDOWN_SECS, DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE,
 };
 use crate::util::prelude::*;
 use crate::commands::footprint::PipelineScopeLookup;
@@ -948,8 +952,9 @@ fn build_web_snapshot(
     task_repo_cache: &mut TaskRepoCache,
     system_cache: &mut SystemTelemetryCache,
     footprint: &mut FootprintState,
+    wake_mgr: &WakeManager,
     scope_tab_max: usize,
-) -> Value {
+) -> (Value, Vec<PendingWake>) {
     let mut merged = snapshotter.tick_now();
     let host_process_count = merged.workers.len();
     if let Some(dir) = repo_filter {
@@ -1216,6 +1221,16 @@ fn build_web_snapshot(
         &base_root,
         &local_repo_data["name"].as_str().unwrap_or("repo"),
     );
+    let wake_observations = collect_wake_observations(
+        &base_root,
+        &local_repo_data,
+        &task_repos,
+        &merged.workers,
+        &leads,
+        snapshotter,
+        task_repo_cache,
+    );
+    let (lead_wake_json, due_wakes) = wake_mgr.evaluate(&wake_observations, now_ms());
     let active_gates = vec![
         json!({
             "id": "g1-hook-guard",
@@ -1254,7 +1269,7 @@ fn build_web_snapshot(
         }),
     ];
 
-    json!({
+    let snap = json!({
         "timestamp": format_hms_utc_offset(now_ms()),
         "scope": scope,
         "db_live": db_live,
@@ -1281,11 +1296,444 @@ fn build_web_snapshot(
         "local_repo": local_repo_data,
         "task_repos": task_repos,
         "task_repos_seen": task_repos_seen,
+        "lead_wake": lead_wake_json,
         "system": system_data,
         "footprint": footprint_data,
         "host_process_count": host_process_count,
         "mapped_count": mapped_count,
-    })
+    });
+    (snap, due_wakes)
+}
+
+fn is_hc_lead_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && addr.len() <= 32
+        && addr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
+}
+
+fn parse_tasks_counts(tasks: &Value) -> (usize, usize, Option<String>, Vec<String>) {
+    let total = tasks.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let done = tasks.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let source_name = tasks
+        .get("source_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let open_samples = tasks
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|it| it.get("done").and_then(Value::as_bool) != Some(true))
+                .filter_map(|it| it.get("text").and_then(Value::as_str))
+                .take(5)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (done, total, source_name, open_samples)
+}
+
+/// 저장소별 TODO 잔여·활성 에이전트·살아 있는 유휴 `hc` 리드를 집계한다.
+fn collect_wake_observations(
+    base_root: &Path,
+    local_repo_data: &Value,
+    task_repos: &[Value],
+    all_workers: &[LiveWorkerInfo],
+    leads: &[&LiveWorkerInfo],
+    snapshotter: &LiveSyncSnapshotter,
+    task_repo_cache: &mut TaskRepoCache,
+) -> Vec<RepoWakeObservation> {
+    let mut repo_entries: Vec<(String, String, &Value)> = Vec::new();
+    let base_key = base_root.to_string_lossy().into_owned();
+    let base_name = local_repo_data
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("repo")
+        .to_string();
+    repo_entries.push((base_key, base_name, &local_repo_data["tasks"]));
+    for r in task_repos {
+        if let (Some(path), Some(name)) = (
+            r.get("path").and_then(Value::as_str),
+            r.get("repo").and_then(Value::as_str),
+        ) {
+            repo_entries.push((path.to_string(), name.to_string(), &r["tasks"]));
+        }
+    }
+
+    // 각 워커/리드의 cwd를 워크트리 루트 기준 정규 경로로 미리 해석한다.
+    let worker_roots: Vec<Option<String>> = all_workers
+        .iter()
+        .map(|w| {
+            w.cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| task_repo_cache.resolve_root(c).to_string_lossy().into_owned())
+        })
+        .collect();
+    let lead_roots: Vec<Option<String>> = leads
+        .iter()
+        .map(|l| {
+            l.cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| task_repo_cache.resolve_root(c).to_string_lossy().into_owned())
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(repo_entries.len());
+    for (repo_key, repo_name, tasks_val) in repo_entries {
+        let (done, total, source_name, open_samples) = parse_tasks_counts(tasks_val);
+
+        // 이 저장소에 속한 살아 있는 hc 리드 후보(경로 일치 우선, 그다음 repo_tag 일치).
+        let mut matched_leads: Vec<(&LiveWorkerInfo, bool)> = Vec::new();
+        for (idx, &l) in leads.iter().enumerate() {
+            if !is_hc_lead_addr(&l.address) {
+                continue;
+            }
+            let root_match = lead_roots[idx].as_deref() == Some(repo_key.as_str());
+            let tag_match = !repo_name.is_empty() && l.repo_tag == repo_name;
+            if root_match || tag_match {
+                matched_leads.push((l, root_match));
+            }
+        }
+        matched_leads.sort_by_key(|(_, exact)| if *exact { 0 } else { 1 });
+
+        let any_lead_exists = !matched_leads.is_empty();
+        let lead_addrs: HashSet<&str> = matched_leads
+            .iter()
+            .map(|(l, _)| l.address.as_str())
+            .collect();
+
+        let idle_lead = matched_leads.iter().find_map(|(l, _)| {
+            if matches!(l.status.as_deref(), Some("done" | "idle")) {
+                Some(LeadCandidate {
+                    address: l.address.clone(),
+                    cli: l.cli.clone(),
+                    active: false,
+                })
+            } else {
+                None
+            }
+        });
+
+        let mut active_agents = matched_leads
+            .iter()
+            .filter(|(l, _)| !matches!(l.status.as_deref(), Some("done" | "idle" | "error")))
+            .count();
+
+        for (idx, w) in all_workers.iter().enumerate() {
+            if w.slot == LiveWorkerSlot::Lead {
+                continue;
+            }
+            if matches!(w.status.as_deref(), Some("done" | "idle" | "error")) {
+                continue;
+            }
+            let same_root = worker_roots[idx].as_deref() == Some(repo_key.as_str());
+            let same_tag = !repo_name.is_empty() && w.repo_tag == repo_name;
+            let owned_by_lead = worker_owner_address(w).is_some_and(|owner| {
+                lead_addrs.contains(owner)
+                    || snapshotter
+                        .top_level_ancestor(owner)
+                        .is_some_and(|top| lead_addrs.contains(top.as_str()))
+            });
+            if same_root || same_tag || owned_by_lead {
+                active_agents += 1;
+            }
+        }
+
+        out.push(RepoWakeObservation {
+            repo_key,
+            repo_name,
+            source_name,
+            done,
+            total,
+            open_samples,
+            active_agents,
+            idle_lead,
+            any_lead_exists,
+        });
+    }
+    out
+}
+
+fn dispatch_wake_async(
+    wake_mgr: Arc<WakeManager>,
+    pending: PendingWake,
+    activity: Arc<PollActivity>,
+) {
+    std::thread::spawn(move || {
+        let outcome = run_capture(
+            LEAD_HC_BIN,
+            &["send", &pending.lead_address, &pending.message, "--json"],
+            15_000,
+        );
+        let (ok, err_msg) = match outcome {
+            Ok((true, _)) => (true, None),
+            Ok((false, out)) => (false, Some(out.trim().to_string())),
+            Err(e) if e.starts_with("timeout") => (
+                false,
+                Some("리드 터미널이 입력 중(초안)이라 15초 안에 깨우지 못했습니다.".to_string()),
+            ),
+            Err(e) => (false, Some(e)),
+        };
+        wake_mgr.finish_wake(
+            &pending.repo_key,
+            &pending.lead_address,
+            pending.mode,
+            ok,
+            err_msg.clone(),
+            now_ms(),
+        );
+        if ok {
+            println!(
+                "[dg serve] auto-wake {} → {} (remaining {}, attempt {}/{})",
+                pending.repo_name,
+                pending.lead_address,
+                pending.remaining,
+                pending.attempt,
+                pending.max_consecutive
+            );
+        } else {
+            eprintln!(
+                "[dg serve] auto-wake failed {} → {}: {}",
+                pending.repo_name,
+                pending.lead_address,
+                err_msg.as_deref().unwrap_or("unknown")
+            );
+        }
+        activity.touch_http();
+    });
+}
+
+fn handle_wake_toggle(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &HttpRequest,
+    port: u16,
+    wake_mgr: &Arc<WakeManager>,
+    activity: &Arc<PollActivity>,
+) {
+    if !is_local_json_write(req, port) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            json!({"error": "local JSON request required"}).to_string(),
+        );
+        return;
+    }
+    let Some(body) = read_body(reader, req, MAX_TODO_LOCATION_BODY) else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "body required"}).to_string(),
+        );
+        return;
+    };
+    let parsed: Result<Value, _> = serde_json::from_str(&body);
+    let fields = parsed.ok().and_then(|v| {
+        Some((
+            v.get("repo")?.as_str()?.to_string(),
+            v.get("enabled")?.as_bool()?,
+        ))
+    });
+    let Some((raw_repo, enabled)) = fields else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "repo (string) and enabled (bool) fields required"}).to_string(),
+        );
+        return;
+    };
+    match validate_tasks_repo(&raw_repo) {
+        Ok(root) => {
+            let repo_key = root.to_string_lossy().into_owned();
+            let res = wake_mgr.set_enabled(&repo_key, enabled);
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({"ok": true, "wake": res}).to_string(),
+            );
+        }
+        Err(msg) => write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": msg}).to_string(),
+        ),
+    }
+}
+
+fn handle_wake_now(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &HttpRequest,
+    port: u16,
+    shared_json: &Arc<Mutex<String>>,
+    wake_mgr: &Arc<WakeManager>,
+    activity: &Arc<PollActivity>,
+) {
+    if !is_local_json_write(req, port) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            json!({"error": "local JSON request required"}).to_string(),
+        );
+        return;
+    }
+    let Some(body) = read_body(reader, req, MAX_TODO_LOCATION_BODY) else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "body required"}).to_string(),
+        );
+        return;
+    };
+    let parsed: Result<Value, _> = serde_json::from_str(&body);
+    let fields = parsed.ok().and_then(|v| {
+        Some((
+            v.get("repo")?.as_str()?.to_string(),
+            v.get("addr").and_then(Value::as_str).map(str::to_string),
+            v.get("force").and_then(Value::as_bool).unwrap_or(false),
+        ))
+    });
+    let Some((raw_repo, explicit_addr, force)) = fields else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "repo field required"}).to_string(),
+        );
+        return;
+    };
+    let root = match validate_tasks_repo(&raw_repo) {
+        Ok(r) => r,
+        Err(msg) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": msg}).to_string(),
+            );
+            return;
+        }
+    };
+    let allowed_leads = lead_addresses(shared_json);
+    if let Some(ref addr) = explicit_addr {
+        if !lead_addr_allowed(addr, &allowed_leads) {
+            write_json_response(
+                stream,
+                "403 Forbidden",
+                json!({"error": "addr is not a live lead"}).to_string(),
+            );
+            return;
+        }
+    }
+    let repo_key = root.to_string_lossy().into_owned();
+    let pending = match wake_mgr.begin_manual_wake(&repo_key, explicit_addr.as_deref(), force) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({"ok": false, "code": code, "error": msg}).to_string(),
+            );
+            return;
+        }
+    };
+    if !lead_addr_allowed(&pending.lead_address, &allowed_leads) {
+        wake_mgr.finish_wake(
+            &pending.repo_key,
+            &pending.lead_address,
+            "manual",
+            false,
+            Some("대상 리드가 현재 활성 리드 목록에 없습니다.".to_string()),
+            now_ms(),
+        );
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            json!({"ok": false, "error": "target addr is not a live lead"}).to_string(),
+        );
+        return;
+    }
+    match run_capture(
+        LEAD_HC_BIN,
+        &["send", &pending.lead_address, &pending.message, "--json"],
+        15_000,
+    ) {
+        Ok((true, out)) => {
+            wake_mgr.finish_wake(
+                &pending.repo_key,
+                &pending.lead_address,
+                "manual",
+                true,
+                None,
+                now_ms(),
+            );
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "addr": pending.lead_address,
+                    "remaining": pending.remaining,
+                    "result": out.trim(),
+                })
+                .to_string(),
+            );
+        }
+        Ok((false, out)) => {
+            let err = out.trim().to_string();
+            wake_mgr.finish_wake(
+                &pending.repo_key,
+                &pending.lead_address,
+                "manual",
+                false,
+                Some(err.clone()),
+                now_ms(),
+            );
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({"ok": false, "addr": pending.lead_address, "error": err}).to_string(),
+            );
+        }
+        Err(e) if e.starts_with("timeout") => {
+            let err = "리드 터미널이 입력 중(초안)이라 15초 안에 전송하지 못했습니다. 잠시 후 다시 시도하세요.".to_string();
+            wake_mgr.finish_wake(
+                &pending.repo_key,
+                &pending.lead_address,
+                "manual",
+                false,
+                Some(err.clone()),
+                now_ms(),
+            );
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({"ok": false, "addr": pending.lead_address, "error": err}).to_string(),
+            );
+        }
+        Err(e) => {
+            wake_mgr.finish_wake(
+                &pending.repo_key,
+                &pending.lead_address,
+                "manual",
+                false,
+                Some(e.clone()),
+                now_ms(),
+            );
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "502 Bad Gateway",
+                json!({"ok": false, "error": e}).to_string(),
+            );
+        }
+    }
 }
 
 struct HttpRequest {
@@ -1690,6 +2138,7 @@ fn handle_client(
     scan_kick: ScanKick,
     activity: Arc<PollActivity>,
     cf_access: Option<Arc<CfAccessVerifier>>,
+    wake_mgr: Arc<WakeManager>,
     poll_ms: u64,
     port: u16,
 ) {
@@ -1787,6 +2236,14 @@ fn handle_client(
     }
     if req.method == "POST" && path == "/api/lead/attach" {
         handle_lead_attach(&mut stream, &mut reader, &req, port, &shared_json);
+        return;
+    }
+    if req.method == "POST" && path == "/api/wake/toggle" {
+        handle_wake_toggle(&mut stream, &mut reader, &req, port, &wake_mgr, &activity);
+        return;
+    }
+    if req.method == "POST" && path == "/api/wake/now" {
+        handle_wake_now(&mut stream, &mut reader, &req, port, &shared_json, &wake_mgr, &activity);
         return;
     }
     if req.method == "POST" {
@@ -1980,8 +2437,49 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     // HTTP 핸들러가 읽는 전체 JSON(감사 포함) — 폴러 스레드가 footprint 상태를 가져가므로 Arc를 먼저 복제한다.
     let footprint_full = Arc::clone(&footprint.audited);
 
+    let auto_wake_default = bool_flag(args, "auto-wake");
+    let auto_wake_idle_secs: u64 = match optional_flag(args, "auto-wake-idle-secs") {
+        None => DEFAULT_IDLE_GRACE_SECS,
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!(
+                "invalid --auto-wake-idle-secs \"{raw}\" (expected integer secs)"
+            )))
+        })?,
+    }
+    .clamp(10, 3600);
+    let auto_wake_cooldown_secs: u64 = match optional_flag(args, "auto-wake-cooldown-secs") {
+        None => DEFAULT_COOLDOWN_SECS,
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!(
+                "invalid --auto-wake-cooldown-secs \"{raw}\" (expected integer secs)"
+            )))
+        })?,
+    }
+    .clamp(30, 86_400);
+    let auto_wake_max: u32 = match optional_flag(args, "auto-wake-max") {
+        None => DEFAULT_MAX_CONSECUTIVE,
+        Some(raw) => raw.trim().parse::<u32>().map_err(|_| {
+            DgError::Usage(crate::args::UsageError(format!(
+                "invalid --auto-wake-max \"{raw}\" (expected integer 1..20)"
+            )))
+        })?,
+    }
+    .clamp(1, 20);
+    let wake_mgr = Arc::new(WakeManager::new(WakeConfig {
+        default_enabled: auto_wake_default,
+        idle_grace_secs: auto_wake_idle_secs,
+        cooldown_secs: auto_wake_cooldown_secs,
+        max_consecutive: auto_wake_max,
+    }));
+    if auto_wake_default {
+        println!(
+            "[dg serve] auto-wake enabled by default (idle grace {}s, cooldown {}s, max {})",
+            auto_wake_idle_secs, auto_wake_cooldown_secs, auto_wake_max
+        );
+    }
+
     let mut ro_db: Option<rusqlite::Connection> = None;
-    let initial = build_web_snapshot(
+    let (initial, _initial_due) = build_web_snapshot(
         db_path.as_deref(),
         &mut ro_db,
         repo_filter.as_ref(),
@@ -1991,6 +2489,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         &mut task_repo_cache,
         &mut system_cache,
         &mut footprint,
+        &wake_mgr,
         scope_tab_max,
     );
     let shared_json = Arc::new(Mutex::new(
@@ -2005,9 +2504,10 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let bg_repo = repo_filter.clone();
     let bg_repo_dir = repo_dir.clone();
     let bg_activity = Arc::clone(&activity);
+    let bg_wake = Arc::clone(&wake_mgr);
     std::thread::spawn(move || loop {
         bg_activity.wait_next(poll_ms);
-        let snap = build_web_snapshot(
+        let (snap, due_wakes) = build_web_snapshot(
             bg_db.as_deref(),
             &mut ro_db,
             bg_repo.as_ref(),
@@ -2017,12 +2517,16 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
             &mut task_repo_cache,
             &mut system_cache,
             &mut footprint,
+            &bg_wake,
             scope_tab_max,
         );
         if let Ok(text) = serde_json::to_string(&snap) {
             if let Ok(mut guard) = bg_json.lock() {
                 *guard = text;
             }
+        }
+        for pending in due_wakes {
+            dispatch_wake_async(Arc::clone(&bg_wake), pending, Arc::clone(&bg_activity));
         }
     });
 
@@ -2033,7 +2537,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         let kick = Arc::clone(&scan_kick);
         let act = Arc::clone(&activity);
         let cf = cf_access.clone();
-        std::thread::spawn(move || handle_client(incoming, s, fp, kick, act, cf, poll_ms, port));
+        let wm = Arc::clone(&wake_mgr);
+        std::thread::spawn(move || handle_client(incoming, s, fp, kick, act, cf, wm, poll_ms, port));
     }
     Ok(0)
 }
@@ -2208,6 +2713,10 @@ mod tests {
             "body.replaceChildren(card)",
             "todo-wt-dock",
             "repeat(4, minmax(0, 1fr))",
+            "/api/wake/toggle",
+            "/api/wake/now",
+            "data-task-act=\"wake-toggle\"",
+            "data-task-act=\"wake-now\"",
         ] {
             assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");
         }
@@ -2394,6 +2903,7 @@ mod tests {
         let fp: Arc<Mutex<Option<FootprintSnapshot>>> = Arc::new(Mutex::new(None));
         let kick: ScanKick = Arc::new((Mutex::new(false), Condvar::new()));
         let act = Arc::new(PollActivity::new());
+        let wm = Arc::new(WakeManager::new(WakeConfig::default()));
 
         let send_raw = |raw_req: &str| -> String {
             let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -2406,6 +2916,7 @@ mod tests {
                 Arc::clone(&kick),
                 Arc::clone(&act),
                 Some(Arc::clone(&verifier)),
+                Arc::clone(&wm),
                 1000,
                 port,
             );
@@ -2437,6 +2948,59 @@ mod tests {
             "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCf-Connecting-Ip: 203.0.113.5\r\n\r\n"
         ));
         assert!(proxied_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{proxied_resp}");
+    }
+
+    #[test]
+    fn wake_endpoints_toggle_and_enforce_guards() {
+        let (_d, root) = make_git_repo_with_todo("wake-repo", "- [ ] open task\n");
+        let canon = root.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(Mutex::new(r#"{"leads":[]}"#.to_string()));
+        let fp: Arc<Mutex<Option<FootprintSnapshot>>> = Arc::new(Mutex::new(None));
+        let kick: ScanKick = Arc::new((Mutex::new(false), Condvar::new()));
+        let act = Arc::new(PollActivity::new());
+        let wm = Arc::new(WakeManager::new(WakeConfig::default()));
+
+        let send_post = |path: &str, host: &str, body: &str| -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let (server_stream, _) = listener.accept().expect("accept");
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(raw.as_bytes()).expect("write req");
+            handle_client(
+                server_stream,
+                Arc::clone(&shared),
+                Arc::clone(&fp),
+                Arc::clone(&kick),
+                Arc::clone(&act),
+                None,
+                Arc::clone(&wm),
+                1000,
+                port,
+            );
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).expect("read resp");
+            resp
+        };
+
+        // 1) 외부 Host는 403 차단
+        let body = json!({"repo": canon.to_string_lossy(), "enabled": true}).to_string();
+        let blocked = send_post("/api/wake/toggle", "evil.example", &body);
+        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
+
+        // 2) 로컬 JSON POST /api/wake/toggle → 200 OK + enabled=true 반영
+        let ok = send_post("/api/wake/toggle", &format!("127.0.0.1:{port}"), &body);
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.contains(r#""ok":true"#) && ok.contains(r#""enabled":true"#), "{ok}");
+
+        // 3) 살아 있는 리드 없는 상태에서 /api/wake/now → no_lead 응답(새 세션 미기동)
+        let now_body = json!({"repo": canon.to_string_lossy()}).to_string();
+        let no_lead = send_post("/api/wake/now", &format!("127.0.0.1:{port}"), &now_body);
+        assert!(no_lead.starts_with("HTTP/1.1 200 OK\r\n"), "{no_lead}");
+        assert!(no_lead.contains(r#""code":"no_lead""#), "{no_lead}");
     }
 
     #[test]
