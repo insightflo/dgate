@@ -1460,13 +1460,16 @@ dependencies = [
 name = "dgate-cli"
 version = "2.0.0"
 dependencies = [
+ "base64",
  "dgate-core",
  "libc",
  "rand 0.8.8",
+ "ring",
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

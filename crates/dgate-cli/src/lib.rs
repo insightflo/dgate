@@ -68,7 +68,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg merge-train --pr <num> [--repo <dir>] [--ci-label ci-full] [--max-reruns 1] [--worktree <path>] [--poll-interval-ms 5000] [--timeout-ms 1800000] [--dry-run] [--json]   (직렬 머지 트레인: update-branch → ci-full → 재시도 → squash merge; sublead 금지)
   dg footprint scan [--roots a,b] [--since-min 60] [--no-workers] [--json]   (파일시스템 발자국 + 워커 범위 감사 → ~/.local/state/dgate/footprint/latest.json)
   dg footprint show [--since 2h] [--json]   (최근 스냅숏·히스토리 창)
-  dg serve [--port 4747] [--repo <dir>] [--db <path>] [--poll-ms 1500] [--scope-tabs 4]   (실시간 OS 프로세스 ps/hc/herdr + Decision Gate SSE 웹 대시보드, 127.0.0.1 전용)
+  dg serve [--port 4747] [--repo <dir>] [--db <path>] [--poll-ms 1500] [--scope-tabs 4] [--public-origin <url,...>] [--cf-access-team <team>] [--cf-access-aud <aud,...>] [--cf-access-email <email,...>]   (실시간 OS 프로세스 ps/hc/herdr + Decision Gate SSE 웹 대시보드, 127.0.0.1 전용; 외부 공개 시 Cloudflare Access JWT 이중 검증 지원)
 
 라우트 r: file_select|tool_select|retry_or_abort|delegate_swarm
 공용: --db <path>는 DGATE_DB_PATH·DECISION_ORCHESTRATOR_DB_PATH·GEMINI_TRICK_DB_PATH보다 우선. --roster <path>/--profile <name> 명시 시

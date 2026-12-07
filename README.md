@@ -92,7 +92,8 @@ dgate-tui                                        # Native ratatui TUI (current r
 dgate-tui --demo                                 # Render built-in demo snapshot (no DB or hc needed)
 dgate-tui --snapshot                             # Print static frame to stdout and exit
 dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (Dark Topology & Light Factory)
-dg serve --port 4747 --public-origin https://dg.example.com  # Allow writes behind reverse proxy / Access
+dg serve --port 4747 --public-origin https://dg.example.com \
+  --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
 dg todo-location docs/roadmap.md --repo <dir>    # Register TODO path → picked up by web TODO pane
 npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accelerated desktop app
@@ -222,7 +223,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `wrap` | Wrap worker command with watchdog (`--stall-ms`, `--stall-action kill\|warn`), artifact contracts, usage/cost capture, auto-retry, and atomic SSOT commit |
 | `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0-token sublead state machine |
 | `merge-train` | Serial merge train with CI re-verification & sublead merge guard |
-| `serve` | Localhost SSE web dashboard (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`) |
+| `serve` | Localhost SSE web dashboard (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`, `--cf-access-team/aud/email`) |
 | `footprint` | `scan\|show` — filesystem disk/new-file/DB/worker out-of-scope audit |
 | `todo-location` | Register/show/clear `<repo>/.herdr/todo-path` for the web TODO panel |
 | `suggest-sublead` | 0-LLM 3-axis parallel partitioning & sublead recommendation |

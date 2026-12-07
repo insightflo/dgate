@@ -1,6 +1,7 @@
 //! 명령별 구현 모듈 — lib.rs의 run()이 라우팅한다.
 pub mod attempt;
 pub mod backprop;
+pub mod cf_access;
 pub mod checkpoint;
 pub mod close;
 pub mod compact;

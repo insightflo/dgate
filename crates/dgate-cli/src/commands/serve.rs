@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::args::{optional_flag, ParsedArgs};
+use crate::commands::cf_access::{
+    is_loopback_host, is_loopback_origin, CfAccessConfig, CfAccessVerifier,
+};
 use crate::util::prelude::*;
 use crate::commands::footprint::PipelineScopeLookup;
 use dgate_core::db::{open_db_safe, resolve_project_identity, OpenDbOptions};
@@ -1299,6 +1302,13 @@ impl HttpRequest {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    fn header_count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .count()
+    }
 }
 
 /// 요청줄 + 헤더까지만 읽는다(본문은 `read_body`로). GET/POST 외에는 None.
@@ -1316,18 +1326,24 @@ fn read_request_target(stream: &mut TcpStream) -> Option<(HttpRequest, BufReader
     let path = split.next()?.to_string();
     let query = split.next().map(str::to_string);
     let mut headers = Vec::new();
-    for _ in 0..64 {
+    let mut saw_end = false;
+    for _ in 0..128 {
         let mut h = String::new();
         if reader.read_line(&mut h).ok()? == 0 {
+            saw_end = true;
             break;
         }
         let h = h.trim_end().to_string();
         if h.is_empty() {
+            saw_end = true;
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
+    }
+    if !saw_end {
+        return None;
     }
     Some((HttpRequest { method, path, query, headers }, reader))
 }
@@ -1609,21 +1625,16 @@ fn is_local_json_write(req: &HttpRequest, port: u16) -> bool {
 
 /// 쓰기 요청의 2차 방어 — localhost Host + (있으면) 같은 오리진. Content-Type은 보지 않는다(첨부는 바이너리).
 fn is_local_write(req: &HttpRequest, port: u16) -> bool {
+    if req.header_count("Host") != 1 || req.header_count("Origin") > 1 {
+        return false;
+    }
     let host_ok = req
         .header("Host")
-        .map(|h| {
-            let h = h.to_ascii_lowercase();
-            h == "127.0.0.1" || h == "localhost" || h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
-                || public_origin_matcher(&h, port)
-        })
+        .map(|h| is_loopback_host(h, port) || public_origin_matcher(h, port))
         .unwrap_or(false);
     let origin_ok = req
         .header("Origin")
-        .map(|o| {
-            let o = o.to_ascii_lowercase();
-            o == "null" || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")
-                || public_origin_matcher(&o, port)
-        })
+        .map(|o| is_loopback_origin(o, port) || public_origin_matcher(o, port))
         .unwrap_or(true);
     host_ok && origin_ok
 }
@@ -1678,6 +1689,7 @@ fn handle_client(
     footprint_full: Arc<Mutex<Option<FootprintSnapshot>>>,
     scan_kick: ScanKick,
     activity: Arc<PollActivity>,
+    cf_access: Option<Arc<CfAccessVerifier>>,
     poll_ms: u64,
     port: u16,
 ) {
@@ -1689,6 +1701,17 @@ fn handle_client(
         );
         return;
     };
+    // Cloudflare Access 이중 검증 — 활성화 시 프록시·외부 Host의 모든 GET/SSE/POST에 RS256 JWT 강제.
+    if let Some(ref verifier) = cf_access {
+        if let Err(deny) = verifier.verify_headers(&req.headers, port) {
+            write_json_response(
+                &mut stream,
+                deny.http_status(),
+                json!({"error": deny.message()}).to_string(),
+            );
+            return;
+        }
+    }
     let path = req.path.clone();
     let query = req.query.clone();
 
@@ -1895,6 +1918,46 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     if !public_origins.is_empty() {
         println!("[dg serve] public origins allowed for writes: {}", public_origins.join(", "));
     }
+    // Cloudflare Access 이중 인증 방어선(선택) — CLI 플래그가 환경변수보다 우선.
+    let cf_team = optional_flag(args, "cf-access-team")
+        .or_else(|| std::env::var("DGATE_CF_ACCESS_TEAM").ok());
+    let cf_aud = optional_flag(args, "cf-access-aud")
+        .or_else(|| std::env::var("DGATE_CF_ACCESS_AUD").ok());
+    let cf_email = optional_flag(args, "cf-access-email")
+        .or_else(|| std::env::var("DGATE_CF_ACCESS_EMAIL").ok());
+    let cf_access: Option<Arc<CfAccessVerifier>> =
+        match CfAccessConfig::from_inputs(cf_team.as_deref(), cf_aud.as_deref(), cf_email.as_deref()) {
+            Ok(Some(cfg)) => {
+                let verifier = Arc::new(CfAccessVerifier::new(cfg));
+                let emails_desc = if verifier.config().allowed_emails.is_empty() {
+                    "any-policy-email".to_string()
+                } else {
+                    verifier.config().allowed_emails.join(",")
+                };
+                match verifier.warm_up() {
+                    Ok(n) => println!(
+                        "[dg serve] Cloudflare Access JWT guard active (issuer={}, aud={}, emails={}, jwks={} keys)",
+                        verifier.config().issuer,
+                        verifier.config().audiences.join(","),
+                        emails_desc,
+                        n
+                    ),
+                    Err(e) => eprintln!(
+                        "[dg serve] warning: Cloudflare Access JWT guard active (fail-closed) but initial JWKS fetch failed: {e}"
+                    ),
+                }
+                Some(verifier)
+            }
+            Ok(None) => {
+                if !public_origins.is_empty() {
+                    eprintln!(
+                        "[dg serve] warning: --public-origin active without --cf-access-team/--cf-access-aud; relying solely on front proxy auth"
+                    );
+                }
+                None
+            }
+            Err(msg) => return Err(DgError::Usage(crate::args::UsageError(msg))),
+        };
     let db_path = db_flag(args);
 
     let addr = format!("127.0.0.1:{port}");
@@ -1969,7 +2032,8 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         let fp = Arc::clone(&footprint_full);
         let kick = Arc::clone(&scan_kick);
         let act = Arc::clone(&activity);
-        std::thread::spawn(move || handle_client(incoming, s, fp, kick, act, poll_ms, port));
+        let cf = cf_access.clone();
+        std::thread::spawn(move || handle_client(incoming, s, fp, kick, act, cf, poll_ms, port));
     }
     Ok(0)
 }
@@ -2295,6 +2359,84 @@ mod tests {
         assert!(!is_local_json_write(&mk(Some("application/json"), Some("dg.example.com"), Some("https://evil.example")), 4747));
         assert!(!is_local_json_write(&mk(Some("application/json"), Some("evil.example"), Some("https://dg.example.com")), 4747));
         assert!(!is_local_json_write(&mk(Some("text/plain"), Some("dg.example.com"), Some("https://dg.example.com")), 4747));
+        // Origin: null, 접두사 위장(127.0.0.1.evil.com), 중복 Host는 모두 거부.
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("127.0.0.1:4747"), Some("null")), 4747));
+        assert!(!is_local_json_write(&mk(Some("application/json"), Some("127.0.0.1:4747"), Some("http://127.0.0.1.evil.com")), 4747));
+        let dup_host = HttpRequest {
+            method: "POST".into(),
+            path: "/api/tasks/location".into(),
+            query: None,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Host".into(), "127.0.0.1:4747".into()),
+                ("Host".into(), "evil.example".into()),
+            ],
+        };
+        assert!(!is_local_json_write(&dup_host, 4747));
+    }
+
+    #[test]
+    fn handle_client_enforces_cf_access_gate_for_external_and_allows_local() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        let cfg = CfAccessConfig::from_inputs(
+            Some("example-team"),
+            Some("aud-tag-1234567890"),
+            Some("owner@example.com"),
+        )
+        .unwrap()
+        .unwrap();
+        let verifier = Arc::new(CfAccessVerifier::with_fetcher(
+            cfg,
+            Arc::new(|_| Err("offline test".to_string())),
+        ));
+        let shared = Arc::new(Mutex::new(r#"{"ok":true}"#.to_string()));
+        let fp: Arc<Mutex<Option<FootprintSnapshot>>> = Arc::new(Mutex::new(None));
+        let kick: ScanKick = Arc::new((Mutex::new(false), Condvar::new()));
+        let act = Arc::new(PollActivity::new());
+
+        let send_raw = |raw_req: &str| -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let (server_stream, _) = listener.accept().expect("accept");
+            client.write_all(raw_req.as_bytes()).expect("write req");
+            handle_client(
+                server_stream,
+                Arc::clone(&shared),
+                Arc::clone(&fp),
+                Arc::clone(&kick),
+                Arc::clone(&act),
+                Some(Arc::clone(&verifier)),
+                1000,
+                port,
+            );
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).expect("read resp");
+            resp
+        };
+
+        // 1) 직접 로컬 루프백 GET /api/snapshot → 200 OK.
+        let local_resp = send_raw(&format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ));
+        assert!(local_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{local_resp}");
+        assert!(local_resp.contains(r#"{"ok":true}"#));
+
+        // 2) 외부 Host로 GET /api/snapshot (JWT 없음) → 401 Unauthorized, 스냅숏 본문 미노출.
+        let ext_resp = send_raw("GET /api/snapshot HTTP/1.1\r\nHost: dg.example.com\r\n\r\n");
+        assert!(ext_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{ext_resp}");
+        assert!(!ext_resp.contains(r#"{"ok":true}"#));
+
+        // 2b) 외부 Host로 변조된 JWT 헤더를 붙여 POST /api/footprint/scan → 401 차단.
+        let forged_resp = send_raw(
+            "POST /api/footprint/scan HTTP/1.1\r\nHost: dg.example.com\r\nOrigin: https://dg.example.com\r\nCf-Access-Jwt-Assertion: bad.jwt.token\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(forged_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{forged_resp}");
+
+        // 3) Host가 127.0.0.1이어도 Cf-Connecting-Ip 프록시 헤더가 있으면 401 차단.
+        let proxied_resp = send_raw(&format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCf-Connecting-Ip: 203.0.113.5\r\n\r\n"
+        ));
+        assert!(proxied_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{proxied_resp}");
     }
 
     #[test]
