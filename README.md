@@ -263,11 +263,11 @@ Copy [`.herdr/roster.example.json`](.herdr/roster.example.json) to `~/.config/he
   "profiles": {
     "quota-saver": {
       "roles": {
-        "lead":     { "cli": "pi", "provider": "custom-provider", "model": "<lead-model>", "thinking": "max" },
-        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "<cheap-model>", "thinking": "medium", "readonly": true },
+        "lead":     { "cli": "pi", "model": "<lead-model>", "thinking": "max" },
+        "explore":  { "cli": "pi", "model": "<cheap-model>", "thinking": "medium", "readonly": true },
         "coder":    { "cli": "custom", "bin": "aider", "extraArgs": ["--no-auto-commits"] },
-        "verifier": { "cli": "pi", "provider": "custom-provider", "model": "<verifier-model>", "thinking": "max", "readonly": true },
-        "advisor":  { "cli": "pi", "provider": "custom-provider", "model": "<advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
+        "verifier": { "cli": "pi", "model": "<verifier-model>", "thinking": "max", "readonly": true },
+        "advisor":  { "cli": "pi", "model": "<advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
       }
     }
   }

@@ -744,16 +744,16 @@ mod tests {
         let t = compute_dynamic_sharp_threshold(&thr(&expensive));
         assert_eq!(t.threshold, 0.9, "explore >> lead → ceil 0.90 clamp");
 
-        // claude-hybrid 유사(explore 3.5, lead 5.0, custom-provider 예산 20) → ≈0.7692
+        // claude-hybrid 유사(explore 3.5, lead 5.0, custom 버킷 예산 20) → ≈0.7692
         let mut budgets: BTreeMap<String, i64> = BTreeMap::new();
-        budgets.insert("custom-provider".to_string(), 20);
+        budgets.insert("pi".to_string(), 20);
         let mut hybrid = empty_profile();
         hybrid.daily_turn_budgets = Some(budgets);
         hybrid.roles.insert(RoleSlot::Lead, spec_with_cost(5.0));
         hybrid.roles.insert(
             RoleSlot::Explore,
             RoleWorkerSpec {
-                quota_bucket: Some("custom-provider".to_string()),
+                quota_bucket: Some("pi".to_string()),
                 ..spec_with_cost(3.5)
             },
         );
@@ -761,13 +761,13 @@ mod tests {
         assert!((cool.threshold - 0.7692).abs() < 1e-3, "cool θ={}", cool.threshold);
 
         let mut usage: HashMap<String, i64> = HashMap::new();
-        usage.insert("custom-provider".to_string(), 20);
+        usage.insert("pi".to_string(), 20);
         let hot = compute_dynamic_sharp_threshold(&DynamicSharpThresholdInput {
             profile: &hybrid,
             bucket_usage: Some(&usage),
             ..thr(&hybrid)
         });
-        assert_eq!(hot.explore_multiplier, 2.0, "custom-provider 버킷 100% 소진 → κ=2.0");
+        assert_eq!(hot.explore_multiplier, 2.0, "pi 버킷 100% 소진 → κ=2.0");
         assert!((hot.explore_cost - 7.0).abs() < 1e-12);
         assert_eq!(hot.threshold, 0.9, "탐색 비용 급등 → 상한 clamp (8.5/6.5=1.31→0.90)");
     }

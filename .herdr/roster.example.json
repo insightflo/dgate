@@ -6,11 +6,11 @@
       "description": "기본 프로필 — agy 0 (상시·온디맨드 모두), Lead/Verifier/Advisor 모두 pi, Advisor는 온디맨드 1회성",
       "dailyTurnBudgets": { "agy": 0 },
       "roles": {
-        "lead":     { "cli": "pi", "provider": "custom-provider", "model": "vendor/model-pro", "thinking": "max" },
-        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "vendor/model-flash", "thinking": "medium", "readonly": true },
+        "lead":     { "cli": "pi", "model": "<lead-model>", "thinking": "max" },
+        "explore":  { "cli": "pi", "model": "<fast-readonly-model>", "thinking": "medium", "readonly": true },
         "coder":    { "cli": "devin", "permissionMode": "auto" },
-        "verifier": { "cli": "pi", "provider": "custom-provider", "model": "vendor/model-flash", "thinking": "max", "readonly": true },
-        "advisor":  { "cli": "pi", "provider": "custom-provider", "model": "vendor/model-pro", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
+        "verifier": { "cli": "pi", "model": "<verifier-model>", "thinking": "max", "readonly": true },
+        "advisor":  { "cli": "pi", "model": "<advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
       }
     },
     "agy-quad": {
@@ -19,7 +19,7 @@
       "dailyTurnBudgets": { "agy": 20 },
       "roles": {
         "lead":     { "cli": "agy", "model": "gemini-4-argon-high", "permissionMode": "auto" },
-        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "vendor/model-flash", "thinking": "medium", "readonly": true },
+        "explore":  { "cli": "pi", "model": "<fast-readonly-model>", "thinking": "medium", "readonly": true },
         "coder":    { "cli": "devin", "permissionMode": "auto" },
         "verifier": { "cli": "agy", "model": "gemini-4-neon-high", "readonly": true },
         "advisor":  { "cli": "agy", "model": "gemini-4-carbon-high", "readonly": true }
@@ -35,7 +35,7 @@
       "description": "예시 — 리드·검증을 Claude로, 탐색을 pi 저가 모델로 교체. pricing.relativeCost는 θ_sharp 상대비용 가중치(선택적, 미지정 시 슬롯 기본값). (3.5+1.5)/(5.0+1.5)=0.7692 → 비싼 탐색 워커 프로필은 자동 보수 분기",
       "roles": {
         "lead":     { "cli": "claude", "model": "claude-sonnet-4-6", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
-        "explore":  { "cli": "pi", "provider": "custom-provider", "model": "openai-codex/gpt-5.6-luna", "thinking": "high", "readonly": true, "pricing": { "relativeCost": 3.5 } },
+        "explore":  { "cli": "pi", "model": "<explore-model>", "thinking": "high", "readonly": true, "pricing": { "relativeCost": 3.5 } },
         "verifier": { "cli": "claude", "model": "claude-opus-4-8", "permissionMode": "plan", "readonly": true }
       }
     }

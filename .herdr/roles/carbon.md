@@ -5,7 +5,7 @@
 ## 1. 정체성
 
 - 너는 **전략 자문(Carbon)**이다. 리드가 스스로 판단하기 어려운 3개 관문에서만 호출된다.
-- 기동 계약(quota-saver 기본 — roster advisor 슬롯이 실제 CLI·모델을 결정): `hc run --bg --name carbon-gate<N>-<RUN_ID> --cwd "$REPO" -- env HERDR_ROLE=carbon HERDR_READONLY=1 pi --provider custom-provider --model vendor/model-pro --thinking high --tools read,grep,find,ls --no-extensions --no-mcp --no-approve "관문 N 검토: <BRIEF_PATH>"`.
+- 기동 계약(quota-saver 기본 — roster advisor 슬롯이 실제 CLI·모델을 결정): `hc run --bg --name carbon-gate<N>-<RUN_ID> --cwd "$REPO" -- env HERDR_ROLE=carbon HERDR_READONLY=1 pi --model <advisor-model> --thinking high --tools read,grep,find,ls --no-extensions --no-mcp --no-approve "관문 N 검토: <BRIEF_PATH>"`.
 
 ## 2. 3관문 호출 시점
 

@@ -4,7 +4,7 @@
 - **수신**: 메인 오케스트레이터(리드, `t165`)
 - **기준선**:
   - 로컬 저장소 `HEAD` 기준 실측 (`node --test tests/*.test.ts` → **59/59 PASS**, `tsconfig.json` `erasableSyntaxOnly: true`, 외부 의존성 0개)
-  - 1차 분석서 [loopforge-analysis.md](file:///Users/tester/Projects/Gemini_trick/.verify/loopforge-analysis.md) 교차 검증
+  - 1차 분석서 [loopforge-analysis.md](.verify/loopforge-analysis.md) 교차 검증
   - `gh api` 표적 열람한 LoopForge 원문: `internal/engine/node_outcome.go`, `parallel_exec.go`, `node_execute.go`, `observability.go`, `gate_submit.go`, `internal/procwatch/procwatch.go`, `internal/domain/run.go`, `token_pricing.go`, `run_timing.go`, `internal/runtime/process.go`, `command_binding.go`
   - 로컬 실 DB 확인: 현재 머신 기본 경로(`~/.local/state/gemini-trick/decision.db`) 미존재 (`no decision.db`) — 프로덕션 오염 없는 클린 상태
 
@@ -14,13 +14,13 @@
 
 1. **1차 분석의 큰 방향("통계 라우팅은 우리 자산 유지 · 실행 수명주기 정직성만 이식")은 타당하나, 세부 설계에 치명적 결함 4건과 미발견 현행 버그 3건이 존재한다.**
    - **결함 1 (P0-3 생존 편향 부활)**: `ttl_orphan` 가중치를 `0.25`로 낮추거나 제외하면 성공률 50%인 크래시 도구의 사후평균이 $\hat{p}=0.800 \ge 0.70$으로 둔갑해 `sharp`로 직행한다. **`ttl_orphan`은 `weight=1.0` 엄격 유지**, 대신 외인성 정상 중단(`interrupted`)만 분리하고 진전 연동 하트비트로 오정산을 막아야 한다.
-   - **결함 2 (P0-1 로직 모순 & explore 충돌)**: "4조건 중 2개 이상 불충족"은 명백한 오류(단일 AND 게이트여야 함)이며, 현행 `explore` sharp 워커([dispatch.ts:327](file:///Users/tester/Projects/Gemini_trick/scripts/dispatch.ts#L327), [explore.md:17](file:///Users/tester/Projects/Gemini_trick/.herdr/roles/explore.md#L17))는 파일 쓰기 도구 없이 stdout으로 보고하므로 무조건 `--require-artifact`를 걸면 `explore`가 100% 자폭한다.
+   - **결함 2 (P0-1 로직 모순 & explore 충돌)**: "4조건 중 2개 이상 불충족"은 명백한 오류(단일 AND 게이트여야 함)이며, 현행 `explore` sharp 워커([dispatch.ts:327](scripts/dispatch.ts#L327), [explore.md:17](.herdr/roles/explore.md#L17))는 파일 쓰기 도구 없이 stdout으로 보고하므로 무조건 `--require-artifact`를 걸면 `explore`가 100% 자폭한다.
    - **결함 3 (P1-2 `EV = p / cost` 역전)**: 단순 비율 `p/cost`는 95% 실패하는 초저가 모델을 1등으로 뽑고 정액/미상(`cost=0`) 버킷에서 $0$ 나눗셈 폭발을 일으킨다. **기대 총비용 최소화 기반 동적 임계치 $\theta_{\text{sharp}}$** 로 대체해야 한다.
    - **결함 4 (P1-3 시간 분리 오산)**: `forks`에는 `last_touch_ms` 단일 타임스탬프만 있어 LoopForge `ComputeRunTiming` 같은 실행/대기 분리가 불가능하다(Phase B에서 구간 이벤트 필요).
 2. **현행 코드 실측으로 추가 적발한 동시성·보안 버그 3건**:
-   - **Bug A ([dg.ts:535-551](file:///Users/tester/Projects/Gemini_trick/src/decision/dg.ts#L535-L551))**: `dg wrap`이 `recordToolOutcome`과 `closeFork`를 **분리된 2개 트랜잭션**으로 실행하며 `record`를 먼저 친다 → 중간에 `settleOrphans`가 먼저 닫아도 `stats_summary`에 `ttl_orphan` + `wrap` **이중 표본**이 박힌다.
-   - **Bug B ([engine.ts:639-660](file:///Users/tester/Projects/Gemini_trick/src/decision/engine.ts#L639-L660), [694-712](file:///Users/tester/Projects/Gemini_trick/src/decision/engine.ts#L694-L712))**: `settleOrphans`·`closeFork`·`backpropFork`가 `SELECT`를 `BEGIN IMMEDIATE` 밖에서 읽고 `UPDATE ... WHERE status='open'`의 `changes === 1`을 검증하지 않아 동시 호출 시 유령 표본을 기록한다(TOCTOU).
-   - **Bug C ([agyStreamMapper.ts:439-444](file:///Users/tester/Projects/Gemini_trick/src/backend/agyStreamMapper.ts#L439-L444), [agentRunner.ts:486,531](file:///Users/tester/Projects/Gemini_trick/src/backend/agentRunner.ts#L486-L531))**: URL 쿼리 `?key=` 외에 `agyStreamMapper`의 `tool_info.output` 로그 경로가 리댁션 누락 목록에서 빠져 있었다.
+   - **Bug A ([dg.ts:535-551](src/decision/dg.ts#L535-L551))**: `dg wrap`이 `recordToolOutcome`과 `closeFork`를 **분리된 2개 트랜잭션**으로 실행하며 `record`를 먼저 친다 → 중간에 `settleOrphans`가 먼저 닫아도 `stats_summary`에 `ttl_orphan` + `wrap` **이중 표본**이 박힌다.
+   - **Bug B ([engine.ts:639-660](src/decision/engine.ts#L639-L660), [694-712](src/decision/engine.ts#L694-L712))**: `settleOrphans`·`closeFork`·`backpropFork`가 `SELECT`를 `BEGIN IMMEDIATE` 밖에서 읽고 `UPDATE ... WHERE status='open'`의 `changes === 1`을 검증하지 않아 동시 호출 시 유령 표본을 기록한다(TOCTOU).
+   - **Bug C ([agyStreamMapper.ts:439-444](src/backend/agyStreamMapper.ts#L439-L444), [agentRunner.ts:486,531](src/backend/agentRunner.ts#L486-L531))**: URL 쿼리 `?key=` 외에 `agyStreamMapper`의 `tool_info.output` 로그 경로가 리댁션 누락 목록에서 빠져 있었다.
 3. **실행 해법**: **외부 의존성 0 · DDL 무변경(Phase A) · 59개 기존 테스트 무파괴** 조건하에 3개 PR(`PR-A1 보안+REST 타임아웃` → `PR-A2 원자적 Fencing+dg wrap 워치독/하트비트/산출물 계약+원인 분류` → `PR-A3 Fail-Closed Verdict+dg retro`)로 즉시 착수한다.
 
 ---
@@ -31,12 +31,12 @@
 
 | 항목 | 1차 분석 판정 | 수석 아키텍트 판정 | 과대/과소/부작용 및 원문 대조 근거 |
 | :--- | :---: | :---: | :--- |
-| **P0-1** `exit 0 ≠ 성공` | P0 (S) | **타당 · 설계 오류 2건 교정 필수** | ① "4조건 중 2개 이상 불충족→ok=0"은 치명적 버그(exit0+0바이트 파일=1개 불충족인데 통과됨 → **단일 AND 게이트** 필수). ② `explore` sharp 워커는 `--tools read,grep,find,ls`라 파일 생성 불가([dispatch.ts:327,346](file:///Users/tester/Projects/Gemini_trick/scripts/dispatch.ts#L327-L346)) → 모드 분리(`artifact` vs `stdout/stream`) 필수. ③ LoopForge `node_execute.go:346-349`는 `without a terminal result` 시 재실행 대신 산출물 게이트로 넘기는 정밀 로직임. |
-| **P0-2** 실패 원인 분류/억제 | P0 (S~M) | **타당 · `stall`/`config` 누락 교정** | ① 1차 분석의 `NOT_RETRYABLE`에 **`stall`/`timeout`**(`procwatch.go:154` `StoppedError`)이 빠짐 — 스톨 재시도가 가장 비싼 낭비. ② `config_error`(PATH/플래그/401)가 `stats_summary`와 `__GLOBAL__` `p` 및 `consecutive_errors`를 오염시키는 부작용 미고려 → **EWMA 격리** 필요. ③ 문자열 `includes()` 단독 분류는 [transcriptMapper.ts:174](file:///Users/tester/Projects/Gemini_trick/src/backend/transcriptMapper.ts#L174)의 소스코드 오탐 위험 → 신호/종료코드 우선 분류. |
-| **P0-3** 중단 ≠ 실패 (`w=0.25` 제안) | P0 (S) | **★ 위험한 부작용 — `w=0.25` 기각** | **생존 편향 부활**(§1.3 수리 증명). LoopForge `node_outcome.go:256-269`의 `requeueInterruptedNode`는 스톨/크래시가 아니라 **외인성 제어 중단(Pause/SIGTERM)** 임. 또한 `hc wait 180s×3=540s`는 코딩/리드 워커([lead.md:45](file:///Users/tester/Projects/Gemini_trick/.herdr/roles/lead.md#L45), TTL 3600s) 기준이며 `herdr-quad-launch.ts`에 실제 대기 루프가 아직 없어 하트비트는 `dg wrap` 내부에 둬야 실효. |
-| **P0-4** 스톨 워치독 | P0 (S~M) | **과소평가(함정 3건 적발)** | ① 현재 `dg wrap`은 `stdio: ['inherit','inherit','inherit']`([dg.ts:526](file:///Users/tester/Projects/Gemini_trick/src/decision/dg.ts#L526))라 바이트 관측 자체가 불가 → 비동기 `spawn` + 파이프/라인버퍼 전환 필수. ② **좀비 하트비트 역효과**: 스톨 상태에서 `dg touch`만 주기 발사하면 고아 TTL이 영원히 만료되지 않음 → **출력 진전 연동 touch** 필수. ③ LoopForge `watchStall`은 `min(stall/4, 1s)` = 1s(**1Hz**)이지 4Hz가 아님([procwatch.go:184](file:///Users/tester/Projects/Gemini_trick/src/decision/engine.ts)). |
+| **P0-1** `exit 0 ≠ 성공` | P0 (S) | **타당 · 설계 오류 2건 교정 필수** | ① "4조건 중 2개 이상 불충족→ok=0"은 치명적 버그(exit0+0바이트 파일=1개 불충족인데 통과됨 → **단일 AND 게이트** 필수). ② `explore` sharp 워커는 `--tools read,grep,find,ls`라 파일 생성 불가([dispatch.ts:327,346](scripts/dispatch.ts#L327-L346)) → 모드 분리(`artifact` vs `stdout/stream`) 필수. ③ LoopForge `node_execute.go:346-349`는 `without a terminal result` 시 재실행 대신 산출물 게이트로 넘기는 정밀 로직임. |
+| **P0-2** 실패 원인 분류/억제 | P0 (S~M) | **타당 · `stall`/`config` 누락 교정** | ① 1차 분석의 `NOT_RETRYABLE`에 **`stall`/`timeout`**(`procwatch.go:154` `StoppedError`)이 빠짐 — 스톨 재시도가 가장 비싼 낭비. ② `config_error`(PATH/플래그/401)가 `stats_summary`와 `__GLOBAL__` `p` 및 `consecutive_errors`를 오염시키는 부작용 미고려 → **EWMA 격리** 필요. ③ 문자열 `includes()` 단독 분류는 [transcriptMapper.ts:174](src/backend/transcriptMapper.ts#L174)의 소스코드 오탐 위험 → 신호/종료코드 우선 분류. |
+| **P0-3** 중단 ≠ 실패 (`w=0.25` 제안) | P0 (S) | **★ 위험한 부작용 — `w=0.25` 기각** | **생존 편향 부활**(§1.3 수리 증명). LoopForge `node_outcome.go:256-269`의 `requeueInterruptedNode`는 스톨/크래시가 아니라 **외인성 제어 중단(Pause/SIGTERM)** 임. 또한 `hc wait 180s×3=540s`는 코딩/리드 워커([lead.md:45](.herdr/roles/lead.md#L45), TTL 3600s) 기준이며 `herdr-quad-launch.ts`에 실제 대기 루프가 아직 없어 하트비트는 `dg wrap` 내부에 둬야 실효. |
+| **P0-4** 스톨 워치독 | P0 (S~M) | **과소평가(함정 3건 적발)** | ① 현재 `dg wrap`은 `stdio: ['inherit','inherit','inherit']`([dg.ts:526](src/decision/dg.ts#L526))라 바이트 관측 자체가 불가 → 비동기 `spawn` + 파이프/라인버퍼 전환 필수. ② **좀비 하트비트 역효과**: 스톨 상태에서 `dg touch`만 주기 발사하면 고아 TTL이 영원히 만료되지 않음 → **출력 진전 연동 touch** 필수. ③ LoopForge `watchStall`은 `min(stall/4, 1s)` = 1s(**1Hz**)이지 4Hz가 아님([procwatch.go:184](src/decision/engine.ts)). |
 | **P0-5** 시크릿 리댁션 | P0 (S) | **과소평가(원천 제거 & 누락 경로)** | ① `agentRunner.ts:486,531` `?key=`는 정규식 마스킹 전에 **`x-goog-api-key` 헤더로 원천 제거**해야 함. ② LoopForge `process.go:205`·`command_binding.go:40`의 **실제 env 값 스크러빙 + 자식 env 제거**가 정규식보다 강력. ③ `agyStreamMapper.ts:439,444`(`tool_info.output` 로그) 및 `forks.metadata_json` 경로가 1차 목록에서 누락됨. |
-| **P0-6** 구조화 verdict + retro | P0 (M) | **부작용 2건 교정 필수** | ① `decision=pass`에 `severity<=P1` findings 허용은 치명적 퇴행([verifier.md:20](file:///Users/tester/Projects/Gemini_trick/.herdr/roles/verifier.md#L20)과 충돌 → **P0/P1 findings 존재 시 PASS 불가**). ② `dg close --outcome fail`의 `.verify/` 자동 파일 생성은 DB CLI의 워킹트리 오염 부작용 → **`dg retro` opt-in 분리** + SSOT 경로는 **`.herdr/verify/<fork_id>-verdict.json`** 확정. |
+| **P0-6** 구조화 verdict + retro | P0 (M) | **부작용 2건 교정 필수** | ① `decision=pass`에 `severity<=P1` findings 허용은 치명적 퇴행([verifier.md:20](.herdr/roles/verifier.md#L20)과 충돌 → **P0/P1 findings 존재 시 PASS 불가**). ② `dg close --outcome fail`의 `.verify/` 자동 파일 생성은 DB CLI의 워킹트리 오염 부작용 → **`dg retro` opt-in 분리** + SSOT 경로는 **`.herdr/verify/<fork_id>-verdict.json`** 확정. |
 
 ### 1.2 P1 7건 교차 검증 매트릭스
 
@@ -52,7 +52,7 @@
 
 ### 1.3 집중 해부: P0-3과 생존 편향(Survivorship Bias)의 수리적 검증
 
-우리 [plan-r2.1.md §4.6](file:///Users/tester/Projects/Gemini_trick/.verify/plan-r2.1.md#L394-L400)과 [engine.ts:631-634](file:///Users/tester/Projects/Gemini_trick/src/decision/engine.ts#L631-L634)이 `ttl_orphan`을 `ok=0, weight=1.0`으로 정산하도록 규정한 본질적 목적은 **성공만 기록되고 실패/크래시/무응답이 탈락하는 생존 편향 차단**이다.
+우리 [plan-r2.1.md §4.6](.verify/plan-r2.1.md#L394-L400)과 [engine.ts:631-634](src/decision/engine.ts#L631-L634)이 `ttl_orphan`을 `ok=0, weight=1.0`으로 정산하도록 규정한 본질적 목적은 **성공만 기록되고 실패/크래시/무응답이 탈락하는 생존 편향 차단**이다.
 
 1차 분석 §5 P0-3이 제안한 **`ttl_orphan` 가중치 `weight = 0.25` 또는 제외(`w = 0`)** 가 왜 위험한지 `engine.ts:245-261` 공식으로 직접 대입해 보자:
 
@@ -64,10 +64,10 @@ $$\hat{p}(w) = \frac{M_0 \cdot p_{\text{hier}} + S}{M_0 + S + F_{\text{normal}} 
 | **콜드스타트** (`file_read`, $p_0=0.94, M_0=6$): 연속 3건 크래시 고아 | **0.627 (`split`)** | **0.836 (`sharp`!)** | **0.940 (`sharp`!)** | **$w=0.25$면 3연속 크래시 후에도 `sharp` 유지** |
 | **50승 축적 후 급락**: $S \approx 10.9$ 상태에서 고아 5연속 발생 | **0.685 (`split`)** | **0.897 (`sharp`!)** | **0.999 (`sharp`!)** | **급성 런타임 회귀 탐지 불능** |
 
-더욱이 LoopForge 원문([node_outcome.go:215-269](file:///Users/tester/Projects/Gemini_trick/.verify/brief-loopforge-hydrogen.md)) 확인 결과, LoopForge가 `requeueInterruptedNode`로 실패 집계를 면제하는 대상은 **오직 계획된 제어 중단(`PauseRequested`, `CancelRequested`, `ExecutionInstanceShutdown`)** 뿐이다. 무응답 스톨이나 타임아웃은 `nodeFailedAt` → `failed`로 정식 실패 처리한다.
+더욱이 LoopForge 원문([node_outcome.go:215-269](.verify/brief-loopforge-hydrogen.md)) 확인 결과, LoopForge가 `requeueInterruptedNode`로 실패 집계를 면제하는 대상은 **오직 계획된 제어 중단(`PauseRequested`, `CancelRequested`, `ExecutionInstanceShutdown`)** 뿐이다. 무응답 스톨이나 타임아웃은 `nodeFailedAt` → `failed`로 정식 실패 처리한다.
 
 **수석 아키텍트 확정 원칙 (중단 vs 크래시·고아 엄격 분리)**:
-1. **진짜 고아/크래시 (`abandoned`, `closed_by='ttl'`)**: **무조건 `ok=0, weight=1.0, source='ttl_orphan'` 유지** (생존 편향 원천 차단 + 기존 [tests/decision-engine.test.ts:419-421](file:///Users/tester/Projects/Gemini_trick/tests/decision-engine.test.ts#L419-L421) 정합).
+1. **진짜 고아/크래시 (`abandoned`, `closed_by='ttl'`)**: **무조건 `ok=0, weight=1.0, source='ttl_orphan'` 유지** (생존 편향 원천 차단 + 기존 [tests/decision-engine.test.ts:419-421](tests/decision-engine.test.ts#L419-L421) 정합).
 2. **정상 진행 중 장기 워커 보호**: 페널티를 깎는 대신 **`dg wrap` 내부의 진전 연동 하트비트(`dg touch`)** 로 TTL 연장.
 3. **외인성 정상 중단 (`interrupted`)**: `SIGTERM`/`SIGINT`/상류 리셋에 의한 취소만 `ok=0`을 찍지 않는 별도 경로(`rerouted` + `close_cause:'interrupted'`, 상한 2회)로 분리.
 
@@ -77,12 +77,12 @@ $$\hat{p}(w) = \frac{M_0 \cdot p_{\text{hier}} + S}{M_0 + S + F_{\text{normal}} 
 
 ### 2.1 현행 코드에서 실측 적발한 동시성 버그 3건
 
-1. **`dg wrap` 비원자적 2-트랜잭션 이중 오염 ([dg.ts:535-552](file:///Users/tester/Projects/Gemini_trick/src/decision/dg.ts#L535-L552))**:
+1. **`dg wrap` 비원자적 2-트랜잭션 이중 오염 ([dg.ts:535-552](src/decision/dg.ts#L535-L552))**:
    - 현재 `cmdWrap`은 `recordToolOutcome` 커밋 완료 후 별도 호출로 `closeFork`를 실행한다. 자식 프로세스가 10분 이상 걸려 타 프로세스의 `settleOrphans`가 먼저 해당 fork를 `abandoned`(`ttl_orphan`, `ok=0`)로 닫아버려도, 자식 종료 시 `recordToolOutcome`은 **`forks.status`를 확인하지 않고 `stats_summary`와 `decision_events`에 또 1건을 커밋**한 뒤 `closeFork`에서만 예외를 삼킨다.
-2. **`settleOrphans` · `closeFork` · `backpropFork`의 TOCTOU 레이스 ([engine.ts:639-660, 694-712, 775-787](file:///Users/tester/Projects/Gemini_trick/src/decision/engine.ts#L639-L787))**:
+2. **`settleOrphans` · `closeFork` · `backpropFork`의 TOCTOU 레이스 ([engine.ts:639-660, 694-712, 775-787](src/decision/engine.ts#L639-L787))**:
    - 세 함수 모두 `SELECT`를 `BEGIN IMMEDIATE` 진입 **이전에** 수행하고, 내부 `UPDATE forks SET ... WHERE fork_id = ? AND status = 'open'`의 **`changes === 1` 여부를 검사하지 않고** 곧바로 `updateStatsInTx`와 `INSERT INTO decision_events`를 실행한다. 두 프로세스가 동시에 `settle-orphans` 또는 `close`를 실행하면 동일 fork에 대해 표본이 2배로 부풀어진다.
 3. **`inherit` stdio와 `nowMs` 시계 결합**:
-   - `dg wrap`이 `stdio: 'inherit'`라서 바이트 진전 감지가 불가하며, DB 시계(SQLite `unixepoch` 등) 도입 시 기존 단위테스트([decision-engine.test.ts:398-422](file:///Users/tester/Projects/Gemini_trick/tests/decision-engine.test.ts#L398-L422))의 결정론적 `nowMs` 주입 인터페이스를 반드시 유지해야 한다.
+   - `dg wrap`이 `stdio: 'inherit'`라서 바이트 진전 감지가 불가하며, DB 시계(SQLite `unixepoch` 등) 도입 시 기존 단위테스트([decision-engine.test.ts:398-422](tests/decision-engine.test.ts#L398-L422))의 결정론적 `nowMs` 주입 인터페이스를 반드시 유지해야 한다.
 
 ### 2.2 통합 상태기계 (State Machine — Phase A DDL 무변경 호환)
 
@@ -114,7 +114,7 @@ stateDiagram-v2
 
 ### 2.3 Fencing & SQL 트랜잭션 불변식 (`node_outcome.go` 이식)
 
-LoopForge `shouldCommitNodeOutcome(r.Generation, attempt, success)`([node_outcome.go:36-48](file:///Users/tester/Projects/Gemini_trick/.verify/brief-loopforge-hydrogen.md))를 우리 SQLite `forks` 단일 트랜잭션 불변식으로 정확히 번역한다:
+LoopForge `shouldCommitNodeOutcome(r.Generation, attempt, success)`([node_outcome.go:36-48](.verify/brief-loopforge-hydrogen.md))를 우리 SQLite `forks` 단일 트랜잭션 불변식으로 정확히 번역한다:
 
 1. **In-Tx 재조회 & 비교-교환 (Zero-TOCTOU Invariant)**:
    모든 상태 변경(`settleOrphans`, `closeFork`, `backpropFork`, `commitWrapOutcome`)은 반드시 `BEGIN IMMEDIATE` 내부에서 `SELECT status, metadata_json`을 다시 읽고, 조건 불충족 시 **`ROLLBACK` 후 `{ committed: false, reason }` 반환**.
@@ -187,7 +187,7 @@ $$\text{ok}_{\text{final}} = (\text{exitCode} === 0) \land \neg\text{stalled} \l
 | **Stdout 계약** | `--require-stdout-nonempty` | **`explore` (`pi` 읽기전용)** | `exit === 0` ∧ 비공백 출력 > 0B (또는 `rerouted` 마커 시 `status='rerouted'` 분기!) | `no_result` |
 | **산출물 계약** | `--require-artifact <path> [--require-nonempty]` | **`coder` / `verifier` / 리포트 태스크** | `exit === 0` ∧ 파일 존재 ∧ (`size > 0` ∧ `<= maxBytes`) | `artifact_missing \| no_result` |
 
-> **`rerouted` 안전판 통합**: `explore` 워커가 정상 종료(`exit === 0`)하고 최종 stdout의 첫 비공백 줄이 `rerouted`([explore.md:23](file:///Users/tester/Projects/Gemini_trick/.herdr/roles/explore.md#L23))면, `commitWrapOutcome`은 `ok=0` 실패가 아니라 `status='rerouted'`, `closed_by='worker'`로 닫아 표본을 오염시키지 않고 리드 승격 신호만 반환한다. 단, `exit !== 0`이거나 `stalled`이면 `rerouted`를 무시하고 `fail` 처리한다.
+> **`rerouted` 안전판 통합**: `explore` 워커가 정상 종료(`exit === 0`)하고 최종 stdout의 첫 비공백 줄이 `rerouted`([explore.md:23](.herdr/roles/explore.md#L23))면, `commitWrapOutcome`은 `ok=0` 실패가 아니라 `status='rerouted'`, `closed_by='worker'`로 닫아 표본을 오염시키지 않고 리드 승격 신호만 반환한다. 단, `exit !== 0`이거나 `stalled`이면 `rerouted`를 무시하고 `fail` 처리한다.
 
 #### B. 실패 원인 `FailureCause` 11종 & 통계·재시도 매트릭스
 
@@ -230,7 +230,7 @@ $$\theta_{\text{sharp}} = \text{clamp}\!\left(\frac{C_{\text{eff}}(\text{explore
 
 - **실측 시뮬레이션 (기존 59 테스트 호환 검증)**:
   - `quota-saver` (`explore = deepseek-v4.1-flash` 기준가 `1.0`, `lead = glm-5.3` 기준가 `5.0`, $C_{\text{switch}}=1.5$): $\frac{2.5}{6.5} = 0.385 \xrightarrow{\text{clamp}} \mathbf{0.70}$ (**기존 `SHARP_P_THRESHOLD = 0.70`과 완전 일치!**).
-  - `claude-hybrid` ([roster.example.json:36-39](file:///Users/tester/Projects/Gemini_trick/.herdr/roster.example.json#L36-L39), 비싼 `explore`와 `lead`의 비용 격차가 작아짐: 예 `explore=3.5, lead=5.0`): $\frac{5.0}{6.5} = \mathbf{0.769}$ → 비싼 탐색 워커가 실패 확률이 조금만 높아져도 자동으로 `lead` 분할로 보수 전환.
+  - `claude-hybrid` ([roster.example.json:36-39](.herdr/roster.example.json#L36-L39), 비싼 `explore`와 `lead`의 비용 격차가 작아짐: 예 `explore=3.5, lead=5.0`): $\frac{5.0}{6.5} = \mathbf{0.769}$ → 비싼 탐색 워커가 실패 확률이 조금만 높아져도 자동으로 `lead` 분할로 보수 전환.
   - **ROI 시너지 (추정 구조)**:
     1. `exit 0 ≠ 성공` + `stall` + `NOT_RETRYABLE`: 무의미한 `max_turns`/`stall` 재시도와 거짓 `p` 거품 차단 → 불필요한 워커 재스폰 및 오분기 감소.
     2. `config_error`/`interrupted` 격리: 정상 프로젝트 `p` 훼손 방지 → 멀쩡한 `explore_read` 태스크가 `split`(리드 승격, +4~6턴)으로 떨어지는 오승격 방지.
@@ -283,7 +283,7 @@ $$\theta_{\text{sharp}} = \text{clamp}\!\left(\frac{C_{\text{eff}}(\text{explore
 ### 4.2 Fail-Closed 구조화 Verdict + `dg backprop` 계약
 
 1. **SSOT 경로 확정**: **`.herdr/verify/<fork_id>-verdict.json`**
-   - 현행 Verifier 입력 브리프가 `.herdr/verify/<fork_id>-brief.md`([verifier.md:18](file:///Users/tester/Projects/Gemini_trick/.herdr/roles/verifier.md#L18), [herdr-quad-launch.ts:290](file:///Users/tester/Projects/Gemini_trick/scripts/herdr-quad-launch.ts#L290))이므로 입·출력 계약을 같은 `.herdr/verify/`에 쌍으로 결속한다. (`.verify/`는 비정형 보고서/아카이브용으로 유지.)
+   - 현행 Verifier 입력 브리프가 `.herdr/verify/<fork_id>-brief.md`([verifier.md:18](.herdr/roles/verifier.md#L18), [herdr-quad-launch.ts:290](scripts/herdr-quad-launch.ts#L290))이므로 입·출력 계약을 같은 `.herdr/verify/`에 쌍으로 결속한다. (`.verify/`는 비정형 보고서/아카이브용으로 유지.)
 2. **스키마 (`VerdictDocument` — LoopForge `GateResult` + `fork_id` / `target_head` 결합)**:
    ```json
    {

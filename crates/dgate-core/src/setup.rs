@@ -785,8 +785,6 @@ fn pricing(relative_cost: f64) -> Option<crate::roster::RolePricingSpec> {
 fn spec_pi_lead() -> RoleWorkerSpec {
     RoleWorkerSpec {
         cli: WorkerCliKind::Pi,
-        provider: Some("custom-provider".into()),
-        model: Some("vendor/model-pro".into()),
         thinking: Some("max".into()),
         pricing: pricing(5.0),
         ..Default::default()
@@ -795,8 +793,6 @@ fn spec_pi_lead() -> RoleWorkerSpec {
 fn spec_pi_explore() -> RoleWorkerSpec {
     RoleWorkerSpec {
         cli: WorkerCliKind::Pi,
-        provider: Some("custom-provider".into()),
-        model: Some("vendor/model-flash".into()),
         thinking: Some("medium".into()),
         readonly: Some(true),
         pricing: pricing(1.0),
@@ -806,8 +802,6 @@ fn spec_pi_explore() -> RoleWorkerSpec {
 fn spec_pi_verifier() -> RoleWorkerSpec {
     RoleWorkerSpec {
         cli: WorkerCliKind::Pi,
-        provider: Some("custom-provider".into()),
-        model: Some("vendor/model-flash".into()),
         thinking: Some("max".into()),
         readonly: Some(true),
         pricing: pricing(1.5),
@@ -817,8 +811,6 @@ fn spec_pi_verifier() -> RoleWorkerSpec {
 fn spec_pi_coder() -> RoleWorkerSpec {
     RoleWorkerSpec {
         cli: WorkerCliKind::Pi,
-        provider: Some("custom-provider".into()),
-        model: Some("vendor/model-pro".into()),
         thinking: Some("high".into()),
         pricing: pricing(3.0),
         ..Default::default()
@@ -828,8 +820,6 @@ fn spec_pi_advisor() -> RoleWorkerSpec {
     // TS 원본은 pricing 미지정 — 내장 quota-saver 상속(merge 규약과 동일).
     RoleWorkerSpec {
         cli: WorkerCliKind::Pi,
-        provider: Some("custom-provider".into()),
-        model: Some("vendor/model-pro".into()),
         thinking: Some("high".into()),
         readonly: Some(true),
         on_demand: Some(true),
@@ -2620,7 +2610,7 @@ mod tests {
         let prof = &cfg.profiles["zero-agy"];
         assert_eq!(prof.daily_turn_budgets.as_ref().unwrap()["agy"], 0);
         assert_eq!(prof.roles[&RoleSlot::Lead].cli, WorkerCliKind::Pi);
-        assert_eq!(prof.roles[&RoleSlot::Lead].model.as_deref(), Some("vendor/model-pro"));
+        assert_eq!(prof.roles[&RoleSlot::Lead].model, None);
         assert_eq!(prof.roles[&RoleSlot::Lead].thinking.as_deref(), Some("max"));
         assert_eq!(prof.roles[&RoleSlot::Coder].cli, WorkerCliKind::Devin);
         assert_eq!(prof.roles[&RoleSlot::Coder].permission_mode.as_deref(), Some("auto"));

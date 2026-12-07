@@ -260,7 +260,7 @@ pub struct LiveWorkerInfo {
     pub badge: String,
     /// 예: 'pi:glm-5.3' · 'devin'
     pub short_model: String,
-    /// 예: 'vendor/model-pro' · 'devin' (원문 모델명, 없으면 CLI명)
+    /// 예: 'vendor/glm-5.3' · 'devin' (원문 모델명, 없으면 CLI명)
     pub model_name: String,
     pub address: String,
     /// pid:N(wrap) 워커를 소유한 hc 터미널 주소 — sublead 클러스터 그룹핑용(고아·직속 워커는 None).
@@ -279,7 +279,7 @@ pub struct LiveWorkerInfo {
     pub turn: Option<u64>,
     /// 실측 CLI 이름 (예: 'agy', 'pi', 'devin') — roster.json 미사용.
     pub cli: String,
-    /// 실측 모델명 (예: 'Gemini 4 Neon', 'vendor/model-pro') — 미확인 시 None.
+    /// 실측 모델명 (예: 'Gemini 4 Neon', 'vendor/glm-5.3') — 미확인 시 None.
     pub model: Option<String>,
     /// 실측 effort/thinking (예: 'medium', 'max', 'high') — 미확인 시 None.
     pub effort: Option<String>,
@@ -727,7 +727,7 @@ fn re_status_chrome_line() -> &'static regex::Regex {
 
 /// 라이브 터미널 화면 하단 상태줄에서 실측 `(model, effort)`를 추출한다.
 /// - Antigravity(agy): `auto · Gemini 4 Neon · medium`
-/// - Pi(pi): `(custom-provider) vendor/model-pro • max`
+/// - Pi(pi): `(custom-provider) vendor/glm-5.3 • max`
 pub fn parse_live_screen_telemetry(raw_screen: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(raw) = raw_screen.filter(|s| !s.is_empty()) else {
         return (None, None);
@@ -3741,13 +3741,13 @@ mod tests {
         assert_eq!(w.status.as_deref(), Some("working"));
 
         // 자식 프로세스가 bare 'pi'여도 dg wrap -- 뒤 --model/--thinking 및 --label을 보존한다
-        let ps2 = "57156 77038 /x/dg wrap --route delegate_swarm --label engine-rust-phase1-explore -- pi -p --model vendor/model-flash --thinking medium -- Analyze\n57182 57156 pi\n";
+        let ps2 = "57156 77038 /x/dg wrap --route delegate_swarm --label engine-rust-phase1-explore -- pi -p --model vendor/deepseek-deepseek-v4.1-flash --thinking medium -- Analyze\n57182 57156 pi\n";
         let p2 = find_wrap_processes(&parse_ps_rows(ps2));
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].cli, "pi");
         assert_eq!(
             p2[0].model.as_deref(),
-            Some("vendor/model-flash")
+            Some("vendor/deepseek-deepseek-v4.1-flash")
         );
         assert_eq!(p2[0].effort.as_deref(), Some("medium"));
         assert_eq!(p2[0].project.as_deref(), Some("engine-rust-phase1-explore"));
@@ -3755,7 +3755,7 @@ mod tests {
 
     #[test]
     fn standalone_worker_env_restores_owner_cwd_name_and_slot() {
-        let ps = "22938     1 devin --model swe-2-1-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt\n";
+        let ps = "22938     1 devin --model coder-v2-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt\n";
         let mut w = find_standalone_ai_processes(&parse_ps_rows(ps), &HashSet::new())
             .into_iter()
             .next()
@@ -3776,7 +3776,7 @@ mod tests {
         )
         .unwrap();
         let env = format!(
-            "devin --model swe-2-1-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt HC_SCOPE=11111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HC_TERMINAL_ID=t5xj HERDR_FORK_ID=fk_2913e5b1e2ba PWD={} SHLVL=0 TERM=xterm-256color\n",
+            "devin --model coder-v2-max --print --prompt-file /tmp/prompts/devin-pr-sublead-p09-r.txt HC_SCOPE=11111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HC_TERMINAL_ID=t5xj HERDR_FORK_ID=fk_2913e5b1e2ba PWD={} SHLVL=0 TERM=xterm-256color\n",
             wt.display()
         );
         assert!(enrich_standalone_worker_from_ps_env(&mut w, &env));
@@ -3801,7 +3801,7 @@ mod tests {
 
     #[test]
     fn standalone_ai_processes_detect_direct_cli_with_model_and_effort() {
-        let ps = "  800     1 devin --model swe-2-1-high --effort high -p implement scanner\n\
+        let ps = "  800     1 devin --model coder-v2-high --effort high -p implement scanner\n\
   801     1 claude --model sonnet\n\
   802     1 env PI_API=1 pi --model glm-5.3 --thinking medium -p inspect\n";
         let rows = parse_ps_rows(ps);
@@ -3812,7 +3812,7 @@ mod tests {
         assert_eq!(devin.slot, LiveWorkerSlot::Coder);
         assert_eq!(devin.name, "devin-800");
         assert_eq!(devin.cli, "devin");
-        assert_eq!(devin.model.as_deref(), Some("swe-2-1-high"));
+        assert_eq!(devin.model.as_deref(), Some("coder-v2-high"));
         assert_eq!(devin.effort.as_deref(), Some("high"));
         assert_eq!(devin.status.as_deref(), Some("working"));
         assert_eq!(devin.activity, "OS 프로세스 실행 중 (ps)");
@@ -3841,7 +3841,7 @@ mod tests {
     #[test]
     fn standalone_ai_processes_skip_excluded_pid_and_ancestors() {
         let ps = "  900     1 /bin/zsh -l\n\
-  901   900 devin --model swe-2-1-high -p owned by hc\n\
+  901   900 devin --model coder-v2-high -p owned by hc\n\
   902   901 claude --model sonnet\n\
   910     1 dg wrap --label owned-wrap -- pi --model glm-5.3\n\
   911   910 pi --model glm-5.3\n\
@@ -4012,12 +4012,12 @@ mod tests {
                 "--provider",
                 "custom-provider",
                 "--model",
-                "vendor/model-pro",
+                "vendor/glm-5.3",
             ],
             None,
         );
         let w = infer_live_worker_slot(&d, None).unwrap();
-        assert_eq!(w.model_name, "vendor/model-pro");
+        assert_eq!(w.model_name, "vendor/glm-5.3");
         assert_eq!(w.short_model, "pi:glm-5.3");
         assert_eq!(w.badge, "pi:glm-5.3 (실행 중)");
 
@@ -4107,11 +4107,11 @@ mod tests {
         d4.foreground_argv = Some(vec!["pi".into(), "".into()]);
         let w4 = infer_live_worker_slot(
             &d4,
-            Some("작업 완료\n↑675k ↓68k (custom-provider) vendor/model-pro • max\nctx 15%\n"),
+            Some("작업 완료\n↑675k ↓68k (custom-provider) vendor/glm-5.3 • max\nctx 15%\n"),
         )
         .unwrap();
         assert_eq!(w4.cli, "pi");
-        assert_eq!(w4.model.as_deref(), Some("vendor/model-pro"));
+        assert_eq!(w4.model.as_deref(), Some("vendor/glm-5.3"));
         assert_eq!(w4.effort.as_deref(), Some("max"));
         assert_eq!(w4.telemetry_line(), "pi · glm-5.3 · max");
         assert_eq!(w4.activity, "작업 완료");
@@ -4155,7 +4155,7 @@ mod tests {
     fn role_badge_formats() {
         assert_eq!(format_role_badge("pi", None), "pi");
         assert_eq!(
-            format_role_badge("pi", Some("vendor/model-pro")),
+            format_role_badge("pi", Some("vendor/glm-5.3")),
             "pi:glm-5.3"
         );
         assert_eq!(format_role_badge("pi", Some("  ")), "pi");
@@ -4223,7 +4223,7 @@ mod tests {
     #[test]
     fn merge_overrides_slots_with_first_worker_per_slot() {
         let workers = vec![
-            worker(LiveWorkerSlot::Coder, "pi:glm-5.3", Some("vendor/model-pro")),
+            worker(LiveWorkerSlot::Coder, "pi:glm-5.3", Some("vendor/glm-5.3")),
             worker(LiveWorkerSlot::Coder, "devin", None), // 동일 슬롯 2번째 — 무시
             worker(LiveWorkerSlot::Verifier, "devin", None),
         ];
@@ -4240,11 +4240,11 @@ mod tests {
     #[test]
     fn merge_lead_worker_and_watched_lead_precedence() {
         let workers = vec![
-            worker(LiveWorkerSlot::Lead, "pi:glm-5.3", Some("vendor/model-pro")),
+            worker(LiveWorkerSlot::Lead, "pi:glm-5.3", Some("vendor/glm-5.3")),
             worker(
                 LiveWorkerSlot::Verifier,
                 "pi:glm-5.3",
-                Some("vendor/model-pro"),
+                Some("vendor/glm-5.3"),
             ),
         ];
         // watchedLead 없음 — lead 워커는 플래그만 주도(라벨 슬롯 침범 없음 —
@@ -4252,13 +4252,13 @@ mod tests {
         let m = merge_live_roster_labels(&base_labels(), None, &workers);
         assert_eq!(m.labels.lead, "standby-lead");
         assert_eq!(m.lead_model_name, "standby-lead");
-        assert_eq!(m.lead_model_flag, "--model vendor/model-pro");
+        assert_eq!(m.lead_model_flag, "--model vendor/glm-5.3");
         // watchedLead 있음 — lead 슬롯 침범 금지, 워커 lead는 무시
         let m2 = merge_live_roster_labels(&base_labels(), Some("watching-lead"), &workers);
         assert_eq!(m2.labels.lead, "watching-lead");
         assert_eq!(m2.lead_model_flag, "watching-lead");
         // verifier 플래그는 여전히 실측 워커 기준
-        assert_eq!(m2.verifier_model_flag, "--model vendor/model-pro");
+        assert_eq!(m2.verifier_model_flag, "--model vendor/glm-5.3");
     }
 
     // ---------- LiveSyncSnapshotter ----------
@@ -4393,7 +4393,7 @@ mod tests {
             serde_json::json!({
                 "address": "a1", "agent": "pi", "name": "w-1", "state": "live",
                 "status": "working", "cwd": "/tmp/repo-a",
-                "argv": ["pi", "--model", "vendor/model-pro"]
+                "argv": ["pi", "--model", "vendor/glm-5.3"]
             })
             .to_string(),
         )]);
@@ -4481,7 +4481,7 @@ mod tests {
             "a1".to_string(),
             serde_json::json!({
                 "address": "a1", "agent": "pi", "name": "w-1", "state": "live",
-                "argv": ["pi", "--model", "vendor/model-pro"]
+                "argv": ["pi", "--model", "vendor/glm-5.3"]
             })
             .to_string(),
         )]);
@@ -4847,7 +4847,7 @@ mod tests {
             wrap_pid: 4242,
             ancestors: vec![100, 1],
             cli: "pi".to_string(),
-            model: Some("vendor/model-pro".to_string()),
+            model: Some("vendor/glm-5.3".to_string()),
             effort: Some("high".to_string()),
             role: None,
             label: Some("coder-auth".to_string()),
@@ -5003,8 +5003,8 @@ mod tests {
                 serde_json::json!({
                     "address": "tChild", "agent": "dg", "name": "coder-p2r-w2", "parent": "tSub", "state": "live",
                     "status": "working", "cwd": "/tmp/repo-a", "pid": 29876,
-                    "argv": ["dg", "wrap", "--role", "coder", "--label", "coder-p2r-w2", "--", "/bin/sh", "-c", "devin --model swe-2-1-high -p task"],
-                    "foreground": { "pid": 29876, "argv": ["/usr/local/bin/dg", "wrap", "--role", "coder", "--label", "coder-p2r-w2", "--", "/bin/sh", "-c", "devin --model swe-2-1-high -p task"] }
+                    "argv": ["dg", "wrap", "--role", "coder", "--label", "coder-p2r-w2", "--", "/bin/sh", "-c", "devin --model coder-v2-high -p task"],
+                    "foreground": { "pid": 29876, "argv": ["/usr/local/bin/dg", "wrap", "--role", "coder", "--label", "coder-p2r-w2", "--", "/bin/sh", "-c", "devin --model coder-v2-high -p task"] }
                 })
                 .to_string(),
             ),
@@ -5014,8 +5014,8 @@ mod tests {
         let ps = concat!(
             " 6676     1 /usr/local/bin/dg wrap --role sublead --label sublead-rust-p2r -- pi --model m-sub\n",
             " 6686  6676 pi --model m-sub\n",
-            "29876     1 /usr/local/bin/dg wrap --role coder --label coder-p2r-w2 -- /bin/sh -c devin --model swe-2-1-high -p task\n",
-            "29887 29876 /bin/sh -c devin --model swe-2-1-high -p task\n"
+            "29876     1 /usr/local/bin/dg wrap --role coder --label coder-p2r-w2 -- /bin/sh -c devin --model coder-v2-high -p task\n",
+            "29887 29876 /bin/sh -c devin --model coder-v2-high -p task\n"
         )
         .to_string();
         let mut snap = LiveSyncSnapshotter::new(LiveSyncOptions {
@@ -5060,7 +5060,7 @@ mod tests {
                     "name": "devin-01",
                     "role": "coder",
                     "cli": "devin",
-                    "model": "swe-2-1-high",
+                    "model": "coder-v2-high",
                     "status": "working",
                     "cwd": "/tmp/repo-a",
                     "task": "PR #101 구현",
@@ -5084,7 +5084,7 @@ mod tests {
         assert_eq!(active[0].address, "herdr:seat-01");
         assert_eq!(active[0].slot, LiveWorkerSlot::Coder);
         assert_eq!(active[0].cli, "devin");
-        assert_eq!(active[0].model.as_deref(), Some("swe-2-1-high"));
+        assert_eq!(active[0].model.as_deref(), Some("coder-v2-high"));
         assert_eq!(active[0].turn, Some(4));
         assert!(active[0].activity.contains("PR #101"));
     }
@@ -5117,7 +5117,7 @@ mod tests {
                 "id": format!("s{i:02}"),
                 "name": format!("devin-seat-{i:02}"),
                 "cli": "devin",
-                "model": "swe-2-1-high",
+                "model": "coder-v2-high",
                 "status": if i % 2 == 0 { "working" } else { "idle" },
                 "cwd": "/tmp/repo-a"
             }));
@@ -5205,14 +5205,14 @@ mod tests {
             serde_json::json!({
                 "address": "tShell", "agent": "zsh", "state": "live", "status": "working",
                 "cwd": "/tmp/repo-a", "pid": 900,
-                "foreground": { "pid": 901, "argv": ["devin", "--model", "swe-2-1-high", "-p", "owned"] }
+                "foreground": { "pid": 901, "argv": ["devin", "--model", "coder-v2-high", "-p", "owned"] }
             })
             .to_string(),
         )]);
         let mock = Arc::new(MockHc::new(vec![ls], details, HashMap::new()));
         let ps = concat!(
             " 900     1 /bin/zsh -l\n",
-            " 901   900 devin --model swe-2-1-high -p owned\n",
+            " 901   900 devin --model coder-v2-high -p owned\n",
             " 902   901 claude --model sonnet\n",
             " 910     1 dg wrap --label owned-wrap -- pi --model glm-5.3\n",
             " 911   910 pi --model glm-5.3\n",
@@ -5252,7 +5252,7 @@ mod tests {
         isolate_env(&tmp);
         let ls = serde_json::json!({ "terminals": [] }).to_string();
         let mock = Arc::new(MockHc::new(vec![ls], HashMap::new(), HashMap::new()));
-        let ps = "  930     1 devin --model swe-2-1-high -p unscoped only\n".to_string();
+        let ps = "  930     1 devin --model coder-v2-high -p unscoped only\n".to_string();
         let mut snap = LiveSyncSnapshotter::new(LiveSyncOptions {
             repo_dir: tmp.clone(),
             repo_filter_dir: Some(tmp.clone()),

@@ -144,7 +144,7 @@ pub struct RoleWorkerSpec {
     /// 실행 파일 절대경로. 미지정 시 `resolve_worker_bin`이 env·PATH·폴백 순으로 해석.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,
-    /// 예: 'custom-provider' (pi 전용)
+    /// 예: 'openrouter' 또는 사용자 정의 프록시 프로바이더명 (pi 전용)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -162,7 +162,7 @@ pub struct RoleWorkerSpec {
     pub on_demand: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_args: Option<Vec<String>>,
-    /// 쿼터 버킷 (예: 'agy', 'devin', 'custom-provider'). 미지정 시 cli 종류로 추론.
+    /// 쿼터 버킷 (예: 'agy', 'devin', 'pi'). 미지정 시 cli 종류로 추론.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_bucket: Option<String>,
     /// 선택적 비용 스펙 — 미지정 시 슬롯 기본 상대비용으로 폴백 (PB-2A)
@@ -301,11 +301,11 @@ fn builtin_quota_saver() -> RosterProfile {
     let mut roles = HashMap::new();
     roles.insert(
         RoleSlot::Lead,
-        RoleWorkerSpec::new(WorkerCliKind::Pi, Some("custom-provider"), Some("vendor/model-pro"), Some("max"), None, false, false, None, 5.0),
+        RoleWorkerSpec::new(WorkerCliKind::Pi, None, None, Some("max"), None, false, false, None, 5.0),
     );
     roles.insert(
         RoleSlot::Explore,
-        RoleWorkerSpec::new(WorkerCliKind::Pi, Some("custom-provider"), Some("vendor/model-flash"), Some("medium"), None, true, false, None, 1.0),
+        RoleWorkerSpec::new(WorkerCliKind::Pi, None, None, Some("medium"), None, true, false, None, 1.0),
     );
     roles.insert(
         RoleSlot::Coder,
@@ -313,11 +313,11 @@ fn builtin_quota_saver() -> RosterProfile {
     );
     roles.insert(
         RoleSlot::Verifier,
-        RoleWorkerSpec::new(WorkerCliKind::Pi, Some("custom-provider"), Some("vendor/model-flash"), Some("max"), None, true, false, None, 1.5),
+        RoleWorkerSpec::new(WorkerCliKind::Pi, None, None, Some("max"), None, true, false, None, 1.5),
     );
     roles.insert(
         RoleSlot::Advisor,
-        RoleWorkerSpec::new(WorkerCliKind::Pi, Some("custom-provider"), Some("vendor/model-pro"), Some("high"), None, true, true, Some("pi"), 8.0),
+        RoleWorkerSpec::new(WorkerCliKind::Pi, None, None, Some("high"), None, true, true, Some("pi"), 8.0),
     );
     RosterProfile {
         description: Some(
@@ -337,7 +337,7 @@ fn builtin_agy_quad() -> RosterProfile {
     );
     roles.insert(
         RoleSlot::Explore,
-        RoleWorkerSpec::new(WorkerCliKind::Pi, Some("custom-provider"), Some("vendor/model-flash"), Some("medium"), None, true, false, None, 1.0),
+        RoleWorkerSpec::new(WorkerCliKind::Pi, None, None, Some("medium"), None, true, false, None, 1.0),
     );
     roles.insert(
         RoleSlot::Coder,
@@ -710,13 +710,12 @@ pub fn resolve_roster_profile(config: &RosterConfig, name: &str) -> (String, Ros
 
 // ---------- 쿼터 버킷 집계 (하드코딩 제거 — 실제 roles에서 동적 계산) ----------
 
-/// 스펙의 실효 쿼터 버킷: 명시 우선, 없으면 cli 종류로 추론(pi→custom-provider, custom→미정).
+/// 스펙의 실효 쿼터 버킷: 명시 우선, 없으면 cli 종류로 추론(pi→pi, custom→미정).
 pub fn effective_quota_bucket(spec: &RoleWorkerSpec) -> Option<String> {
     if let Some(q) = &spec.quota_bucket {
         return Some(q.clone());
     }
     match spec.cli {
-        WorkerCliKind::Pi => Some("custom-provider".to_string()),
         WorkerCliKind::Custom => None,
         other => Some(other.as_str().to_string()),
     }
@@ -969,13 +968,13 @@ mod tests {
         assert_eq!(qs.daily_turn_budgets.as_ref().unwrap()["agy"], 0);
         let lead = &qs.roles[&RoleSlot::Lead];
         assert_eq!(lead.cli, WorkerCliKind::Pi);
-        assert_eq!(lead.provider.as_deref(), Some("custom-provider"));
-        assert_eq!(lead.model.as_deref(), Some("vendor/model-pro"));
+        assert_eq!(lead.provider, None);
+        assert_eq!(lead.model, None);
         assert_eq!(lead.thinking.as_deref(), Some("max"));
         assert_eq!(lead.pricing.as_ref().unwrap().relative_cost, Some(5.0));
         let explore = &qs.roles[&RoleSlot::Explore];
         assert_eq!(explore.cli, WorkerCliKind::Pi);
-        assert_eq!(explore.model.as_deref(), Some("vendor/model-flash"));
+        assert_eq!(explore.model, None);
         assert_eq!(explore.thinking.as_deref(), Some("medium"));
         assert_eq!(explore.readonly, Some(true));
         let coder = &qs.roles[&RoleSlot::Coder];
@@ -1111,7 +1110,7 @@ mod tests {
         assert_eq!(qs.roles[&RoleSlot::Coder].model.as_deref(), Some("gemini-4-argon-high"));
         // 미지정 슬롯은 내장 상속
         assert_eq!(qs.roles[&RoleSlot::Lead].cli, WorkerCliKind::Pi);
-        assert_eq!(qs.roles[&RoleSlot::Lead].model.as_deref(), Some("vendor/model-pro"));
+        assert_eq!(qs.roles[&RoleSlot::Lead].thinking.as_deref(), Some("max"));
         // 새 프로필은 quota-saver 베이스 + lead만 claude
         let my = &loaded.config.profiles["my-profile"];
         assert_eq!(my.roles[&RoleSlot::Lead].cli, WorkerCliKind::Claude);
@@ -1157,7 +1156,7 @@ mod tests {
     #[test]
     fn effective_quota_bucket_inference() {
         let mut spec = RoleWorkerSpec { cli: WorkerCliKind::Pi, ..pi_spec(false) };
-        assert_eq!(effective_quota_bucket(&spec).as_deref(), Some("custom-provider"));
+        assert_eq!(effective_quota_bucket(&spec).as_deref(), Some("pi"));
         spec.cli = WorkerCliKind::Devin;
         assert_eq!(effective_quota_bucket(&spec).as_deref(), Some("devin"));
         spec.cli = WorkerCliKind::Custom;
@@ -1170,12 +1169,9 @@ mod tests {
     fn standing_sessions_by_bucket() {
         let cfg = builtin_roster_config();
         let qs = &cfg.profiles["quota-saver"];
-        // pi CLI의 추론 버킷은 custom-provider: lead+explore+verifier 상시 = 3
-        assert_eq!(count_standing_sessions_by_bucket(qs, "custom-provider"), 3);
-        assert_eq!(count_max_ondemand_by_bucket(qs, "custom-provider"), 3);
-        // advisor는 명시 quotaBucket=pi + onDemand — pi 버킷 상시 0
-        assert_eq!(count_standing_sessions_by_bucket(qs, "pi"), 0);
-        assert_eq!(count_max_ondemand_by_bucket(qs, "pi"), 1);
+        // pi 버킷: lead+explore+verifier 상시 3, advisor 온디맨드 1 → 총 4
+        assert_eq!(count_standing_sessions_by_bucket(qs, "pi"), 3);
+        assert_eq!(count_max_ondemand_by_bucket(qs, "pi"), 4);
         // devin 버킷: coder 1
         assert_eq!(count_standing_sessions_by_bucket(qs, "devin"), 1);
         let aq = &cfg.profiles["agy-quad"];

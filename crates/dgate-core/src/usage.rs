@@ -818,7 +818,7 @@ impl PricingTable {
         Some((p, t))
     }
 
-    /// 모델 id → 단가. `custom-provider/glm-zcode/glm-5.4`는 전체 → `glm-zcode/glm-5.4` →
+    /// 모델 id → 단가. `provider/vendor/model-pro`는 전체 → `vendor/model-pro` →
     /// `glm-5.4` 순으로, 각각 강도 접미사를 뗀 이름으로도 찾는다.
     pub fn lookup(&self, model: &str) -> Option<ModelPrice> {
         let m = model.trim().to_ascii_lowercase();
@@ -1052,8 +1052,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE sessions(id TEXT, working_directory TEXT, model TEXT, created_at INTEGER, last_activity_at INTEGER);
              CREATE TABLE message_nodes(session_id TEXT, chat_message TEXT);
-             INSERT INTO sessions VALUES('old','/sample/proj','swe-2-1-max',0,5);
-             INSERT INTO sessions VALUES('new','/sample/proj','swe-2-1-max',4,5);
+             INSERT INTO sessions VALUES('old','/sample/proj','coder-v2-max',0,5);
+             INSERT INTO sessions VALUES('new','/sample/proj','coder-v2-max',4,5);
              INSERT INTO message_nodes VALUES('old','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":9999}}}');
              INSERT INTO message_nodes VALUES('new','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":100,\"output_tokens\":7,\"cache_read_tokens\":40,\"cache_creation_tokens\":5}}}');
              INSERT INTO message_nodes VALUES('new','{\"role\":\"assistant\",\"metadata\":{\"metrics\":{\"input_tokens\":10,\"output_tokens\":1}}}');
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(t.output_tokens, 8);
         assert_eq!(t.cache_read_tokens, 40);
         assert_eq!(t.cache_write_tokens, 5);
-        assert_eq!(t.model.as_deref(), Some("swe-2-1-max"));
+        assert_eq!(t.model.as_deref(), Some("coder-v2-max"));
     }
 
     #[test]
@@ -1130,10 +1130,10 @@ mod tests {
     #[test]
     fn pricing_lookup_strips_provider_and_level_and_prices_per_1m() {
         let table: PricingTable = serde_json::from_str(
-            r#"{"currency":"USD","models":{"glm-5.3":{"input":1.0,"output":2.0,"cache_read":0.1,"cache_write":1.0},"swe-2-1":{"input":0.5,"output":1.0}}}"#,
+            r#"{"currency":"USD","models":{"model-pro":{"input":1.0,"output":2.0,"cache_read":0.1,"cache_write":1.0},"coder-v2":{"input":0.5,"output":1.0}}}"#,
         )
         .unwrap();
-        assert_eq!(table.lookup("zai/glm-5.3").unwrap().input, Some(1.0));
+        assert_eq!(table.lookup("vendor/model-pro").unwrap().input, Some(1.0));
         assert_eq!(
             table
                 .lookup("custom-provider/vendor/model-pro-high")
@@ -1141,7 +1141,7 @@ mod tests {
                 .output,
             Some(2.0)
         );
-        assert_eq!(table.lookup("swe-2-1-max").unwrap().input, Some(0.5));
+        assert_eq!(table.lookup("coder-v2-max").unwrap().input, Some(0.5));
         assert!(table.lookup("gpt-6-astra").is_none());
         let mut t = UsageTotals {
             model: Some("custom-provider/vendor/model-pro-high".into()),
@@ -1154,7 +1154,7 @@ mod tests {
         let usd = table.estimate_usd(&t).unwrap();
         assert!((usd - 2.2).abs() < 1e-9, "{usd}");
         // 입력 단가가 없는 모델 → 금액 None(0달러로 위장하지 않음)
-        t.model = Some("swe-2-1-max".into());
+        t.model = Some("coder-v2-max".into());
         assert!(
             table.estimate_usd(&t).is_none(),
             "cache_read 단가 없는데 캐시 읽기 토큰이 있으면 미상"

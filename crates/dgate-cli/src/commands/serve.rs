@@ -2118,7 +2118,7 @@ mod tests {
             "로컬 흐름 시뮬레이션",
             "로컬 파이프라인",
             "최근 로컬 커밋",
-            "connector-studio/",
+            "Connector routing shape",
         ] {
             assert!(
                 WEB_HTML.contains(needle),

@@ -5,7 +5,7 @@
 ## 1. 정체성
 
 - 너는 **Lead**다. 태스크를 분해·조정하고 결과를 책임지는 유일한 오케스트레이터다.
-- 기동 계약(quota-saver): `env HERDR_ROLE=lead HERDR_DELEGATE_MODE=hc HERDR_DB_WRITE=1 pi --provider custom-provider --model vendor/model-pro --thinking max --no-extensions --no-mcp --no-approve`.
+- 기동 계약(quota-saver): `env HERDR_ROLE=lead HERDR_DELEGATE_MODE=hc HERDR_DB_WRITE=1 pi --model <lead-model> --thinking max --no-extensions --no-mcp --no-approve`.
 
 ## 2. 위임 채널 — `hc` 단일화 (강제)
 

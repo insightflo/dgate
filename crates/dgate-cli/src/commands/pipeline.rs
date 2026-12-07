@@ -484,17 +484,19 @@ fn explore_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
     let (_name, profile, _fb) =
         roster::resolve_roster_profile(&loaded.config, &loaded.config.default_profile);
-    let model = state.explore_model.clone().or_else(|| {
-        profile
-            .roles
-            .get(&roster::RoleSlot::Explore)
-            .and_then(|s| s.model.clone())
-    });
-    let mut a = vec![
-        roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None),
-        "--provider".to_string(),
-        "custom-provider".to_string(),
-    ];
+    let explore_spec = profile.roles.get(&roster::RoleSlot::Explore);
+    let model = state
+        .explore_model
+        .clone()
+        .or_else(|| explore_spec.and_then(|s| s.model.clone()));
+    let provider = explore_spec
+        .and_then(|s| s.provider.clone())
+        .filter(|p| !p.trim().is_empty());
+    let mut a = vec![roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None)];
+    if let Some(p) = provider {
+        a.push("--provider".to_string());
+        a.push(p);
+    }
     if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
         a.push("--model".to_string());
         a.push(m);
@@ -586,15 +588,23 @@ fn verifier_prompt(state: &PipelineState, verdict_path: &Path) -> String {
     )
 }
 
-/// 검증자 내부 argv — spec 계약: `pi --provider custom-provider --model <verifier_model>
+/// 검증자 내부 argv — spec 계약: `pi [--provider <roster_provider>] --model <verifier_model>
 /// --no-session --no-extensions --no-mcp --no-skills --mode json -p <prompt>`
 /// (`pi`는 `--no-approve` 미지원, `--mode json` 스트리밍으로 무출력 stall 오탐 방지).
-fn verifier_inner_argv(state: &PipelineState, verdict_path: &Path) -> Vec<String> {
-    let mut a = vec![
-        roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None),
-        "--provider".to_string(),
-        "custom-provider".to_string(),
-    ];
+fn verifier_inner_argv(cfg: &ExecConfig, state: &PipelineState, verdict_path: &Path) -> Vec<String> {
+    let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
+    let (_name, profile, _fb) =
+        roster::resolve_roster_profile(&loaded.config, &loaded.config.default_profile);
+    let provider = profile
+        .roles
+        .get(&roster::RoleSlot::Verifier)
+        .and_then(|s| s.provider.clone())
+        .filter(|p| !p.trim().is_empty());
+    let mut a = vec![roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None)];
+    if let Some(p) = provider {
+        a.push("--provider".to_string());
+        a.push(p);
+    }
     if !state.verifier_model.is_empty() {
         a.push("--model".to_string());
         a.push(state.verifier_model.clone());
@@ -631,7 +641,7 @@ fn advisor_prompt(state: &PipelineState) -> String {
 }
 
 /// G3 자문 내부 argv — 로스터 advisor 슬롯(SKILL.md "로스터 advisor 모델")을 쓰고,
-/// 슬롯이 없으면 spec 패턴과 같은 pi/custom-provider 폴백으로 내린다.
+/// 슬롯이 없으면 기본 `pi` 폴백으로 내린다.
 fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
     let prompt = advisor_prompt(state);
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
@@ -649,8 +659,6 @@ fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
     } else {
         vec![
             roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None),
-            "--provider".to_string(),
-            "custom-provider".to_string(),
             "--no-session".to_string(),
             "--no-extensions".to_string(),
             "--no-mcp".to_string(),
@@ -877,7 +885,7 @@ fn plan_commands(
         PipelineAction::SpawnVerifier { fork_id, .. } => {
             let sess = session_name("verifier", fork_id, Some(state.attempt));
             let vp = verdict::resolve_verdict_path(&cfg.repo_dir, fork_id);
-            let inner = verifier_inner_argv(state, &vp);
+            let inner = verifier_inner_argv(cfg, state, &vp);
             // coder(a0)가 종료되며 루트 fork를 닫으므로 verifier는 --fork 없이 자체 스텝 fork를 연다.
             // verdict JSON 내부 fork_id는 여전히 state.fork_id에 결속된다.
             let spawn = wrap_spawn_argv(cfg, &sess, "verifier", "file_read", None, Some(&vp), &inner);
@@ -1224,7 +1232,7 @@ impl RealPipelineExecutor {
         if let Some(dir) = vp.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let inner = verifier_inner_argv(state, &vp);
+        let inner = verifier_inner_argv(&self.cfg, state, &vp);
         let argv = wrap_spawn_argv(&self.cfg, &sess, "verifier", "file_read", None, Some(&vp), &inner);
         let _info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         hc_rm(&self.cfg.hc_bin, &sess);
@@ -1745,7 +1753,7 @@ mod run_tests {
         assert!(cmds.iter().any(|c| c[0] == "hc" && c[1] == "wait"));
         assert!(cmds.iter().any(|c| c[0] == "git" && c.join(" ").contains("rev-parse")));
 
-        // verifier_running — dg wrap --role verifier + pi --provider custom-provider --model glm-5.3
+        // verifier_running — dg wrap --role verifier + pi --model <verifier_model>
         let mut s2 = state.clone();
         s2.phase = PipelinePhase::VerifierRunning;
         s2.history.push(PipelineTransition {
@@ -1761,7 +1769,7 @@ mod run_tests {
         assert!(joined.contains("--role verifier"));
         assert!(joined.contains("--tool-class file_read"));
         assert!(!joined.contains("--fork fk_r"));
-        assert!(joined.contains("custom-provider") && joined.contains("glm-5.3"));
+        assert!(joined.contains("glm-5.3"));
         assert!(joined.contains("--no-session"));
         assert!(joined.contains("--no-skills"));
         assert!(joined.contains("--mode json") || joined.contains("--mode' 'json"));
@@ -1889,10 +1897,10 @@ mod run_tests {
             branch: "feat/ux".to_string(),
             scope_glob: None,
             max_reworks: 2,
-            coder_model: "glm-5.4".to_string(),
-            verifier_model: "deepseek-v4.1-flash".to_string(),
+            coder_model: "coder-pro".to_string(),
+            verifier_model: "fast-flash".to_string(),
             with_explore: true,
-            explore_model: Some("deepseek-v4.1-flash".to_string()),
+            explore_model: Some("fast-flash".to_string()),
         });
         assert_eq!(state.phase, PipelinePhase::ExploreRunning);
         let cfg = ExecConfig {

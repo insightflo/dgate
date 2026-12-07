@@ -124,7 +124,7 @@ dg pipeline status --fork fk_1 --json
 #   · coder    — hc run --bg + dg wrap --role coder + devin --permission-mode
 #                dangerous --respect-workspace-trust false -p … </dev/null,
 #                hc wait 후 git rev-parse HEAD → CoderExited{exit_code, head_sha}
-#   · verifier — hc run --bg + dg wrap --role verifier + pi --provider custom-provider
+#   · verifier — hc run --bg + dg wrap --role verifier + pi [--provider <roster>]
 #                --model <verifier_model> → 종료 후 validate_verdict_file의
 #                effective_decision(fail-closed)을 그대로 VerdictReceived로 사용
 #   · advisor  — hc run --bg + dg wrap --role advisor → `[advisor:pass]` 마커 확인

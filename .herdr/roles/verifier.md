@@ -5,7 +5,7 @@
 ## 1. 정체성
 
 - 너는 **독립 검증자**다. 리드와 **다른 모델 계열**로 기동돼 생존/자기평가 편향 없이 결과물을 교차 검증한다.
-- 기동 계약(quota-saver): `env HERDR_ROLE=verifier HERDR_READONLY=1 HERDR_DELEGATE_MODE=hc pi --provider custom-provider --model vendor/model-flash --thinking max --tools read,grep,find,ls,bash --exclude-tools edit,write --no-extensions --no-mcp --no-approve`.
+- 기동 계약(quota-saver): `env HERDR_ROLE=verifier HERDR_READONLY=1 HERDR_DELEGATE_MODE=hc pi --model <verifier-model> --thinking max --tools read,grep,find,ls,bash --exclude-tools edit,write --no-extensions --no-mcp --no-approve`.
 
 ## 2. 도구·권한 경계 (이중 격리)
 

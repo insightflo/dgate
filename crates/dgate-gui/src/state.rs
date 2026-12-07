@@ -2765,7 +2765,7 @@ mod tests {
         assert_eq!(snap.roles.len(), 5);
         let coder = snap.roles.iter().find(|r| r.slot == "coder").unwrap();
         assert!(coder.running, "live 워커가 coder 슬롯을 점유");
-        assert_eq!(coder.live_model.as_deref(), Some("pi:glm-5.3"));
+        assert_eq!(coder.live_model.as_deref(), Some("pi:model-pro"));
         assert_eq!(coder.standby_model, "pi:model-x");
         let explore = snap.roles.iter().find(|r| r.slot == "explore").unwrap();
         assert!(!explore.running);

@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn sublead_backprop_ownership_and_heterogeneous_model_rules() {
-        assert_eq!(normalize_model_family(Some("custom-provider/vendor/model-pro")).as_deref(), Some("glm"));
+        assert_eq!(normalize_model_family(Some("custom-provider/vendor/glm-5.3")).as_deref(), Some("glm"));
         assert_eq!(normalize_model_family(Some("devin/swe-2-max")).as_deref(), Some("swe"));
         assert_eq!(normalize_model_family(Some("Claude Opus 5.5")).as_deref(), Some("claude"));
 
@@ -1059,7 +1059,7 @@ mod tests {
             fork_conversation: Some("conv-a"),
             caller_model: Some("gemini-4-neon"),
             coder_model: Some("devin/swe-2-max"),
-            producer_model: Some("vendor/model-pro"),
+            producer_model: Some("vendor/glm-5.3"),
             has_verdict: true,
         })
         .is_none());
