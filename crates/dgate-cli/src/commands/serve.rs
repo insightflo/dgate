@@ -1535,6 +1535,13 @@ fn collect_wake_observations(
                 if let Some(term) = w.terminal_address.as_deref().filter(|s| !s.is_empty()) {
                     counted_hc_addrs.insert(term);
                 }
+                // `sh` 래퍼(`agent=sh`) 내부에서 실행된 wrap 워커는 자기 호스트 터미널 주소가
+                // `terminal_address`가 아닌 `owner_address`에 들어 있으므로 함께 중복 제거한다.
+                if let Some(owner) = worker_owner_address(w) {
+                    if !lead_addrs.contains(owner) {
+                        counted_hc_addrs.insert(owner);
+                    }
+                }
             }
         }
         for child_addr in snapshotter.live_descendant_terminals(&lead_addrs) {
@@ -3158,12 +3165,14 @@ mod tests {
                 Err("not mocked".to_string())
             }
         }
-        // t10(리드) 산하에 live 자식 2개: t11(이미 OS 워커로 잡힌 코더), t12(bash 래퍼 자문 — OS 워커 미노출)
+        // t10(리드) 산하에 live 자식 3개:
+        // t11(terminal_address로 잡힌 코더), t12(bash 래퍼 자문 — OS 미노출), t13(sh 래퍼 — owner_address=t13, term=None)
         let ls_json = json!({
             "terminals": [
                 {"address": "t10", "agent": "antigravity", "state": "live", "status": "working", "cwd": canon_str},
                 {"address": "t11", "agent": "dg", "name": "coder-a", "parent": "t10", "state": "live", "cwd": canon_str},
-                {"address": "t12", "agent": "bash", "name": "advisor-g1", "parent": "t10", "state": "live", "cwd": canon_str}
+                {"address": "t12", "agent": "bash", "name": "advisor-g1", "parent": "t10", "state": "live", "cwd": canon_str},
+                {"address": "t13", "agent": "sh", "name": "coder-sh", "parent": "t10", "state": "live", "cwd": canon_str}
             ]
         })
         .to_string();
@@ -3208,11 +3217,19 @@ mod tests {
             "coder-a",
             "devin",
         );
+        let sh_coder = make_worker(
+            "pid:99998",
+            Some("t13"),
+            None,
+            LiveWorkerSlot::Coder,
+            "coder-sh",
+            "devin",
+        );
         let local_repo = json!({
             "name": "wake-hc-child",
             "tasks": collect_tasks_json(&canon),
         });
-        let all_workers = vec![lead.clone(), os_coder];
+        let all_workers = vec![lead.clone(), os_coder, sh_coder];
         let leads = vec![&all_workers[0]];
         let mut cache = TaskRepoCache::default();
         let obs = collect_wake_observations(
@@ -3225,10 +3242,10 @@ mod tests {
             &mut cache,
         );
         assert_eq!(obs.len(), 1);
-        // t11(os_coder 중복 제거) + t12(bash 래퍼 live 자식) = 정확히 2개!
-        assert_eq!(obs[0].active_sub_agents, 2);
+        // t11(term 중복 제거) + t13(sh 래퍼 owner 중복 제거) + t12(bash 래퍼 live 자식) = 정확히 3개!
+        assert_eq!(obs[0].active_sub_agents, 3);
 
-        // OS 워커가 0개여도 t11·t12 live 자식 터미널 2개가 그대로 잡혀 sub=0 오탐을 막는다.
+        // OS 워커가 0개여도 t11·t12·t13 live 자식 터미널 3개가 그대로 잡혀 sub=0 오탐을 막는다.
         let lead_only = vec![lead];
         let leads2 = vec![&lead_only[0]];
         let obs2 = collect_wake_observations(
@@ -3240,7 +3257,7 @@ mod tests {
             &snapshotter,
             &mut cache,
         );
-        assert_eq!(obs2[0].active_sub_agents, 2);
+        assert_eq!(obs2[0].active_sub_agents, 3);
         assert_eq!(obs2[0].auto_wake_reason(), None);
     }
 
