@@ -92,7 +92,8 @@ dgate-tui                                        # 네이티브 ratatui TUI (현
 dgate-tui --demo                                 # 내장 데모 스냅숏 렌더 (DB·hc 불필요)
 dgate-tui --snapshot                             # 현재 상태 정적 프레임 stdout 출력
 dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보드 (Dark 토폴로지 · Light 팩토리)
-dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 리드 유휴(TODO≥1) 또는 리드 단독 작업(TODO≥2) 상태 자동 깨우기
+dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 리드 유휴(TODO≥1, 60s) 또는 리드 단독 작업(TODO≥2, 180s) 상태 자동 깨우기
+dg explore "인증 미들웨어와 관련 테스트 구조 조사"  # 저비용 읽기전용 explore 워커 1줄 위임 (--bg로 병렬 hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
@@ -214,7 +215,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **디스패처 게이트** — `--brief-file <path>`는 `## Standards` · `## Spec` · `## Merge Danger`, `door: one-way|two-way`, `blast_radius`(≤500자, ≤64KB UTF-8)를 입구에서 기계 검증하며(템플릿: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)), `--after <fork_id>`는 선행 fork가 닫힐 때까지 발행을 보류합니다.
 
 <details>
-<summary><b><code>dg</code> 서브커맨드 28종 전체 참조</b></summary>
+<summary><b><code>dg</code> 서브커맨드 29종 전체 참조</b></summary>
 
 | 명령 | 용도 |
 | :--- | :--- |
@@ -222,6 +223,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `gate` | 게이트 진입 사후확률·강제 조건 평가 (동적 `θ_sharp` 연동) |
 | `dispatch` | fork 발급(`dispatch:true`) + 워커 커맨드 생성 (`--brief-file`, `--after`, 워크트리 상한 체크) |
 | `dispatch-mode` | `--set off\|strict` — strict 모드에서 `delegate_swarm` wrap은 dispatch 발급 `--fork`만 허용 |
+| `explore` | 로스터의 저비용 읽기전용 `explore` 워커 1줄 위임 (`HERDR_READONLY=1` + `dg wrap --role explore`, `--bg`는 `hc run --bg` 병렬 기동) |
 | `wrap` | 워커 래핑 — 워치독(`--stall-ms`, `--stall-action kill\|warn`), 산출물 계약, 토큰·비용 수집, 자동 재시도, 원자 SSOT 커밋 |
 | `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0토큰 결정적 sublead 상태머신 |
 | `merge-train` | 직렬 머지 트레인 — CI 재실행 확인 및 sublead 머지 차단 가드 |

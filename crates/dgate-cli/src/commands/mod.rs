@@ -7,6 +7,7 @@ pub mod close;
 pub mod compact;
 pub mod dispatch;
 pub mod dispatch_mode;
+pub mod explore;
 pub mod footprint;
 pub mod gate;
 pub mod hook;

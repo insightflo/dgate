@@ -2,6 +2,7 @@
 ## dgate 오케스트레이션 계약 (요약)
 
 - **자동 병렬 기본값**: 겹치지 않는 독립 작업이 2개 이상이면 명시 요청 없이 격리 `git worktree` + 병렬 워커(`dg dispatch` + `dg wrap`/`dg pipeline run`)를 기본 동시 기동한다(직렬은 동일 파일 충돌·`--after` 의존만 예외). 착수 전 `dg suggest-sublead --scopes <p1,p2,...>`로 비겹침 그룹 수와 추천 병렬 배치를 확인.
+- **리드 역할 분리·탐색 위임**: 리드는 계획·판단·배차·통합만 수행한다. **파일 3개 이상 탐색·코드 구조 파악·CI 실패 로그 분석·브리프 초안 조사**는 리드가 직접 `read_file`/`rg`/`gh run view`를 반복하지 말고 `dg explore "<조사 범위>"`(병렬 시 `--bg`)로 로스터의 저비용 읽기전용 `explore` 워커에 위임한다. **단순 수정·검증 P2/P3 소수 보완**도 리드가 직접 편집하지 말고 하위 코더에 위임한다(1~2개 파일 단순 확인만 리드 직접 허용).
 - **워커 실행**: `dg wrap --label <역할>-<주제> --fork <게이트발급>` 후 `hc run --bg`로 띄운다. `nohup`/`disown` 분리 금지, wrap 없는 직접 CLI 실행 금지(stall 감시·텔레메트리 누락).
 - **배차**: strict dispatch 모드에서 delegate_swarm wrap은 `dg dispatch`/`dg route`가 발급한 `--fork`로만 실행된다(게이트 자동 판정 경유).
 - **대기·보고**: 워커 대기는 `hc wait`(sleep·폴링 금지), 완료 보고는 `dg send $HC_TERMINAL_ID <내용>`(전달 확인·재전송 내장, 미확인 exit 1).

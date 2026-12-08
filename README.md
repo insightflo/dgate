@@ -92,7 +92,8 @@ dgate-tui                                        # Native ratatui TUI (current r
 dgate-tui --demo                                 # Render built-in demo snapshot (no DB or hc needed)
 dgate-tui --snapshot                             # Print static frame to stdout and exit
 dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (Dark Topology & Light Factory)
-dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run and Lead is idle (TODO≥1) or working solo (TODO≥2)
+dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run and Lead is idle (TODO≥1, 60s) or working solo (TODO≥2, 180s)
+dg explore "map auth middleware and test files"  # 1-line delegation to low-cost read-only explore worker (--bg for parallel hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
@@ -214,7 +215,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **Dispatcher Gates** — `--brief-file <path>` mechanically validates `## Standards` / `## Spec` / `## Merge Danger`, `door: one-way|two-way`, and `blast_radius` (≤500 chars, ≤64KB UTF-8; template: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)); `--after <fork_id>` defers dispatch until predecessor forks close.
 
 <details>
-<summary><b>Complete <code>dg</code> Subcommand Reference (28 commands)</b></summary>
+<summary><b>Complete <code>dg</code> Subcommand Reference (29 commands)</b></summary>
 
 | Command | Purpose |
 | :--- | :--- |
@@ -222,6 +223,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `gate` | Gate entry posterior & forced-split check with dynamic `θ_sharp` |
 | `dispatch` | Issue fork (`dispatch:true`) + worker command with `--brief-file` & `--after` gates and worktree cap check |
 | `dispatch-mode` | `--set off\|strict` — in strict mode, `delegate_swarm` wraps require a dispatch-issued `--fork` |
+| `explore` | 1-line delegation to the low-cost read-only `explore` roster slot (`HERDR_READONLY=1` + `dg wrap --role explore`; `--bg` spawns via `hc run --bg`) |
 | `wrap` | Wrap worker command with watchdog (`--stall-ms`, `--stall-action kill\|warn`), artifact contracts, usage/cost capture, auto-retry, and atomic SSOT commit |
 | `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0-token sublead state machine |
 | `merge-train` | Serial merge train with CI re-verification & sublead merge guard |

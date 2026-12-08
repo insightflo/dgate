@@ -65,6 +65,25 @@ const READONLY_DENY_TOOL_ALIASES: [&str; 5] = [
 /// 셸 실행 계열 도구명 — `run_command`와 동일한 읽기전용 명령 검증을 거친다 (N-b)
 const SHELL_EXEC_TOOL_NAMES: [&str; 5] = ["run_command", "bash", "shell", "exec", "powershell"];
 
+/// 리드 과다 직접 탐색 soft 경고 대상 도구명(비-`.herdr` 소스/로그 읽기·검색).
+const LEAD_EXPLORE_TOOL_NAMES: [&str; 13] = [
+    "read_file",
+    "Read",
+    "read",
+    "grep_search",
+    "Grep",
+    "grep",
+    "find_by_name",
+    "Glob",
+    "glob",
+    "find",
+    "list_dir",
+    "LS",
+    "ls",
+];
+const DEFAULT_LEAD_EXPLORE_WARN_THRESHOLD: u32 = 5;
+const LEAD_EXPLORE_WINDOW_MS: i64 = 10 * 60 * 1000;
+
 // ---------- 머지 게이트(자문 완료 관문 집행) ----------
 
 /// advisor pass 유효 창 — pass 1건으로 이어지는 즉시 머지만 허용(30분).
@@ -337,6 +356,8 @@ pub struct GuardDecision {
     pub decision: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "systemMessage")]
+    pub system_message: Option<String>,
 }
 
 impl GuardDecision {
@@ -344,6 +365,15 @@ impl GuardDecision {
         GuardDecision {
             decision: "allow",
             reason: None,
+            system_message: None,
+        }
+    }
+
+    pub fn allow_with_hint(message: impl Into<String>) -> Self {
+        GuardDecision {
+            decision: "allow",
+            reason: None,
+            system_message: Some(message.into()),
         }
     }
 
@@ -351,6 +381,7 @@ impl GuardDecision {
         GuardDecision {
             decision: "deny",
             reason: Some(reason.into()),
+            system_message: None,
         }
     }
 
@@ -478,7 +509,15 @@ pub fn run_guard(stdin_json: &str, env: &HookEnv) -> GuardDecision {
     };
 
     let max_worktrees_env = env.get("DGATE_MAX_WORKTREES");
-    let result = guard_logic(&input, delegate_hc, readonly_mode, merge_gate, sublead_mode, max_worktrees_env.as_deref());
+    let result = guard_logic(
+        &input,
+        env,
+        delegate_hc,
+        readonly_mode,
+        merge_gate,
+        sublead_mode,
+        max_worktrees_env.as_deref(),
+    );
     match result {
         Some(decision) => decision,
         None => {
@@ -494,6 +533,7 @@ pub fn run_guard(stdin_json: &str, env: &HookEnv) -> GuardDecision {
 /// 내부 판정 본체 — `None`은 "내부 예외 상당"(fail-closed/허용 분기로 위임).
 fn guard_logic(
     input: &Value,
+    env: &HookEnv,
     delegate_hc: bool,
     readonly_mode: bool,
     merge_gate: bool,
@@ -607,7 +647,174 @@ fn guard_logic(
         }
     }
 
+    if let Some(hint) = maybe_lead_explore_hint(input, env, readonly_mode, sublead_mode) {
+        return Some(GuardDecision::allow_with_hint(hint));
+    }
+
     Some(GuardDecision::allow())
+}
+
+/// 리드 세션에서 비-`.herdr` 소스/로그 직접 읽기·조회가 임계치(기본 5회/10분)에 도달하면
+/// 차단 없이(`decision: "allow"`) `dg explore` 위임 soft 경고를 반환한다. 모든 IO 오류는 fail-open.
+fn maybe_lead_explore_hint(
+    input: &Value,
+    env: &HookEnv,
+    readonly_mode: bool,
+    sublead_mode: bool,
+) -> Option<String> {
+    if readonly_mode || sublead_mode || env.equals("DGATE_EXPLORE_WARN", "0") {
+        return None;
+    }
+    if let Some(role) = env.get("HERDR_ROLE") {
+        let r = role.trim().to_ascii_lowercase();
+        if !r.is_empty() && r != "lead" {
+            return None;
+        }
+    }
+    let tc = input.get("toolCall")?.as_object()?;
+    let name = tc.get("name").and_then(Value::as_str)?;
+    let args = tc.get("args").and_then(Value::as_object);
+
+    // 세션 식별자 + 상태 디렉터리가 모두 확보될 때만 추적(격리 단위 테스트·비세션 호출 무간섭).
+    let session_id = input
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| env.get("HC_TERMINAL_ID").filter(|s| !s.trim().is_empty()))?;
+    let streak_dir = if let Some(custom) = env.get("DGATE_EXPLORE_STREAK_DIR") {
+        std::path::PathBuf::from(custom)
+    } else {
+        let home = env.get("HOME")?;
+        std::path::PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("dgate")
+            .join("explore-streak")
+    };
+
+    enum Action {
+        Ignore,
+        Reset,
+        Count,
+    }
+    let action = if LEAD_EXPLORE_TOOL_NAMES.contains(&name) {
+        let target_path = args
+            .and_then(|a| first_non_null(a, &["Path", "path", "file_path", "DirectoryPath", "SearchPath"]))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let norm = target_path.replace('\\', "/");
+        let is_orchestrator_meta = norm.contains("/.herdr/")
+            || norm.starts_with(".herdr/")
+            || norm.ends_with("verdict.json")
+            || norm.contains("advisor-pass")
+            || norm.ends_with("/TODO.md")
+            || norm == "TODO.md"
+            || norm.ends_with("/PLAN.md");
+        if is_orchestrator_meta {
+            Action::Ignore
+        } else {
+            Action::Count
+        }
+    } else if SHELL_EXEC_TOOL_NAMES.contains(&name) {
+        let cmd = args
+            .and_then(|a| first_non_null(a, &["CommandLine", "command", "cmd"]))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if cmd.is_empty() {
+            Action::Ignore
+        } else if cmd.contains("dg explore")
+            || cmd.contains("hc run")
+            || cmd.contains("dg dispatch")
+            || cmd.contains("dg pipeline")
+        {
+            Action::Reset
+        } else if cmd.starts_with("hc ") || cmd.starts_with("dg ") || cmd.starts_with("dgate ") {
+            Action::Ignore
+        } else {
+            const INSPECT_PREFIXES: [&str; 14] = [
+                "rg ",
+                "grep ",
+                "find ",
+                "ls ",
+                "wc ",
+                "cat ",
+                "head ",
+                "tail ",
+                "sed -n",
+                "git log",
+                "git diff",
+                "git show",
+                "gh run view",
+                "gh pr view",
+            ];
+            if INSPECT_PREFIXES
+                .iter()
+                .any(|p| cmd.starts_with(p) || cmd.contains(&format!("| {p}")))
+            {
+                Action::Count
+            } else {
+                Action::Ignore
+            }
+        }
+    } else {
+        Action::Ignore
+    };
+
+    if matches!(action, Action::Ignore) {
+        return None;
+    }
+
+    let safe_key: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let state_path = streak_dir.join(format!("{safe_key}.json"));
+    let now = now_ms();
+
+    if matches!(action, Action::Reset) {
+        let _ = std::fs::remove_file(&state_path);
+        return None;
+    }
+
+    let threshold = env
+        .get("DGATE_EXPLORE_WARN_THRESHOLD")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_LEAD_EXPLORE_WARN_THRESHOLD)
+        .clamp(2, 50);
+
+    let (prev_count, prev_ts) = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|v| {
+            (
+                v.get("count").and_then(Value::as_u64).unwrap_or(0) as u32,
+                v.get("ts").and_then(Value::as_i64).unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+
+    let next_count = if now.saturating_sub(prev_ts) <= LEAD_EXPLORE_WINDOW_MS {
+        prev_count.saturating_add(1)
+    } else {
+        1
+    };
+
+    if std::fs::create_dir_all(&streak_dir).is_ok() {
+        let body = serde_json::json!({ "count": next_count, "ts": now }).to_string();
+        let _ = std::fs::write(&state_path, body);
+    }
+
+    if next_count >= threshold && next_count % threshold == 0 {
+        Some(format!(
+            "[dgate 탐색 위임 권고] 리드가 직접 읽기·조회 도구를 연속 {next_count}회 실행 중입니다. 파일 3개 이상 조사·코드 구조 파악·CI/로그 분석은 리드 대신 `dg explore \"<조사 범위>\"`(병렬 시 `--bg`)로 경량 explore 워커에 위임하세요. (해제: DGATE_EXPLORE_WARN=0)"
+        ))
+    } else {
+        None
+    }
 }
 
 /// 자원 가드 본체 — `Some(deny)`만 반환(허용은 `None`). 저장소 루트를 못 찾으면 쓰기 루트 검사는
@@ -1384,5 +1591,63 @@ mod tests {
             readonly_command_verdict("ls\n"),
             (false, Some(DENY_MULTILINE_REASON))
         );
+    }
+
+    #[test]
+    fn lead_explore_soft_warning_triggers_at_threshold_and_resets_on_delegation() {
+        let dir = std::env::temp_dir().join(format!(
+            "dg-explore-streak-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut env = HookEnv::isolated();
+        env.set("HC_TERMINAL_ID", "t-lead-1");
+        env.set("DGATE_EXPLORE_STREAK_DIR", &dir.display().to_string());
+        env.set("DGATE_EXPLORE_WARN_THRESHOLD", "3");
+
+        let read_src = |p: &str| {
+            serde_json::json!({
+                "conversationId": "conv-lead-1",
+                "toolCall": { "name": "read_file", "args": { "Path": p } }
+            })
+            .to_string()
+        };
+
+        // .herdr 메타 파일 읽기는 카운트하지 않는다.
+        let meta = run_guard(&read_src("/repo/.herdr/verify/verdict.json"), &env);
+        assert!(meta.is_allow());
+        assert!(meta.system_message.is_none());
+
+        // 1회·2회: 경고 없이 허용
+        assert!(run_guard(&read_src("/repo/src/a.ts"), &env).system_message.is_none());
+        assert!(run_guard(&read_src("/repo/src/b.ts"), &env).system_message.is_none());
+
+        // 3회 도달: 여전히 allow(차단 없음) + dg explore 권고 systemMessage 주입!
+        let d3 = run_guard(&read_src("/repo/src/c.ts"), &env);
+        assert!(d3.is_allow());
+        let msg = d3.system_message.as_deref().expect("soft explore warning expected");
+        assert!(msg.contains("dg explore"), "{msg}");
+        assert!(d3.to_json().contains("systemMessage"));
+
+        // `dg explore` 호출 시 스트릭 리셋 → 다음 읽기는 다시 1회차(경고 없음)
+        let del = run_guard(&run_cmd_json("dg explore \"check modules\""), &env);
+        assert!(del.is_allow());
+        assert!(del.system_message.is_none());
+        assert!(run_guard(&read_src("/repo/src/d.ts"), &env).system_message.is_none());
+
+        // 비-리드 역할(coder) · readonly · opt-out(DGATE_EXPLORE_WARN=0)에서는 경고 안 뜸
+        let mut opt_out = env.clone();
+        opt_out.set("DGATE_EXPLORE_WARN", "0");
+        for _ in 0..4 {
+            assert!(run_guard(&read_src("/repo/src/x.ts"), &opt_out).system_message.is_none());
+        }
+        let mut coder_env = env.clone();
+        coder_env.set("HERDR_ROLE", "coder");
+        for _ in 0..4 {
+            assert!(run_guard(&read_src("/repo/src/y.ts"), &coder_env).system_message.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

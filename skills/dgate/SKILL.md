@@ -99,7 +99,10 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
 
 **자동 병렬 기본값 (Default-On Parallel)**: 작업 착수 시 파일 수정 범위가 겹치지 않는 독립 작업이 **2개 이상**이면 사용자가 "병렬로 해줘"라고 명시하지 않아도 **기본값으로 격리 `git worktree` + 병렬 워커(`dg dispatch` + `dg wrap`/`dg pipeline run`)를 동시 기동**한다. 직렬 실행은 동일 파일 충돌이 확실하거나 선후 의존(`--after`)이 있는 경우에만 예외로 적용한다. 착수 직전 대상 경로/영역 목록이 2개 이상이면 `dg suggest-sublead --scopes <path1,path2,...>`를 호출해 비겹침 그룹 수와 추천 병렬 배치(워커/sublead 수·상한)를 확인한다(DB 없이 즉시 판정).
 
-**경량 사전 탐색(Pre-Coder Explore) 분업 계약**: 중량 코더(`glm-5.4 high`·`devin`·`codex` 등)가 코드베이스 탐색에 15~20분을 소진하지 않도록, 브리프에 `파일:줄번호` 앵커나 `## Context Pack`이 없으면 `dg pipeline init`이 자동으로 `ExploreRunning` 위상을 선행 활성화한다(`--with-explore` 강제 / `--skip-explore` 생략). 경량 읽기전용 `explore` 워커(`--tools read,grep,find,ls --exclude-tools edit,write`, 5분 상한, fail-open)가 `.herdr/context/<fork_id>-map.md`에 수정 대상 파일·줄번호·테스트 경로를 압축 기록하고, 코더 프롬프트에 자동 주입해 코더가 첫 턴부터 바로 구현에 착수하게 한다. `dg dispatch`도 쓰기 브리프에 코드 앵커가 없으면 `suggestExploreFirst: true`를 반환한다.
+**경량 사전 탐색(Pre-Coder Explore) 분업 계약**: 중량 리드(`xhigh`)나 코더가 코드베이스 탐색·로그 조사에 시간을 소진하지 않도록 탐색은 항상 경량 `explore` 워커로 분리한다:
+- **1줄 즉시 탐색 (`dg explore`)**: 파일 3개 이상 읽기·코드 구조 파악·CI 실패 로그 분석·브리프 앵커 수집은 리드가 직접 `read_file`/`rg`/`gh run view`를 반복하지 말고 `dg explore "<조사 범위>"`(병렬 시 `--bg`, 결과 저장 `--out <경로>`) 1줄로 위임한다. 전역/저장소 `roster.json`의 `explore` 슬롯(저비용 readonly 모델)을 `HERDR_READONLY=1` + `dg wrap --role explore`로 자동 감싸 실행·관제한다. (`dg hook --guard`도 리드의 비-`.herdr` 직접 읽기/조회가 연속 5회 이상 누적되면 차단 없이 soft 권고를 주입한다.)
+- **파이프라인 자동 선행 탐색**: 브리프에 `파일:줄번호` 앵커나 `## Context Pack`이 없으면 `dg pipeline init`이 자동으로 `ExploreRunning` 위상을 선행 활성화한다(`--with-explore` 강제 / `--skip-explore` 생략). 경량 읽기전용 `explore` 워커(`--tools read,grep,find,ls --exclude-tools edit,write`, 5분 상한, fail-open)가 `.herdr/context/<fork_id>-map.md`에 수정 대상 파일·줄번호·테스트 경로를 압축 기록하고, 코더 프롬프트에 자동 주입해 코더가 첫 턴부터 바로 구현에 착수하게 한다. `dg dispatch`도 쓰기 브리프에 코드 앵커가 없으면 `suggestExploreFirst: true`를 반환한다.
+- **단순 수정·폴리싱 위임**: 검증 P2/P3 소수 수정이나 단순 보완도 리드가 직접 `edit_file`로 처리하지 말고 하위 코더 워커에 위임해 리드는 계획·배차·통합에만 집중한다.
 
 1. **착수 전 브리핑 (`mistology`)** *(선택 — 설치된 경우에만 실행, 없으면 스킵)* — 코드 수정/디버깅 전, 해당 저장소에 `mistology`가 있으면 1회 조회:
    ```bash
@@ -143,7 +146,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
     - **워커 위임 원칙 (서브에이전트 금지)**: dgate로 진행하는 하위 작업(탐색·코딩·검증·자문)은 에이전트 내장 서브에이전트(`invoke_subagent` 등)로 위임하지 말고, 반드시 `dg wrap`으로 감싼 뒤 `hc run --bg`로 띄운 워커로 위임한다 — `dg wrap` 없이 CLI를 직접 `hc run`하는 것은 금지(stall 감시·텔레메트리 누락).
       - 이유: 내장 서브에이전트는 리드와 같은 모델·쿼터를 쓰고(roster 역할별 모델·`agy` 0회 규칙 무력화), 격리 worktree가 없으며, `hc`/프로세스에 흔적이 없어 dgate TUI·GUI에 보이지 않는다(관측·통계·`dg backprop` 불가).
       - 워커는 역할별 모델(roster.json)·격리 worktree·`--stall-ms` 감시·`fork` 통계가 모두 적용되고, `dgate-tui`/`dgate-gui` Workers 카드에 CLI·모델·effort·경과 시간이 실측으로 표시된다.
-      - 예외: 파일 1~2개를 읽고 결론만 필요한 극히 작은 질의는 리드가 직접 처리한다(서브에이전트도 쓰지 않는다).
+      - 예외: 파일 1~2개를 읽고 결론만 필요한 극히 작은 질의만 리드가 직접 처리한다. **3개 이상 파일 탐색·CI 실패 로그 분석·브리프 초안 조사는 `dg explore "<조사 범위>"`(병렬 시 `--bg`) 1줄로 경량 `explore` 워커에 즉시 위임한다.**
       - **Claude Code 탐색 안전망 (`Explore.md` 4줄 오버라이드)**: `claude` CLI 환경에서는 기본 내장 `Explore` 서브에이전트가 Opus로 `Grep/Read/Glob`을 실행해 토큰을 낭비한다. `~/.claude/agents/Explore.md`(또는 레포 `.claude/agents/Explore.md`)에 `name: Explore / model: haiku / effort: low / tools: Read, Grep, Glob`을 직접 두면 탐색이 자동으로 경량 모델로 강등된다.
 4. **검증·체크포인트·정리**:
    - 구조화 판정 반영(검증 실패/HEAD 불일치 시 `exit 3` 차단): `dg backprop --fork <FORK_ID> --verdict-file <PATH> --expected-head <SHA>`

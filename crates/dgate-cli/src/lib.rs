@@ -23,10 +23,10 @@ use args::ParsedArgs;
 use util::{eprint_line, CmdResult, DgError};
 
 /// 인식 가능한 명령 15종 + v2 신규 명령.
-pub const COMMANDS: [&str; 29] = [
+pub const COMMANDS: [&str; 30] = [
     "route", "gate", "close", "touch", "record", "backprop", "attempt", "retro",
     "reconcile", "settle-orphans", "wrap", "compact", "stats", "checkpoint", "worktree", "report",
-    "hook", "setup", "dispatch", "dispatch-mode", "send", "reap", "suggest-sublead",
+    "hook", "setup", "dispatch", "dispatch-mode", "explore", "send", "reap", "suggest-sublead",
     "suggest-session", "pipeline", "merge-train", "serve", "footprint", "todo-location",
 ];
 
@@ -57,6 +57,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg setup [--check] [--json] [--repo <dir>]
   dg dispatch --task-kind <k> [--risk low|medium|high] [--repo <dir>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--dry-run] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--json]
   dg dispatch-mode [--set off|strict]   (strict: delegate_swarm wrap은 dispatch 발급 --fork만 허용)
+  dg explore <조사 범위> [--repo <dir>] [--label <slug>] [--bg] [--out <file>] [--cli <pi|devin|agy|claude|codex>] [--model <m>] [--stall-ms 180000] [--max-ms 600000] [--dry-run] [--json]   (저비용 읽기전용 explore 워커 1줄 위임 — HERDR_READONLY=1 + dg wrap 자동 감싸기, --bg는 hc run 병렬 기동)
   dg send <addr> <message…> [--attempts N]   (hc send + 전달 확인·재전송, 미확인 exit 1)
   dg reap [--minutes 30] [--role <role>] [--owner <addr>] [--dry-run]   (종료 터미널 유휴 창 경과 후 자동 정리)
   dg suggest-sublead [--project <dir>] [--db <path>] [--active-workers <n>] [--max-subleads <2..4>] [--scopes <p1,p2,...>] [--json]   (3축 DB 신호 기반 sublead 분리 제안; --scopes 지정 시 DB 없이 사전 분해 판정)
@@ -113,6 +114,8 @@ where
             None,
             vec!["--to".to_string(), to, "--message".to_string(), message],
         )
+    } else if cmd == "explore" {
+        (None, commands::explore::normalize_explore_argv(&argv[1..]))
     } else {
         (None, argv[1..].to_vec())
     };
@@ -147,6 +150,7 @@ where
         "setup" => commands::setup::cmd_setup(&parsed, json),
         "dispatch" => commands::dispatch::cmd_dispatch(&parsed, json),
         "dispatch-mode" => commands::dispatch_mode::cmd_dispatch_mode(&parsed, json),
+        "explore" => commands::explore::cmd_explore(&parsed, json),
         "send" => commands::send::cmd_send(&parsed, json),
         "reap" => commands::reap::cmd_reap(&parsed, json),
         "todo-location" => commands::todo_location::cmd_todo_location(&parsed, json),
