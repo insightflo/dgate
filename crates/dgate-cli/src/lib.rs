@@ -54,7 +54,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
   dg worktree remove --worktree <path> [--repo <dir>] [--run-id <id>] [--name <wtName>] [--checkpoint-root <dir>] [--force] [--json]
   dg report [--days 14] [--project <dir>] [--out <path>] [--repo <dir>] [--db <path>] [--json]
   dg hook --guard | --collect        (stdin JSON → guard deny/allow | collect {})
-  dg setup [--check] [--json] [--repo <dir>]
+  dg setup [--check] [--json] [--yes] [--force] [--repo <dir>]
   dg dispatch --task-kind <k> [--risk low|medium|high] [--repo <dir>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--dry-run] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--json]
   dg dispatch-mode [--set off|strict]   (strict: delegate_swarm wrap은 dispatch 발급 --fork만 허용)
   dg explore <조사 범위> [--repo <dir>] [--label <slug>] [--bg] [--out <file>] [--cli <pi|devin|agy|claude|codex>] [--model <m>] [--stall-ms 180000] [--max-ms 600000] [--dry-run] [--json]   (저비용 읽기전용 explore 워커 1줄 위임 — HERDR_READONLY=1 + dg wrap 자동 감싸기, --bg는 hc run 병렬 기동)

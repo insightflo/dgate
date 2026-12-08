@@ -21,8 +21,9 @@ const USAGE: &str = "Usage:
   dg setup                 대화형 온보딩 위저드 (비TTY → 진단 요약 폴백)
   dg setup --check         읽기전용 진단 리포트 (0 writes/0 prompts)
   dg setup --check --json  기계판독 JSON 진단
-  dg setup --repo <dir>    훅 설치 대상 프로젝트 지정
-  dg setup --yes           대화형 프롬프트 기본값 자동 수락
+  dg setup --repo <dir>    훅·계약 블록 설치/갱신 대상 프로젝트 지정
+  dg setup --yes           대화형 프롬프트 자동 수락 (기존 유효 roster.json은 보존)
+  dg setup --yes --force   기존 유효 roster.json도 추천 프로필로 덮어쓰기
   dg setup --help          이 도움말";
 
 /// TS `EnvironmentReport` camelCase JSON 직렬화 — 값 판독만 하고 비밀은 절대 넣지 않는다.
@@ -156,8 +157,46 @@ fn prompt_yes(question: &str, default_yes: bool) -> bool {
     t == "y" || t == "yes"
 }
 
+/// 기존 `roster.json`이 존재하고 유효한 JSON 객체인지 검사한다.
+fn has_valid_roster_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|v| v.is_object())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RosterWriteDecision {
+    Write,
+    PreserveExisting,
+    PromptOverwrite,
+    PromptCreate,
+}
+
+/// `--yes` 실행 시 사용자가 커스터마이징해 둔 유효 `roster.json`을 덮어쓰지 않도록 보호한다(`--force` 명시 시만 덮어씀).
+fn decide_roster_write(path: &std::path::Path, yes: bool, force: bool) -> RosterWriteDecision {
+    let valid_existing = has_valid_roster_file(path);
+    if force {
+        return RosterWriteDecision::Write;
+    }
+    if valid_existing {
+        if yes {
+            RosterWriteDecision::PreserveExisting
+        } else {
+            RosterWriteDecision::PromptOverwrite
+        }
+    } else if yes {
+        RosterWriteDecision::Write
+    } else {
+        RosterWriteDecision::PromptCreate
+    }
+}
+
 /// 최소 대화형 위저드 — 모든 쓰기는 y/N opt-in. 비TTY에서는 호출되지 않는다.
-fn run_wizard(rep: &setup::EnvironmentReport, yes: bool, repo: Option<&str>) {
+fn run_wizard(rep: &setup::EnvironmentReport, yes: bool, force: bool, repo: Option<&str>) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
@@ -168,13 +207,31 @@ fn run_wizard(rep: &setup::EnvironmentReport, yes: bool, repo: Option<&str>) {
     let _ = writeln!(out, "[setup] 진단 전체는 `dg setup --check`로 확인할 수 있다.");
     drop(out);
 
-    // 1) 맞춤 roster.json 기록(opt-in)
+    // 1) 맞춤 roster.json 기록(opt-in; 기존 유효 roster.json은 --force 없이 --yes로 덮어쓰지 않음)
     let roster_path = global_roster_path();
-    let do_roster = yes
-        || prompt_yes(
+    let do_roster = match decide_roster_write(&roster_path, yes, force) {
+        RosterWriteDecision::Write => true,
+        RosterWriteDecision::PreserveExisting => {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "[setup] roster.json 보존(유효한 기존 설정 유지, 덮어쓰기는 --force): {}",
+                roster_path.display()
+            );
+            false
+        }
+        RosterWriteDecision::PromptOverwrite => prompt_yes(
+            &format!(
+                "기존 유효 roster.json({})을 추천 프로필로 덮어쓸까요?",
+                roster_path.display()
+            ),
+            false,
+        ),
+        RosterWriteDecision::PromptCreate => prompt_yes(
             &format!("맞춤 roster.json을 {}에 기록할까요?", roster_path.display()),
             false,
-        );
+        ),
+    };
     if do_roster {
         match build_tailored_roster_config_by_name(rep.recommendation.profile_name.as_deref()) {
             Some(cfg) => {
@@ -240,7 +297,7 @@ fn run_wizard(rep: &setup::EnvironmentReport, yes: bool, repo: Option<&str>) {
 pub fn cmd_setup(args: &ParsedArgs, _json_top: bool) -> CmdResult {
     // setup 전용 인자 검증 — 알 수 없는 옵션은 exit 2(TS parseArgs 패리티)
     for key in args.flags.keys() {
-        if !["check", "json", "yes", "repo", "help"].contains(&key.as_str()) {
+        if !["check", "json", "yes", "force", "repo", "help"].contains(&key.as_str()) {
             return Err(DgError::Usage(crate::args::UsageError(format!(
                 "unknown option: --{key}\n{USAGE}"
             ))));
@@ -253,6 +310,7 @@ pub fn cmd_setup(args: &ParsedArgs, _json_top: bool) -> CmdResult {
     let check = crate::args::bool_flag(args, "check");
     let json = crate::args::bool_flag(args, "json");
     let yes = crate::args::bool_flag(args, "yes");
+    let force = crate::args::bool_flag(args, "force");
     let repo = optional_flag(args, "repo");
 
     let deps = DetectDeps {
@@ -280,6 +338,37 @@ pub fn cmd_setup(args: &ParsedArgs, _json_top: bool) -> CmdResult {
         let _ = std::io::stdout().flush();
         return Ok(0);
     }
-    run_wizard(&report, yes, repo.as_deref());
+    run_wizard(&report, yes, force, repo.as_deref());
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_yes_preserves_valid_existing_roster_unless_forced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("roster.json");
+
+        // 1) 파일 미존재 → --yes면 생성, 대화형이면 생성 확인
+        assert_eq!(decide_roster_write(&p, true, false), RosterWriteDecision::Write);
+        assert_eq!(decide_roster_write(&p, false, false), RosterWriteDecision::PromptCreate);
+
+        // 2) 깨진 JSON → --yes면 복구 덮어쓰기
+        std::fs::write(&p, "{broken").unwrap();
+        assert_eq!(decide_roster_write(&p, true, false), RosterWriteDecision::Write);
+
+        // 3) 유효한 기존 roster.json → --yes는 보존, --yes --force만 덮어쓰기, 대화형은 덮어쓰기 경고
+        std::fs::write(&p, r#"{"defaultProfile":"custom","profiles":{}}"#).unwrap();
+        assert_eq!(
+            decide_roster_write(&p, true, false),
+            RosterWriteDecision::PreserveExisting
+        );
+        assert_eq!(decide_roster_write(&p, true, true), RosterWriteDecision::Write);
+        assert_eq!(
+            decide_roster_write(&p, false, false),
+            RosterWriteDecision::PromptOverwrite
+        );
+    }
 }
