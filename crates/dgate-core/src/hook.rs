@@ -356,8 +356,6 @@ pub struct GuardDecision {
     pub decision: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "systemMessage")]
-    pub system_message: Option<String>,
 }
 
 impl GuardDecision {
@@ -365,15 +363,14 @@ impl GuardDecision {
         GuardDecision {
             decision: "allow",
             reason: None,
-            system_message: None,
         }
     }
 
+    /// 비차단 soft 힌트 — `PreToolUse` protojson 공식 필드(`decision` + `reason`)만 사용한다.
     pub fn allow_with_hint(message: impl Into<String>) -> Self {
         GuardDecision {
             decision: "allow",
-            reason: None,
-            system_message: Some(message.into()),
+            reason: Some(message.into()),
         }
     }
 
@@ -381,7 +378,6 @@ impl GuardDecision {
         GuardDecision {
             decision: "deny",
             reason: Some(reason.into()),
-            system_message: None,
         }
     }
 
@@ -1617,35 +1613,38 @@ mod tests {
         // .herdr 메타 파일 읽기는 카운트하지 않는다.
         let meta = run_guard(&read_src("/repo/.herdr/verify/verdict.json"), &env);
         assert!(meta.is_allow());
-        assert!(meta.system_message.is_none());
+        assert!(meta.reason.is_none());
 
         // 1회·2회: 경고 없이 허용
-        assert!(run_guard(&read_src("/repo/src/a.ts"), &env).system_message.is_none());
-        assert!(run_guard(&read_src("/repo/src/b.ts"), &env).system_message.is_none());
+        assert!(run_guard(&read_src("/repo/src/a.ts"), &env).reason.is_none());
+        assert!(run_guard(&read_src("/repo/src/b.ts"), &env).reason.is_none());
 
-        // 3회 도달: 여전히 allow(차단 없음) + dg explore 권고 systemMessage 주입!
+        // 3회 도달: 여전히 allow(차단 없음) + PreToolUse 표준 `reason` 필드로 dg explore 권고 주입!
         let d3 = run_guard(&read_src("/repo/src/c.ts"), &env);
         assert!(d3.is_allow());
-        let msg = d3.system_message.as_deref().expect("soft explore warning expected");
+        let msg = d3.reason.as_deref().expect("soft explore warning expected");
         assert!(msg.contains("dg explore"), "{msg}");
-        assert!(d3.to_json().contains("systemMessage"));
+        let j = d3.to_json();
+        assert!(j.contains(r#""decision":"allow""#));
+        assert!(j.contains(r#""reason":"#));
+        assert!(!j.contains("systemMessage"));
 
         // `dg explore` 호출 시 스트릭 리셋 → 다음 읽기는 다시 1회차(경고 없음)
         let del = run_guard(&run_cmd_json("dg explore \"check modules\""), &env);
         assert!(del.is_allow());
-        assert!(del.system_message.is_none());
-        assert!(run_guard(&read_src("/repo/src/d.ts"), &env).system_message.is_none());
+        assert!(del.reason.is_none());
+        assert!(run_guard(&read_src("/repo/src/d.ts"), &env).reason.is_none());
 
         // 비-리드 역할(coder) · readonly · opt-out(DGATE_EXPLORE_WARN=0)에서는 경고 안 뜸
         let mut opt_out = env.clone();
         opt_out.set("DGATE_EXPLORE_WARN", "0");
         for _ in 0..4 {
-            assert!(run_guard(&read_src("/repo/src/x.ts"), &opt_out).system_message.is_none());
+            assert!(run_guard(&read_src("/repo/src/x.ts"), &opt_out).reason.is_none());
         }
         let mut coder_env = env.clone();
         coder_env.set("HERDR_ROLE", "coder");
         for _ in 0..4 {
-            assert!(run_guard(&read_src("/repo/src/y.ts"), &coder_env).system_message.is_none());
+            assert!(run_guard(&read_src("/repo/src/y.ts"), &coder_env).reason.is_none());
         }
 
         let _ = std::fs::remove_dir_all(&dir);
