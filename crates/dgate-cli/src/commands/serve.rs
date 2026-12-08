@@ -67,6 +67,77 @@ fn worker_owner_address(w: &LiveWorkerInfo) -> Option<&str> {
     w.owner_address.as_deref().filter(|o| !o.is_empty())
 }
 
+/// `/tmp`, `/private/tmp`, `/var/folders` 등 임시 클론·워크트리 전용 경로인지 판별한다.
+fn is_temp_workspace_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm == "/tmp"
+        || norm.starts_with("/tmp/")
+        || norm == "/private/tmp"
+        || norm.starts_with("/private/tmp/")
+        || norm == "/var/tmp"
+        || norm.starts_with("/var/tmp/")
+        || norm.starts_with("/var/folders/")
+        || norm.starts_with("/private/var/folders/")
+}
+
+/// 임시 디렉터리(`/tmp/...`)에 복제한 클론·워크트리에서 도는 하위 워커의 `repo_tag`를
+/// 소유 리드(직계 `owner_address` 또는 `top_level_ancestor`)의 실제 저장소 태그로 귀속한다.
+/// 이렇게 해야 상단 범위 탭에 `verify-fresh` 같은 유령 탭이 생기지 않는다.
+fn normalize_temp_worker_repo_tags(
+    workers: &mut [LiveWorkerInfo],
+    snapshotter: &LiveSyncSnapshotter,
+    task_repo_cache: &mut TaskRepoCache,
+) {
+    let mut lead_repo_by_addr: HashMap<String, String> = HashMap::new();
+    for w in workers.iter() {
+        if w.slot != LiveWorkerSlot::Lead {
+            continue;
+        }
+        let tag = w.repo_tag.trim();
+        if tag.is_empty() || tag == "unknown" {
+            continue;
+        }
+        let lead_in_temp = w
+            .cwd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| task_repo_cache.resolve_root(c))
+            .is_some_and(|r| is_temp_workspace_path(&r.to_string_lossy()));
+        if !lead_in_temp {
+            lead_repo_by_addr.insert(w.address.clone(), tag.to_string());
+        }
+    }
+    if lead_repo_by_addr.is_empty() {
+        return;
+    }
+
+    for w in workers.iter_mut() {
+        if w.slot == LiveWorkerSlot::Lead {
+            continue;
+        }
+        let resolved_temp = w
+            .cwd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| task_repo_cache.resolve_root(c))
+            .is_some_and(|r| is_temp_workspace_path(&r.to_string_lossy()));
+        let tag_missing = w.repo_tag.trim().is_empty() || w.repo_tag == "unknown";
+        if !resolved_temp && !tag_missing {
+            continue;
+        }
+        let owner_tag = worker_owner_address(w).and_then(|owner| {
+            lead_repo_by_addr.get(owner).or_else(|| {
+                snapshotter
+                    .top_level_ancestor(owner)
+                    .and_then(|top| lead_repo_by_addr.get(&top))
+            })
+        });
+        if let Some(tag) = owner_tag {
+            w.repo_tag = tag.clone();
+        }
+    }
+}
+
 fn worker_to_json(
     w: &LiveWorkerInfo,
     owner_badge: Option<String>,
@@ -964,6 +1035,7 @@ fn build_web_snapshot(
             .workers
             .retain(|w| matches_repo_scope(w.cwd.as_deref(), Some(dir_s.as_str())));
     }
+    normalize_temp_worker_repo_tags(&mut merged.workers, snapshotter, task_repo_cache);
 
     let mut repos: BTreeSet<String> = BTreeSet::new();
     let mut providers: BTreeMap<String, usize> = BTreeMap::new();
@@ -1217,8 +1289,28 @@ fn build_web_snapshot(
     let system_data = system_cache.snapshot();
     let footprint_data = footprint.snapshot(&merged.workers);
     let base_root = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+    let base_in_temp = is_temp_workspace_path(&base_root.to_string_lossy());
+    // 임시 디렉터리(`/tmp/...`)에 복제한 클론 워크트리가 실제 저장소보다 짧은 경로로 뽑히거나
+    // 유령 task_repos/lead_wake 항목을 만들지 않도록 비임시 환경에서는 임시 루트 워커 cwd를 제외한다.
+    let task_worker_inputs: Vec<(Option<String>, String)> = merged
+        .workers
+        .iter()
+        .filter_map(|w| {
+            if !base_in_temp && w.slot != LiveWorkerSlot::Lead {
+                if let Some(cwd) = w.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let root = task_repo_cache.resolve_root(cwd);
+                    if is_temp_workspace_path(&root.to_string_lossy()) {
+                        return None;
+                    }
+                }
+            }
+            Some((w.cwd.clone(), w.repo_tag.clone()))
+        })
+        .collect();
     let (task_repos, task_repos_seen) = task_repo_cache.collect(
-        merged.workers.iter().map(|w| (w.cwd.as_deref(), w.repo_tag.as_str())),
+        task_worker_inputs
+            .iter()
+            .map(|(cwd, tag)| (cwd.as_deref(), tag.as_str())),
         &base_root,
         &local_repo_data["name"].as_str().unwrap_or("repo"),
     );
@@ -3150,6 +3242,78 @@ mod tests {
         );
         assert_eq!(obs2[0].active_sub_agents, 2);
         assert_eq!(obs2[0].auto_wake_reason(), None);
+    }
+
+    #[test]
+    fn normalize_temp_worker_repo_tags_attributes_tmp_clone_workers_to_owner_lead() {
+        use dgate_core::live_sync::{HcExecRunner, LiveSyncOptions};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp_clone = tmp.path().join("verify-fresh");
+        std::fs::create_dir_all(&tmp_clone).expect("mkdir");
+        let tmp_clone_str = tmp_clone.to_string_lossy().into_owned();
+
+        struct MockHc(String);
+        impl HcExecRunner for MockHc {
+            fn exec(&self, bin: &str, args: &[&str], _timeout_ms: u64) -> Result<String, String> {
+                if bin == "hc" && args.first().copied() == Some("ls") {
+                    return Ok(self.0.clone());
+                }
+                Err("not mocked".to_string())
+            }
+        }
+        let ls_json = json!({
+            "terminals": [
+                {"address": "t155", "agent": "antigravity", "state": "live", "status": "working", "cwd": "/opt/projects/main-ops"},
+                {"address": "t7sub", "agent": "dg", "parent": "t155", "state": "live", "cwd": tmp_clone_str}
+            ]
+        })
+        .to_string();
+        let mut opts = LiveSyncOptions::new(tmp.path().to_path_buf());
+        opts.exec_runner = Arc::new(MockHc(ls_json));
+        opts.proc_lister = Arc::new(|| Some(String::new()));
+        let mut snapshotter = LiveSyncSnapshotter::new(opts);
+        let _ = snapshotter.tick_now();
+
+        let make_w = |addr: &str,
+                      owner: Option<&str>,
+                      slot: LiveWorkerSlot,
+                      cwd: &str,
+                      repo_tag: &str| LiveWorkerInfo {
+            slot,
+            badge: addr.to_string(),
+            short_model: "devin".to_string(),
+            model_name: "devin".to_string(),
+            address: addr.to_string(),
+            owner_address: owner.map(str::to_string),
+            terminal_address: None,
+            name: addr.to_string(),
+            cwd: Some(cwd.to_string()),
+            repo_tag: repo_tag.to_string(),
+            activity: String::new(),
+            status: Some("working".to_string()),
+            turn: None,
+            cli: "devin".to_string(),
+            model: None,
+            effort: None,
+            subagent_warning: None,
+            recent_io: Vec::new(),
+            recent_output: Vec::new(),
+        };
+
+        let mut workers = vec![
+            make_w("t155", None, LiveWorkerSlot::Lead, "/opt/projects/main-ops", "main-ops"),
+            make_w("pid:1", Some("t155"), LiveWorkerSlot::Coder, &tmp_clone_str, "verify-fresh"),
+            make_w("pid:2", Some("t7sub"), LiveWorkerSlot::Coder, &tmp_clone_str, "verify-fresh"),
+            make_w("pid:3", Some("t155"), LiveWorkerSlot::Coder, "/opt/projects/real-other", "real-other"),
+        ];
+        let mut cache = TaskRepoCache::default();
+        normalize_temp_worker_repo_tags(&mut workers, &snapshotter, &mut cache);
+
+        assert_eq!(workers[1].repo_tag, "main-ops");
+        assert_eq!(workers[2].repo_tag, "main-ops");
+        // 임시 경로가 아닌 실제 저장소 워커의 repo_tag는 유지한다.
+        assert_eq!(workers[3].repo_tag, "real-other");
     }
 
     #[test]

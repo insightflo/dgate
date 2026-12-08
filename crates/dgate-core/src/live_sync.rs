@@ -2687,6 +2687,9 @@ impl LiveSyncOptions {
     }
 }
 
+/// `hc get` 상세 캐시 TTL — 장기 터미널이 `cd`로 다른 저장소로 이동해도 30초 내 `foreground.cwd`를 재수집한다.
+const DETAIL_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// 주기 로스터 동기화 스냅숏터(동기 tick 계약):
 /// - roster.json 후보 경로의 `mtimeMs:size` 서명이 바뀌면 설정을 핫리로드한다.
 /// - `hc ls --json` → 워커 필터(`is_worker_terminal` + `matches_repo_scope`) →
@@ -2706,7 +2709,7 @@ pub struct LiveSyncSnapshotter {
     base_labels: Option<RosterDisplayLabels>,
     roster_signature: Option<String>,
     last_workers: Vec<LiveWorkerInfo>,
-    detail_cache: HashMap<String, HcTerminalDetail>,
+    detail_cache: HashMap<String, (Instant, HcTerminalDetail)>,
     screen_cache: HashMap<String, String>,
     subagent_cache: HashMap<String, TranscriptCacheEntry>,
     /// 최근 `hc ls`의 터미널별 parent 주소(서브리드→리드 체인 추적용, 관측 대상 외 터미널 포함).
@@ -2883,9 +2886,12 @@ impl LiveSyncSnapshotter {
             let mut workers: Vec<LiveWorkerInfo> = Vec::new();
             let mut read_count: usize = 0;
             for summary in &summaries {
-                let mut detail = match self.detail_cache.get(&summary.address) {
-                    Some(cached) => cached.clone(),
-                    None => {
+                let now_inst = Instant::now();
+                let (mut detail, fetched_at) = match self.detail_cache.get(&summary.address) {
+                    Some((at, cached)) if now_inst.duration_since(*at) < DETAIL_CACHE_TTL => {
+                        (cached.clone(), *at)
+                    }
+                    prev => {
                         let fetched = self
                             .runner
                             .exec(
@@ -2895,12 +2901,14 @@ impl LiveSyncSnapshotter {
                             )
                             .ok()
                             .and_then(|raw| parse_hc_get_json(&raw));
-                        fetched.unwrap_or_else(|| HcTerminalDetail::from_summary(summary))
+                        let detail = fetched
+                            .or_else(|| prev.map(|(_, c)| c.clone()))
+                            .unwrap_or_else(|| HcTerminalDetail::from_summary(summary));
+                        (detail, now_inst)
                     }
                 };
-                // `hc get` 캐시는 argv·이름 같은 정적 정보만 담당 — status/state/cwd는
-                // 매 틱의 `hc ls` 요약을 항상 위에 덮어쓴다. 그래야 working→done 전환이
-                // 실시간으로 카드·로그에 반영된다.
+                // `hc get` 캐시는 TTL(30s) 내 argv·이름·foreground.cwd를 재사용하고,
+                // status/state/parent/agent는 매 틱의 `hc ls` 요약을 항상 위에 덮어쓴다.
                 detail.agent = summary.agent.clone().or(detail.agent);
                 detail.name = summary.name.clone().or(detail.name);
                 detail.parent = summary.parent.clone().or(detail.parent);
@@ -2912,7 +2920,7 @@ impl LiveSyncSnapshotter {
                     .or_else(|| summary.cwd.clone())
                     .or(detail.cwd);
                 self.detail_cache
-                    .insert(summary.address.clone(), detail.clone());
+                    .insert(summary.address.clone(), (fetched_at, detail.clone()));
 
                 // `foreground.cwd` 반영 후 최종 레포 스코프 판정 — 다른 레포의 활성 에이전트는 제외.
                 if !matches_repo_scope(detail.cwd.as_deref(), repo_scope_str) {
@@ -4531,7 +4539,11 @@ mod tests {
             })
             .to_string(),
         )]);
-        let mock = Arc::new(MockHc::new(vec![ls.clone(), ls], details, HashMap::new()));
+        let mock = Arc::new(MockHc::new(
+            vec![ls.clone(), ls.clone(), ls],
+            details,
+            HashMap::new(),
+        ));
         let mut snap = snapshot_with_mock(mock.clone(), &tmp);
         let m1 = snap.tick_now();
         assert_eq!(m1.active_worker_count, 1);
@@ -4541,6 +4553,12 @@ mod tests {
         assert_eq!(m2.active_worker_count, 1);
         assert_eq!(mock.call_count("get"), 1, "detail cache must be reused");
         assert_eq!(mock.call_count("read"), 2);
+        // TTL(30s) 만료 시 `hc get`을 재호출해 이동한 foreground.cwd를 갱신한다.
+        if let Some((at, _)) = snap.detail_cache.get_mut("a1") {
+            *at = Instant::now() - DETAIL_CACHE_TTL - Duration::from_secs(1);
+        }
+        let _ = snap.tick_now();
+        assert_eq!(mock.call_count("get"), 2, "expired detail cache must refresh");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
