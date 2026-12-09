@@ -28,8 +28,8 @@ use crate::commands::cf_access::{
     is_loopback_host, is_loopback_origin, CfAccessConfig, CfAccessVerifier,
 };
 use crate::commands::lead_wake::{
-    LeadCandidate, PendingWake, RepoWakeObservation, WakeConfig, WakeManager,
-    DEFAULT_COOLDOWN_SECS, DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE,
+    default_wake_state_path, LeadCandidate, PendingWake, RepoWakeObservation, WakeConfig,
+    WakeManager, DEFAULT_COOLDOWN_SECS, DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE,
     DEFAULT_SOLO_GRACE_SECS,
 };
 use crate::util::prelude::*;
@@ -2588,13 +2588,35 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         })?,
     }
     .clamp(1, 20);
-    let wake_mgr = Arc::new(WakeManager::new(WakeConfig {
-        default_enabled: auto_wake_default,
-        idle_grace_secs: auto_wake_idle_secs,
-        solo_grace_secs: auto_wake_solo_secs,
-        cooldown_secs: auto_wake_cooldown_secs,
-        max_consecutive: auto_wake_max,
-    }));
+    let wake_state_path = optional_flag(args, "auto-wake-state")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("DGATE_WAKE_STATE_FILE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(default_wake_state_path);
+    let wake_mgr = Arc::new(WakeManager::with_state_path(
+        WakeConfig {
+            default_enabled: auto_wake_default,
+            idle_grace_secs: auto_wake_idle_secs,
+            solo_grace_secs: auto_wake_solo_secs,
+            cooldown_secs: auto_wake_cooldown_secs,
+            max_consecutive: auto_wake_max,
+        },
+        wake_state_path.clone(),
+    ));
+    let (restored_on, restored_off) = wake_mgr.persisted_toggle_counts();
+    if restored_on + restored_off > 0 {
+        println!(
+            "[dg serve] restored auto-wake toggles from {} ({} enabled, {} disabled)",
+            dgate_core::footprint::abbreviate_home(&wake_state_path.to_string_lossy()),
+            restored_on,
+            restored_off
+        );
+    }
     if auto_wake_default {
         println!(
             "[dg serve] auto-wake enabled by default (idle grace {}s, solo grace {}s, cooldown {}s, max {})",
@@ -3099,13 +3121,18 @@ mod tests {
     fn wake_endpoints_toggle_and_enforce_guards() {
         let (_d, root) = make_git_repo_with_todo("wake-repo", "- [ ] open task\n");
         let canon = root.canonicalize().unwrap();
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+        let wake_state_file = state_dir.path().join("lead-wake.json");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Mutex::new(r#"{"leads":[]}"#.to_string()));
         let fp: Arc<Mutex<Option<FootprintSnapshot>>> = Arc::new(Mutex::new(None));
         let kick: ScanKick = Arc::new((Mutex::new(false), Condvar::new()));
         let act = Arc::new(PollActivity::new());
-        let wm = Arc::new(WakeManager::new(WakeConfig::default()));
+        let wm = Arc::new(WakeManager::with_state_path(
+            WakeConfig::default(),
+            wake_state_file.clone(),
+        ));
 
         let send_post = |path: &str, host: &str, body: &str| -> String {
             let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -3136,10 +3163,20 @@ mod tests {
         let blocked = send_post("/api/wake/toggle", "evil.example", &body);
         assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
 
-        // 2) 로컬 JSON POST /api/wake/toggle → 200 OK + enabled=true 반영
+        // 2) 로컬 JSON POST /api/wake/toggle → 200 OK + enabled=true + 디스크 영속화
         let ok = send_post("/api/wake/toggle", &format!("127.0.0.1:{port}"), &body);
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
-        assert!(ok.contains(r#""ok":true"#) && ok.contains(r#""enabled":true"#), "{ok}");
+        assert!(
+            ok.contains(r#""ok":true"#)
+                && ok.contains(r#""enabled":true"#)
+                && ok.contains(r#""persisted":true"#),
+            "{ok}"
+        );
+        // 새 WakeManager로 재시작 시 동일 저장소가 enabled=true로 복원되는지 확인
+        let reloaded = WakeManager::with_state_path(WakeConfig::default(), wake_state_file);
+        assert_eq!(reloaded.persisted_toggle_counts(), (1, 0));
+        let (snap_after, _) = reloaded.evaluate(&[], 1_000);
+        assert_eq!(snap_after["repos"][canon.to_string_lossy().as_ref()]["enabled"], true);
 
         // 3) 살아 있는 리드 없는 상태에서 /api/wake/now → no_lead 응답(새 세션 미기동)
         let now_body = json!({"repo": canon.to_string_lossy()}).to_string();

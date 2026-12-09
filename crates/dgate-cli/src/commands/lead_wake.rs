@@ -12,14 +12,36 @@
 //! - **인플라이트 잠금**: `hc send` 전송 중 중복 발송을 막고 SSE 폴러를 차단하지 않는다.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use dgate_core::footprint::{abbreviate_home, home_dir};
 use serde_json::{json, Value};
 
 pub const DEFAULT_IDLE_GRACE_SECS: u64 = 60;
 pub const DEFAULT_SOLO_GRACE_SECS: u64 = 180;
 pub const DEFAULT_COOLDOWN_SECS: u64 = 300;
 pub const DEFAULT_MAX_CONSECUTIVE: u32 = 3;
+
+const WAKE_STATE_VERSION: u32 = 1;
+const WAKE_STATE_REL: &str = ".local/state/dgate/lead-wake.json";
+
+/// 저장소별 자동 깨우기 토글의 기본 영속 파일 경로.
+/// `$XDG_STATE_HOME`이 있으면 `<XDG_STATE_HOME>/dgate/lead-wake.json`, 없으면 `~/.local/state/dgate/lead-wake.json`.
+pub fn default_wake_state_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+        let s = xdg.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("dgate").join("lead-wake.json");
+        }
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(WAKE_STATE_REL)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeConfig {
@@ -133,14 +155,47 @@ struct Inner {
 
 pub struct WakeManager {
     config: WakeConfig,
+    state_path: Option<PathBuf>,
     inner: Mutex<Inner>,
 }
 
 impl WakeManager {
+    /// 순수 메모리 기반 생성(주로 단위 테스트용 — 디스크에 쓰지 않는다).
     pub fn new(config: WakeConfig) -> Self {
         Self {
             config,
+            state_path: None,
             inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    /// 지정된 상태 파일(`lead-wake.json`)에서 저장소별 토글을 복원하고, 변경 시 원자적으로 저장한다.
+    /// 파일이 아직 없으면 빈 상태로 시작하고, 손상된 JSON이면 경고를 출력한 뒤 안전하게 빈 상태로 기동한다.
+    pub fn with_state_path(config: WakeConfig, state_path: PathBuf) -> Self {
+        let mut inner = Inner::default();
+        match load_persisted_toggles(&state_path) {
+            Ok(toggles) => {
+                for (repo_key, enabled) in toggles {
+                    inner.states.insert(
+                        repo_key,
+                        RepoWakeState {
+                            enabled: Some(enabled),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[dg serve] warning: failed to load auto-wake state from {}: {err}",
+                    state_path.display()
+                );
+            }
+        }
+        Self {
+            config,
+            state_path: Some(state_path),
+            inner: Mutex::new(inner),
         }
     }
 
@@ -148,10 +203,31 @@ impl WakeManager {
         &self.config
     }
 
-    /// 저장소별 자동 깨우기 토글. 다시 켜면 연속 상한·이전 오류·유예 타이머를 초기화한다.
+    pub fn state_path(&self) -> Option<&Path> {
+        self.state_path.as_deref()
+    }
+
+    /// 명시적으로 저장/복원된 저장소별 토글 수 `(enabled_count, disabled_count)`.
+    pub fn persisted_toggle_counts(&self) -> (usize, usize) {
+        let Ok(inner) = self.inner.lock() else {
+            return (0, 0);
+        };
+        let mut on = 0usize;
+        let mut off = 0usize;
+        for st in inner.states.values() {
+            match st.enabled {
+                Some(true) => on += 1,
+                Some(false) => off += 1,
+                None => {}
+            }
+        }
+        (on, off)
+    }
+
+    /// 저장소별 자동 깨우기 토글. 다시 켜면 연속 상한·이전 오류·유예 타이머를 초기화하고 디스크에 영속화한다.
     pub fn set_enabled(&self, repo_key: &str, enabled: bool) -> Value {
         let Ok(mut inner) = self.inner.lock() else {
-            return json!({"repo": repo_key, "enabled": enabled});
+            return json!({"repo": repo_key, "enabled": enabled, "persisted": false});
         };
         let st = inner.states.entry(repo_key.to_string()).or_default();
         st.enabled = Some(enabled);
@@ -160,12 +236,31 @@ impl WakeManager {
             st.consecutive_wakes = 0;
             st.last_wake_error = None;
         }
-        json!({
+        let consecutive_wakes = st.consecutive_wakes;
+        let (persisted, persist_error) = match self.state_path.as_deref() {
+            Some(path) => match save_persisted_toggles(path, &inner.states) {
+                Ok(()) => (true, None),
+                Err(e) => {
+                    eprintln!(
+                        "[dg serve] warning: failed to save auto-wake state to {}: {e}",
+                        path.display()
+                    );
+                    (false, Some(e))
+                }
+            },
+            None => (false, None),
+        };
+        let mut out = json!({
             "repo": repo_key,
             "enabled": enabled,
-            "consecutive_wakes": st.consecutive_wakes,
+            "consecutive_wakes": consecutive_wakes,
             "max_consecutive": self.config.max_consecutive,
-        })
+            "persisted": persisted,
+        });
+        if let Some(err) = persist_error {
+            out["persist_error"] = json!(err);
+        }
+        out
     }
 
     /// 스냅숏 관측 결과를 평가해 대시보드 표시용 JSON과 즉시 발송할 자동 깨움 목록을 반환한다.
@@ -364,6 +459,10 @@ impl WakeManager {
             "solo_grace_secs": self.config.solo_grace_secs,
             "cooldown_secs": self.config.cooldown_secs,
             "max_consecutive": self.config.max_consecutive,
+            "state_file": self
+                .state_path
+                .as_deref()
+                .map(|p| abbreviate_home(&p.to_string_lossy())),
             "repos": repos_json,
         });
         (summary, due)
@@ -516,6 +615,77 @@ pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -
     };
     lines.push(guidance.to_string());
     lines.join("\n")
+}
+
+fn load_persisted_toggles(path: &Path) -> Result<BTreeMap<String, bool>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("read error: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let repos = parsed
+        .get("repos")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing object field \"repos\"".to_string())?;
+    let mut out = BTreeMap::new();
+    for (raw_key, val) in repos {
+        let Some(enabled) = val.as_bool() else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let normalized = fs::canonicalize(key)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| key.to_string());
+        out.insert(normalized, enabled);
+    }
+    Ok(out)
+}
+
+fn save_persisted_toggles(
+    path: &Path,
+    states: &HashMap<String, RepoWakeState>,
+) -> Result<(), String> {
+    let mut repos: BTreeMap<String, bool> = BTreeMap::new();
+    for (repo_key, st) in states {
+        if let Some(enabled) = st.enabled {
+            let key = repo_key.trim();
+            if !key.is_empty() {
+                repos.insert(key.to_string(), enabled);
+            }
+        }
+    }
+    let payload = json!({
+        "version": WAKE_STATE_VERSION,
+        "repos": repos,
+    });
+    let mut body = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    body.push('\n');
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {} failed: {e}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lead-wake.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write tmp {} failed: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename to {} failed: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn format_hms_kst(ms: i64) -> String {
@@ -753,5 +923,103 @@ mod tests {
             "in_flight"
         );
         mgr.finish_wake("/tmp/sample-repo", "t10", "manual", "lead_solo", true, None, 41_000);
+    }
+
+    #[test]
+    fn persists_toggles_across_manager_restarts_without_persisting_runtime_counters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state").join("lead-wake.json");
+
+        // 1) 초기 기동: 파일이 없어도 안전하게 빈 상태로 시작
+        let mgr1 = WakeManager::with_state_path(WakeConfig::default(), state_path.clone());
+        assert_eq!(mgr1.persisted_toggle_counts(), (0, 0));
+        assert_eq!(mgr1.state_path(), Some(state_path.as_path()));
+
+        // 2) 두 저장소 토글(ON / OFF) → 원자적 저장 확인 + 런타임 깨우기 상태 시뮬레이션
+        let r_on = mgr1.set_enabled("/tmp/sample-repo", true);
+        assert_eq!(r_on["enabled"], true);
+        assert_eq!(r_on["persisted"], true);
+        let r_off = mgr1.set_enabled("/tmp/other-repo", false);
+        assert_eq!(r_off["enabled"], false);
+        assert_eq!(r_off["persisted"], true);
+        assert!(state_path.exists());
+
+        // 임시(.tmp) 파일 잔류 없음 확인
+        let leftover_tmp = fs::read_dir(state_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "atomic write should not leave .tmp behind");
+
+        // 런타임 카운터(consecutive_wakes, wake_count) 증가 — 재시작 후 리셋돼야 한다
+        let o = obs(2, 0, Some(("t10", false)));
+        let _ = mgr1.evaluate(&[o.clone()], 1_000_000);
+        let (_, due) = mgr1.evaluate(&[o.clone()], 1_060_000);
+        assert_eq!(due.len(), 1);
+        mgr1.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_idle", true, None, 1_061_000);
+
+        // 3) 새 WakeManager 인스턴스로 재시작 시뮬레이션(default_enabled=false)
+        let mgr2 = WakeManager::with_state_path(WakeConfig::default(), state_path.clone());
+        assert_eq!(mgr2.persisted_toggle_counts(), (1, 1));
+        let (summary, due_after_restart) = mgr2.evaluate(&[o.clone()], 2_000_000);
+        assert!(due_after_restart.is_empty(), "fresh grace period after restart");
+        assert!(summary["state_file"].as_str().unwrap_or("").ends_with("lead-wake.json"));
+        let sample = &summary["repos"]["/tmp/sample-repo"];
+        assert_eq!(sample["enabled"], true);
+        assert_eq!(sample["state"], "grace");
+        assert_eq!(sample["consecutive_wakes"], 0);
+        assert_eq!(sample["wake_count"], 0);
+        // 아직 관측되지 않은 명시적 OFF 저장소도 상태 유지
+        assert_eq!(summary["repos"]["/tmp/other-repo"]["enabled"], false);
+
+        // 4) --auto-wake(default_enabled=true) 환경에서도 명시적 OFF 오버라이드가 유지되는지 검증
+        let mgr_default_on = WakeManager::with_state_path(
+            WakeConfig {
+                default_enabled: true,
+                ..WakeConfig::default()
+            },
+            state_path.clone(),
+        );
+        let mut other_obs = obs(2, 0, Some(("t20", false)));
+        other_obs.repo_key = "/tmp/other-repo".to_string();
+        other_obs.repo_name = "other-repo".to_string();
+        let (s_override, _) = mgr_default_on.evaluate(&[other_obs], 3_000_000);
+        assert_eq!(s_override["repos"]["/tmp/other-repo"]["enabled"], false);
+        assert_eq!(s_override["repos"]["/tmp/other-repo"]["state"], "paused");
+
+        // 5) ON → OFF 변경 후 재시작 시 OFF로 복원
+        let r_flip = mgr2.set_enabled("/tmp/sample-repo", false);
+        assert_eq!(r_flip["persisted"], true);
+        let mgr3 = WakeManager::with_state_path(WakeConfig::default(), state_path);
+        assert_eq!(mgr3.persisted_toggle_counts(), (0, 2));
+        let (s3, _) = mgr3.evaluate(&[o], 4_000_000);
+        assert_eq!(s3["repos"]["/tmp/sample-repo"]["enabled"], false);
+        assert_eq!(s3["repos"]["/tmp/sample-repo"]["state"], "paused");
+    }
+
+    #[test]
+    fn corrupted_state_file_recovers_safely_and_overwrites_on_next_toggle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("lead-wake.json");
+
+        // 깨진 JSON 파일 → 패닉 없이 빈 상태로 기동
+        fs::write(&state_path, "{broken json").expect("write corrupt");
+        let mgr = WakeManager::with_state_path(WakeConfig::default(), state_path.clone());
+        assert_eq!(mgr.persisted_toggle_counts(), (0, 0));
+
+        // 이후 토글 시 정상 JSON으로 덮어쓰기 복구
+        let res = mgr.set_enabled("/tmp/sample-repo", true);
+        assert_eq!(res["persisted"], true);
+        let mgr_reloaded = WakeManager::with_state_path(WakeConfig::default(), state_path.clone());
+        assert_eq!(mgr_reloaded.persisted_toggle_counts(), (1, 0));
+
+        // 비불리언 항목이 섞여 있어도 유효 항목만 안전하게 복원
+        fs::write(
+            &state_path,
+            r#"{"version":1,"repos":{"/tmp/sample-repo":true,"bad":"yes","":true}}"#,
+        )
+        .expect("write mixed");
+        let mgr_mixed = WakeManager::with_state_path(WakeConfig::default(), state_path);
+        assert_eq!(mgr_mixed.persisted_toggle_counts(), (1, 0));
     }
 }
