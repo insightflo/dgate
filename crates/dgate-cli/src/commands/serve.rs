@@ -406,14 +406,26 @@ fn collect_tasks_json(repo_dir: &Path) -> Value {
 /// `TaskProgress` → 웹 JSON. 없으면 `null` — HTML은 이를 빈 상태로 그린다.
 fn tasks_json_of(tp: Option<&dgate_core::task_progress::TaskProgress>) -> Value {
     match tp {
-        Some(tp) => json!({
-            "source_name": tp.source_name,
-            "done": tp.done,
-            "total": tp.total,
-            "pct": tp.pct,
-            // 등급·번호 순(P0-1, P0-2 … P1-1)으로 — 파일 순서가 뒤섞여 있어도 등급별로 묶여 보인다.
-            "items": tp.sorted_items().iter().map(|item| json!({"text": item.text, "done": item.done})).collect::<Vec<_>>(),
-        }),
+        Some(tp) => {
+            // 등급·번호 순(P0-1, P0-2 … P1-1)으로 기본 정렬하되, 문서 원본 순서(idx)도 함께 전달해
+            // 대시보드에서 문서순·최신순(역순) 등 다양한 정렬 전환을 지원한다.
+            let mut order: Vec<usize> = (0..tp.items.len()).collect();
+            order.sort_by_key(|&i| dgate_core::task_progress::task_sort_key(&tp.items[i].text, i));
+            let items: Vec<Value> = order
+                .into_iter()
+                .map(|file_idx| {
+                    let item = &tp.items[file_idx];
+                    json!({"text": item.text, "done": item.done, "idx": file_idx})
+                })
+                .collect();
+            json!({
+                "source_name": tp.source_name,
+                "done": tp.done,
+                "total": tp.total,
+                "pct": tp.pct,
+                "items": items,
+            })
+        }
         None => Value::Null,
     }
 }
@@ -2863,9 +2875,44 @@ mod tests {
             "/api/wake/now",
             "data-task-act=\"wake-toggle\"",
             "data-task-act=\"wake-now\"",
+            "id=\"todoToolbar\"",
+            "id=\"todoSort\"",
+            "data-filter=\"all\"",
+            "data-filter=\"open\"",
+            "data-filter=\"done\"",
+            "dgate.tasks.filter",
+            "dgate.tasks.sort",
+            "function sortTaskItems(",
         ] {
             assert!(WEB_HTML.contains(needle), "HTML 계약 누락: {needle}");
         }
+    }
+
+    #[test]
+    fn tasks_json_of_preserves_sorted_order_with_original_file_idx() {
+        use dgate_core::task_progress::{TaskItem, TaskProgress};
+        let tp = TaskProgress {
+            source_name: "TODO.md".to_string(),
+            done: 1,
+            total: 3,
+            pct: 33,
+            items: vec![
+                TaskItem { text: "P1-2 later priority".to_string(), done: false },
+                TaskItem { text: "plain note".to_string(), done: true },
+                TaskItem { text: "P0-1 urgent".to_string(), done: false },
+            ],
+        };
+        let v = tasks_json_of(Some(&tp));
+        let items = v["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3);
+        // 기본 정렬은 ID·등급순(P0-1 → P1-2 → plain)이며 각 항목은 원본 파일 순서 idx를 유지한다.
+        assert_eq!(items[0]["text"], "P0-1 urgent");
+        assert_eq!(items[0]["idx"], 2);
+        assert_eq!(items[1]["text"], "P1-2 later priority");
+        assert_eq!(items[1]["idx"], 0);
+        assert_eq!(items[2]["text"], "plain note");
+        assert_eq!(items[2]["idx"], 1);
+        assert_eq!(items[2]["done"], true);
     }
 
     #[test]
@@ -2900,8 +2947,8 @@ mod tests {
         assert_eq!(tasks["pct"], 33);
         let items = tasks["items"].as_array().expect("items array");
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0], json!({"text": "파서 확장", "done": true}));
-        assert_eq!(items[1], json!({"text": "웹 UI 표시", "done": false}));
+        assert_eq!(items[0], json!({"text": "파서 확장", "done": true, "idx": 0}));
+        assert_eq!(items[1], json!({"text": "웹 UI 표시", "done": false, "idx": 1}));
         // 호출 뒤에도 저장소 파일은 그대로다(읽기전용).
         assert_eq!(std::fs::read_to_string(dir.path().join("TODO.md")).unwrap(), "- [x] 파서 확장\n- [ ] 웹 UI 표시\n- [ ] README 동기화\n");
     }

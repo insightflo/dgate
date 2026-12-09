@@ -139,7 +139,54 @@
     box-shadow: 18px 0 42px rgba(0,0,0,.20);
   }
   body.todo-collapsed .todo-pane { display: none; }
-  .todo-body { flex: 1 1 0; min-height: 0; overflow: auto; padding: 12px 13px 18px; }
+  .todo-toolbar {
+    flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 6px 8px; padding: 9px 13px 8px; border-bottom: 1px solid var(--border);
+    background: rgba(11, 15, 24, 0.96);
+  }
+  .todo-filter-group {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    border: 1px solid var(--border); border-radius: 8px; background: rgba(148,163,184,.06);
+    flex: 0 0 auto;
+  }
+  .todo-filter-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    border-radius: 6px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 4px; line-height: 1.25;
+  }
+  .todo-filter-btn:hover { color: var(--text); }
+  .todo-filter-btn:focus-visible, .todo-sort-select:focus-visible, .task-btn:focus-visible {
+    outline: 2px solid var(--cyan); outline-offset: 1px;
+  }
+  .todo-filter-btn.on {
+    background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); color: var(--cyan);
+  }
+  .todo-cnt {
+    font-variant-numeric: tabular-nums; font-family: var(--mono);
+    font-size: 9.5px; font-weight: 800; opacity: .85;
+  }
+  .todo-sort-select {
+    flex: 0 1 auto; min-width: 108px; max-width: 100%;
+    border: 1px solid var(--border); background: rgba(15, 23, 42, .65); color: var(--soft);
+    border-radius: 7px; padding: 3.5px 6px; font-size: 10.5px; font-weight: 700;
+    font-family: inherit; cursor: pointer; line-height: 1.25;
+  }
+  .todo-sort-select:hover { border-color: var(--cyan); color: var(--text); }
+  body.mode-factory .todo-toolbar { background: #ffffff; border-bottom-color: #dbe3ed; }
+  body.mode-factory .todo-filter-group { background: #f1f5f9; border: 1px solid #dbe3ed; }
+  body.mode-factory .todo-filter-btn { color: #475569; }
+  body.mode-factory .todo-filter-btn:hover { color: #0f172a; }
+  body.mode-factory .todo-filter-btn:focus-visible,
+  body.mode-factory .todo-sort-select:focus-visible,
+  body.mode-factory .task-btn:focus-visible { outline-color: #2563eb; }
+  body.mode-factory .todo-filter-btn.on {
+    background: #ffffff; border-color: #93c5fd; color: #2563eb;
+    box-shadow: 0 1px 2px rgba(15,23,42,.06);
+  }
+  body.mode-factory .todo-sort-select { background: #ffffff; border: 1px solid #cbd5e1; color: #334155; }
+  body.mode-factory .todo-sort-select:hover { border-color: #2563eb; color: #0f172a; }
+  .todo-body { flex: 1 1 0; min-height: 0; overflow: auto; padding: 11px 13px 18px; }
   /* worktree 독 — 할 일 패널 아래. 오른쪽 채팅 독과 같은 방식: 분리바 드래그로 높이 조절(저장), 더블클릭 기본. */
   .todo-wt-resizer { flex: 0 0 16px; position: relative; cursor: row-resize; background: rgba(148,163,184,.10); border-top: 1px solid rgba(148,163,184,.35); border-bottom: 1px solid rgba(245,158,11,.6); touch-action: none; z-index: 3; }
   .todo-wt-resizer::after { content: ""; position: absolute; left: 50%; top: 6px; width: 56px; height: 4px; margin-left: -28px; border-radius: 2px; background: repeating-linear-gradient(90deg, rgba(148,163,184,.9) 0 3px, transparent 3px 7px); }
@@ -787,7 +834,9 @@
   .local-panel { display: flex; flex-direction: column; gap: 12px; }
   /* 할 일 탭 — 저장소 마크다운 체크박스 목록(읽기전용) */
   .task-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
-  .task-ratio { font-size: 15px; font-weight: 850; color: var(--teal); }
+  .task-ratio { font-size: 15px; font-weight: 850; color: var(--teal); font-variant-numeric: tabular-nums; }
+  .task-filter-meta { color: var(--muted); font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .task-empty-action { margin-left: 6px; }
   .task-source { margin: -6px 0 10px; color: var(--muted); font-family: var(--mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .task-track { margin-bottom: 12px; }
   .task-list { display: flex; flex-direction: column; }
@@ -1695,11 +1744,21 @@
   initPaneResizer('todoResizer', '--todo-w', 'left', 'dgate.pane.todoW', 220);
   initPaneResizer('inspResizer', '--insp-w', 'right', 'dgate.pane.inspW', 260);
 
-  // 할 일 패널의 고정/해제/추가 버튼 — 내용이 리렌더돼도 위임 한 번으로 받는다.
+  // 할 일 패널의 고정/해제/추가/필터 버튼 및 정렬 선택 — 내용이 리렌더돼도 위임 한 번으로 받는다.
   $('todoPane').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-task-act]');
     if (!btn) return;
-    handleTaskAction(btn.getAttribute('data-task-act'), btn.getAttribute('data-path'));
+    handleTaskAction(
+      btn.getAttribute('data-task-act'),
+      btn.getAttribute('data-path'),
+      btn.getAttribute('data-filter')
+    );
+  });
+  $('todoPane').addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'todoSort') {
+      writeTaskSort(e.target.value);
+      render();
+    }
   });
   syncWireSwitchers();
   function syncTabs() {
@@ -3315,38 +3374,126 @@
     if (set.has(path)) set.delete(path); else set.add(path);
     writeWirePref('dgate.tasks.expanded', [...set].join('\n'));
   }
+  const TASK_FILTER_VALUES = new Set(['all', 'open', 'done']);
+  const TASK_SORT_VALUES = new Set(['id-asc', 'open-first', 'done-first', 'file-asc', 'file-desc', 'title-asc', 'title-desc']);
+  function readTaskFilter() {
+    const raw = readRawPref('dgate.tasks.filter');
+    if (TASK_FILTER_VALUES.has(raw)) return raw;
+    // 이전 단일 토글(dgate.tasks.openOnly=1)에서 자연스럽게 이관한다.
+    return readRawPref('dgate.tasks.openOnly') === '1' ? 'open' : 'all';
+  }
+  function writeTaskFilter(v) {
+    const next = TASK_FILTER_VALUES.has(v) ? v : 'all';
+    writeWirePref('dgate.tasks.filter', next);
+    writeWirePref('dgate.tasks.openOnly', next === 'open' ? '1' : '');
+  }
+  function readTaskSort() {
+    const raw = readRawPref('dgate.tasks.sort');
+    return TASK_SORT_VALUES.has(raw) ? raw : 'id-asc';
+  }
+  function writeTaskSort(v) {
+    const next = TASK_SORT_VALUES.has(v) ? v : 'id-asc';
+    writeWirePref('dgate.tasks.sort', next);
+  }
+  function sortTaskItems(list, sortMode) {
+    const out = list.slice();
+    if (sortMode === 'id-asc') {
+      out.sort((a, b) => a.serverIdx - b.serverIdx);
+    } else if (sortMode === 'open-first') {
+      out.sort((a, b) => ((a.done ? 1 : 0) - (b.done ? 1 : 0)) || (a.serverIdx - b.serverIdx));
+    } else if (sortMode === 'done-first') {
+      out.sort((a, b) => ((b.done ? 1 : 0) - (a.done ? 1 : 0)) || (a.serverIdx - b.serverIdx));
+    } else if (sortMode === 'file-asc') {
+      out.sort((a, b) => (a.fileIdx - b.fileIdx) || (a.serverIdx - b.serverIdx));
+    } else if (sortMode === 'file-desc') {
+      out.sort((a, b) => (b.fileIdx - a.fileIdx) || (a.serverIdx - b.serverIdx));
+    } else if (sortMode === 'title-asc') {
+      out.sort((a, b) => a.title.localeCompare(b.title, 'ko', { numeric: true, sensitivity: 'base' }) || (a.serverIdx - b.serverIdx));
+    } else if (sortMode === 'title-desc') {
+      out.sort((a, b) => b.title.localeCompare(a.title, 'ko', { numeric: true, sensitivity: 'base' }) || (a.serverIdx - b.serverIdx));
+    }
+    return out;
+  }
   function taskItemRows(tasks, repoPath) {
     const all = Array.isArray(tasks.items) ? tasks.items : [];
-    const openOnly = readRawPref('dgate.tasks.openOnly') === '1';
+    const filter = readTaskFilter();
+    const sort = readTaskSort();
     const expanded = taskExpandedRepos().has(repoPath);
-    const parsed = all.map(item => {
+    const parsed = all.map((item, serverIdx) => {
       const text = stripTaskMd(String(item.text ?? '')) || '제목 없음';
       const m = text.match(TASK_ID_RE);
-      return { done: !!item.done, id: m ? m[1] : '', title: m ? text.slice(m[0].length) : text };
+      const rawIdx = typeof item.idx === 'number' && Number.isFinite(item.idx) ? item.idx : serverIdx;
+      return {
+        done: !!item.done,
+        id: m ? m[1] : '',
+        title: m ? text.slice(m[0].length) : text,
+        serverIdx,
+        fileIdx: rawIdx,
+      };
     });
-    const visible = parsed.filter(r => !openOnly || !r.done);
+    const openCount = parsed.filter(r => !r.done).length;
+    const doneCount = parsed.length - openCount;
+    const filtered = parsed.filter(r => (filter === 'open' ? !r.done : filter === 'done' ? r.done : true));
+    const visible = sortTaskItems(filtered, sort);
     const shown = expanded ? visible : visible.slice(0, TASK_ITEMS_SHOWN);
     const anyId = shown.some(r => r.id);
-    // 그룹 = ID 접두사(P0/P1…), 파일 순서 유지. 그룹이 2개 이상일 때만 헤더를 단다.
-    const groupOf = r => (r.id ? r.id.split('-')[0] : '');
-    const stats = new Map();
-    shown.forEach(r => { const g = groupOf(r); if (g && !stats.has(g)) stats.set(g, { total: 0, done: 0 }); if (g) { stats.get(g).total++; if (r.done) stats.get(g).done++; } });
-    const useGroups = stats.size >= 2;
-    let lastGroup = null;
-    const parts = shown.map(r => {
-      const g = groupOf(r);
-      let head = '';
-      if (useGroups && g && g !== lastGroup) {
-        const s = stats.get(g);
-        head = `<tr class="task-group"><th colspan="${anyId ? 3 : 2}">${esc(g)}<span>${s.total - s.done} 남음</span></th></tr>`;
-        lastGroup = g;
-      }
-      return head + `<tr class="task-row${r.done ? ' is-done' : ''}" role="listitem"><td><span class="task-mark" aria-hidden="true">${r.done ? '☑' : '☐'}</span></td>${anyId ? `<td class="task-id">${esc(r.id)}</td>` : ''}<td class="task-text"><span class="task-text-inner" title="${esc(r.title)}">${esc(r.title)}</span></td></tr>`;
-    }).join('');
+    const colSpan = anyId ? 3 : 2;
+    let parts = '';
+    if (sort === 'id-asc') {
+      // 기본 ID·등급순에서는 ID 접두사(P0/P1/BOT…) 그룹 헤더를 유지한다(그룹 2개 이상).
+      const groupOf = r => (r.id ? r.id.split('-')[0] : '');
+      const stats = new Map();
+      shown.forEach(r => {
+        const g = groupOf(r);
+        if (g && !stats.has(g)) stats.set(g, { total: 0, done: 0 });
+        if (g) { stats.get(g).total++; if (r.done) stats.get(g).done++; }
+      });
+      const useGroups = stats.size >= 2;
+      let lastGroup = null;
+      parts = shown.map(r => {
+        const g = groupOf(r);
+        let head = '';
+        if (useGroups && g && g !== lastGroup) {
+          const s = stats.get(g);
+          const badgeTxt = filter === 'done' ? `${s.done} 완료` : `${s.total - s.done} 남음`;
+          head = `<tr class="task-group"><th colspan="${colSpan}">${esc(g)}<span>${badgeTxt}</span></th></tr>`;
+          lastGroup = g;
+        }
+        return head + `<tr class="task-row${r.done ? ' is-done' : ''}" role="listitem"><td><span class="task-mark" aria-hidden="true">${r.done ? '☑' : '☐'}</span></td>${anyId ? `<td class="task-id">${esc(r.id)}</td>` : ''}<td class="task-text"><span class="task-text-inner" title="${esc(r.title)}">${esc(r.title)}</span></td></tr>`;
+      }).join('');
+    } else if ((sort === 'open-first' || sort === 'done-first') && filter === 'all') {
+      // 상태 우선 정렬(전체 보기)에서는 미완료·완료가 둘 다 있을 때만 상태 구분선을 표시한다.
+      const shownOpen = shown.filter(r => !r.done).length;
+      const shownDone = shown.length - shownOpen;
+      const useStatusGroups = shownOpen > 0 && shownDone > 0;
+      let lastDone = null;
+      parts = shown.map(r => {
+        let head = '';
+        if (useStatusGroups && r.done !== lastDone) {
+          head = `<tr class="task-group"><th colspan="${colSpan}">${r.done ? '완료' : '미완료'}<span>${r.done ? shownDone : shownOpen}건</span></th></tr>`;
+          lastDone = r.done;
+        }
+        return head + `<tr class="task-row${r.done ? ' is-done' : ''}" role="listitem"><td><span class="task-mark" aria-hidden="true">${r.done ? '☑' : '☐'}</span></td>${anyId ? `<td class="task-id">${esc(r.id)}</td>` : ''}<td class="task-text"><span class="task-text-inner" title="${esc(r.title)}">${esc(r.title)}</span></td></tr>`;
+      }).join('');
+    } else {
+      parts = shown.map(r =>
+        `<tr class="task-row${r.done ? ' is-done' : ''}" role="listitem"><td><span class="task-mark" aria-hidden="true">${r.done ? '☑' : '☐'}</span></td>${anyId ? `<td class="task-id">${esc(r.id)}</td>` : ''}<td class="task-text"><span class="task-text-inner" title="${esc(r.title)}">${esc(r.title)}</span></td></tr>`
+      ).join('');
+    }
     const rows = shown.length
       ? `<table class="task-table" role="list"><colgroup><col style="width:20px">${anyId ? '<col style="width:50px">' : ''}<col></colgroup>${parts}</table>`
       : '';
-    return { rows, hidden: visible.length - shown.length, expandable: visible.length > TASK_ITEMS_SHOWN, expanded, openOnly, openCount: parsed.filter(r => !r.done).length };
+    return {
+      rows,
+      hidden: visible.length - shown.length,
+      expandable: visible.length > TASK_ITEMS_SHOWN,
+      expanded,
+      filter,
+      sort,
+      matchedCount: visible.length,
+      openCount,
+      doneCount,
+    };
   }
 
   let wtOpenFor = null;   // worktree 독을 연 저장소 경로(null이면 독 닫힘)
@@ -3499,13 +3646,22 @@
     } else if (!t || total === 0) {
       body = '<div class="task-more">체크박스 할 일 파일이 없습니다</div>';
     } else {
-      const { rows, hidden, expandable, expanded, openOnly, openCount } = taskItemRows(t, b.path);
-      const toggle = `<button class="task-btn${openOnly ? ' on' : ''}" type="button" data-task-act="open-only" title="완료된 항목 숨기기/보기" aria-pressed="${openOnly}">미완료만${openOnly ? ` · ${openCount}` : ''}</button>`;
-      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${toggle}</div>
+      const { rows, hidden, expandable, expanded, filter, matchedCount } = taskItemRows(t, b.path);
+      const filterMeta = filter === 'open'
+        ? `<span class="task-filter-meta">미완료 ${matchedCount}건</span>`
+        : filter === 'done'
+          ? `<span class="task-filter-meta">완료 ${matchedCount}건</span>`
+          : '';
+      const emptyFiltered = filter === 'open'
+        ? '<div class="task-more">미완료 항목이 없습니다<button class="task-btn task-empty-action" type="button" data-task-act="filter" data-filter="all">전체 보기</button></div>'
+        : filter === 'done'
+          ? '<div class="task-more">완료된 항목이 없습니다<button class="task-btn task-empty-action" type="button" data-task-act="filter" data-filter="all">전체 보기</button></div>'
+          : '<div class="task-more">표시할 항목이 없습니다</div>';
+      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${filterMeta}</div>
       <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
       <div class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</div>
       <div class="task-list">${rows}</div>
-      ${rows === '' ? '<div class="task-more">미완료 항목이 없습니다</div>' : ''}
+      ${rows === '' ? emptyFiltered : ''}
       ${hidden > 0 ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="이 저장소의 할 일을 전부 표시">외 ${hidden}개 항목 보기</button></div>` : ''}
       ${expandable && expanded ? `<div class="task-more"><button class="task-btn" type="button" data-task-act="show-all" data-path="${esc(b.path)}" title="처음 ${TASK_ITEMS_SHOWN}개만 표시">접기(상위 ${TASK_ITEMS_SHOWN}개)</button></div>` : ''}`;
     }
@@ -3632,8 +3788,9 @@
     return taskAddEl;
   }
 
-  function handleTaskAction(act, path) {
-    if (act === 'open-only') { writeWirePref('dgate.tasks.openOnly', readRawPref('dgate.tasks.openOnly') === '1' ? '' : '1'); render(); return; }
+  function handleTaskAction(act, path, val) {
+    if (act === 'filter') { writeTaskFilter(val || 'all'); render(); return; }
+    if (act === 'open-only') { writeTaskFilter(readTaskFilter() === 'open' ? 'all' : 'open'); render(); return; }
     if (act === 'show-all') { taskToggleExpanded(path); render(); return; }
     if (act === 'add-open') { taskAddOpen = true; taskAddError = null; render(); return; }
     if (act === 'loc-open') { taskLocOpenFor = taskLocOpenFor === path ? null : path; render(); return; }
@@ -3737,10 +3894,48 @@
       }
     }
     if (addPanel) card.appendChild(addPanel);
-    // 아래 worktree 독 — 본문은 스크롤 영역, 독은 분리바로 높이 조절.
+    // 상단 필터·정렬 툴바 + 스크롤 본문 + 아래 worktree 독 — 툴바는 최초 1회만 생성해 SSE 리렌더 중에도
+    // `<select>` 드롭다운과 키보드 포커스가 끊기지 않게 유지한다.
     if (!target.querySelector('.todo-body')) {
-      target.innerHTML = '<div class="todo-body"></div><div class="todo-wt-resizer" id="todoWtResizer" role="separator" aria-orientation="horizontal" title="드래그로 worktree 목록 높이 조절 · 더블클릭 기본"></div><section class="todo-wt-dock" id="todoWtDock" aria-label="worktree 목록" hidden></section>';
+      target.innerHTML = `<div class="todo-toolbar" id="todoToolbar">
+        <div class="todo-filter-group" role="group" aria-label="할 일 상태 필터">
+          <button class="todo-filter-btn" type="button" data-task-act="filter" data-filter="all" aria-pressed="true">전체 <span class="todo-cnt" data-cnt="all">0</span></button>
+          <button class="todo-filter-btn" type="button" data-task-act="filter" data-filter="open" aria-pressed="false">미완료 <span class="todo-cnt" data-cnt="open">0</span></button>
+          <button class="todo-filter-btn" type="button" data-task-act="filter" data-filter="done" aria-pressed="false">완료 <span class="todo-cnt" data-cnt="done">0</span></button>
+        </div>
+        <select id="todoSort" class="todo-sort-select" aria-label="할 일 정렬 기준" title="할 일 정렬 기준">
+          <option value="id-asc">ID·등급순</option>
+          <option value="open-first">미완료 우선</option>
+          <option value="done-first">완료 우선</option>
+          <option value="file-asc">문서순</option>
+          <option value="file-desc">최신순 (역순)</option>
+          <option value="title-asc">이름순 (가나다)</option>
+          <option value="title-desc">이름 역순</option>
+        </select>
+      </div>
+      <div class="todo-body"></div><div class="todo-wt-resizer" id="todoWtResizer" role="separator" aria-orientation="horizontal" title="드래그로 worktree 목록 높이 조절 · 더블클릭 기본"></div><section class="todo-wt-dock" id="todoWtDock" aria-label="worktree 목록" hidden></section>`;
       initTodoWtResizer();
+    }
+    const curFilter = readTaskFilter();
+    const curSort = readTaskSort();
+    const openSum = Math.max(0, sum.total - sum.done);
+    const toolbar = target.querySelector('#todoToolbar');
+    if (toolbar) {
+      toolbar.querySelectorAll('[data-task-act="filter"]').forEach(btn => {
+        const activeBtn = btn.getAttribute('data-filter') === curFilter;
+        btn.classList.toggle('on', activeBtn);
+        btn.setAttribute('aria-pressed', activeBtn ? 'true' : 'false');
+      });
+      const cAll = toolbar.querySelector('[data-cnt="all"]');
+      const cOpen = toolbar.querySelector('[data-cnt="open"]');
+      const cDone = toolbar.querySelector('[data-cnt="done"]');
+      if (cAll) cAll.textContent = String(sum.total);
+      if (cOpen) cOpen.textContent = String(openSum);
+      if (cDone) cDone.textContent = String(sum.done);
+      const sortSel = toolbar.querySelector('#todoSort');
+      if (sortSel && document.activeElement !== sortSel && sortSel.value !== curSort) {
+        sortSel.value = curSort;
+      }
     }
     const body = target.querySelector('.todo-body');
     body.replaceChildren(card);
