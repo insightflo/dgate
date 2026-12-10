@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="0 npm dependencies">
   <a href="#rust-v2-workspace--optional-gpui-app"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms startup"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-528_Rust_%2B_10_installer-2ea043?style=flat-square" alt="538 tests passing"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-576_total-2ea043?style=flat-square" alt="576 tests passing"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -95,7 +95,7 @@ dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (
 dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run and Lead is idle (TODO≥1, 60s) or working solo (TODO≥2, 180s)
 dg explore "map auth middleware and test files"  # 1-line delegation to low-cost read-only explore worker (--bg for parallel hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
-  --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # Reverse proxy + Cloudflare Access RS256 JWT guard
+  --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
 dg todo-location docs/roadmap.md --repo <dir>    # Register TODO path → picked up by web TODO pane
 npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accelerated desktop app
@@ -103,11 +103,12 @@ npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accel
 
 | Key | Action |
 | :--- | :--- |
-| `Tab` / `Shift+Tab` | Switch focused panel |
-| `←` / `→` | Select worker card (pans across `+N more` overflow) |
-| `Enter` | Open selected worker detail modal |
-| `a` | Toggle current repo vs. all repos scope |
-| `r` · `?` · `q` | Refresh now · Help · Quit |
+| `q` / `Q` / `ㅂ` / `Ctrl+C` | Quit |
+| `a` / `A` | Toggle all-repos vs current-repo scope |
+| `r` / `R` | Force refresh |
+| `←` / `→` | Move selected worker card left/right (horizontal overflow pan) |
+| `Tab` / `Shift+Tab` | Cycle focus / view tabs forward and backward |
+| `1`–`4` | Jump directly to compact view tabs 1–4 |
 
 </details>
 
@@ -130,7 +131,7 @@ npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accel
 | :--- | :--- | :--- |
 | **Rust toolchain (`cargo` stable)** + **`git`** | **Required** | Builds every binary (`dg` · `dgate` · `dgate-tui` · `dgate-gui`) and enables git worktrees & SHA-256 checkpoints. |
 | **Local Coding CLI (1+)** (`claude` · `codex` · `devin` · `pi` · `gemini` · `agy` · `custom`) | **Required for AI execution** | Actual worker roles (`lead` · `explore` · `coder` · `verifier` · `advisor`). Without any CLI, `--dry-run`, `dg route`, `dg stats`, and `--demo` still run standalone. |
-| **`herdr` (`hc` CLI / `herdr-app`)** | **Required for full orchestration & Lead Console** | Spawning/controlling background parallel workers (`hc run --bg -- dg wrap ...`), `dg pipeline run`, `dg send` / `dg reconcile` / `dg reap`, Sublead cluster tracking, and the interactive **Lead Console** (`hc read` / `hc send` / `hc put`) in `dg serve`. |
+| **`herdr` (`hc` CLI / `herdr-app`)** | **Required for full orchestration & Lead Console** | Spawning/controlling background parallel workers (`hc run --bg -- dg wrap ...`), `dg pipeline run`, `dg send` / `dg reconcile` / `dg reap`, Sublead cluster tracking, and the interactive **Lead Console** in `dg serve` (`hc read` / `hc send`, `hc put` file/image attachments, and notification badges). |
 | **Node.js 22.6+** | **Optional** | Convenience `npm run` scripts and `npm run install:global` wrapper installer (0 external npm packages). |
 | **`fswatch`** / **`GEMINI_DECISION_API_KEY`** | **Optional** | `fswatch` adds live filesystem watching to `dg footprint`; API key enables optional `shadow`/`on` probability calibration (default `DECISION_API=off`, 100% free local SQLite stats). |
 
@@ -143,21 +144,39 @@ npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accel
 
 ## 30-Second Quick Start
 
+Node.js is **optional**; the shipped product is a Rust workspace. Pick the path that matches how you want to invoke the binaries.
+
+### Path A: Pure Rust (Zero Node.js)
+
+```bash
+git clone https://github.com/insightflo/dgate.git && cd dgate
+cargo build --release --workspace       # builds dg · dgate · dgate-tui · dgate-gui
+./target/release/dg setup --check       # read-only environment diagnosis
+./target/release/dg serve --port 4747   # web dashboard — or run ./target/release/dgate-tui
+```
+
+Plain `cargo build --release` builds only the default workspace members (`dgate-core` + the `dg`/`dgate` CLI). Use `--workspace` when you want the TUI and GUI binaries too.
+
+### Path B: Global Wrappers (Node.js >= 22.6)
+
 ```bash
 git clone https://github.com/insightflo/dgate.git && cd dgate
 npm run build            # cargo build --release --workspace
-npm run install:global   # installs dg · dgate · dgate-tui · dgate-gui into ~/.local/bin
-npm run setup:check      # read-only check of Rust, coding CLIs, hc (herdr), and roster
+npm run install:global   # installs dg · dgate · dgate-tui · dgate-gui wrappers in ~/.local/bin
+dg setup --check         # read-only check of Rust, coding CLIs, hc (herdr), and roster
 dg serve --port 4747     # launch localhost SSE web dashboard — or run dgate-tui / dgate-gui
 ```
 
+> [!WARNING]
+> The `~/.local/bin/*` wrappers are **path-bound to this clone**; they exec `target/release` or `target/debug` inside the repository rather than copying binaries. Re-run `npm run build` after `git pull` or `cargo clean`, and re-run `npm run install:global` if you move the repository.
+
 > [!TIP]
-> **Non-invasive 3-module adoption**: Adopt only what you need without modifying repository files:
-> 1. **Monitor only** (`dgate-tui` · `dg serve` · `dgate-gui`, zero repo edits, works without `hc` via OS `ps` + SQLite)
-> 2. **Router only** (`dg route` · `dg suggest-session`, pure local SQLite telemetry, no `hc` needed)
-> 3. **Full orchestrator** (`dg dispatch` · `dg pipeline` · `dg merge-train` — requires `hc` + coding CLIs).
+> **Non-invasive 3-module adoption**: adopt only what you need. Modules 1–2 modify **zero** target-repository files:
+> 1. **Monitor only** (`dgate-tui` · `dg serve` · `dgate-gui`) — zero repo edits; works even without `hc` through OS `ps` + SQLite observation.
+> 2. **Router only** (`dg route` · `dg stats` · `dg suggest-session`) — pure local SQLite telemetry; no `hc` needed.
+> 3. **Full orchestrator** (`dg dispatch` · `dg pipeline` · `dg merge-train`) — requires `hc` + at least one coding CLI.
 >
-> Repo hooks and contract blocks are explicit opt-in; run `npm run setup` (0-token wizard) to configure your roster interactively.
+> Repo guard installation is explicit opt-in: run `dg setup --repo <dir>` to install or refresh `.agents/hooks.json` and the managed `AGENTS.md` contract block (plus local git exclude metadata). It is never required for Monitor-only or Router-only use.
 
 <details>
 <summary><b>Standalone 3-Line Rehearsal (No <code>hc</code>, External CLIs, or API Keys)</b></summary>
@@ -215,37 +234,40 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **Dispatcher Gates** — `--brief-file <path>` mechanically validates `## Standards` / `## Spec` / `## Merge Danger`, `door: one-way|two-way`, and `blast_radius` (≤500 chars, ≤64KB UTF-8; template: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)); `--after <fork_id>` defers dispatch until predecessor forks close.
 
 <details>
-<summary><b>Complete <code>dg</code> Subcommand Reference (29 commands)</b></summary>
+<summary><b>Complete <code>dg</code> Subcommand Reference (30 commands)</b></summary>
 
 | Command | Purpose |
 | :--- | :--- |
-| `route` | Evaluate `sharp`/`split` decision (0 LLM turns); supports cost-aware dynamic `θ_sharp` via `--roster`/`--profile` |
-| `gate` | Gate entry posterior & forced-split check with dynamic `θ_sharp` |
-| `dispatch` | Issue fork (`dispatch:true`) + worker command with `--brief-file` & `--after` gates and worktree cap check |
-| `dispatch-mode` | `--set off\|strict` — in strict mode, `delegate_swarm` wraps require a dispatch-issued `--fork` |
-| `explore` | 1-line delegation to the low-cost read-only `explore` roster slot (`HERDR_READONLY=1` + `dg wrap --role explore`; `--bg` spawns via `hc run --bg`) |
-| `wrap` | Wrap worker command with watchdog (`--stall-ms`, `--stall-action kill\|warn`), artifact contracts, usage/cost capture, auto-retry, and atomic SSOT commit |
-| `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0-token sublead state machine |
-| `merge-train` | Serial merge train with CI re-verification & sublead merge guard |
-| `serve` | Localhost SSE web dashboard (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`, `--cf-access-team/aud/email`, `--auto-wake`) |
-| `footprint` | `scan\|show` — filesystem disk/new-file/DB/worker out-of-scope audit |
-| `todo-location` | Register/show/clear `<repo>/.herdr/todo-path` for the web TODO panel |
-| `suggest-sublead` | 0-LLM 3-axis parallel partitioning & sublead recommendation |
-| `suggest-session` | 0-LLM ephemeral vs. warm session lifecycle & reset decision |
-| `backprop` | Apply verifier `[FAIL]` or `--verdict-file` structured verdict to parent fork (fail-closed) |
-| `attempt` | Query or bump fork `generation`/`attempt` fence (`--bump-gen`, DDL v2) |
-| `retro` | Generate redacted failure retrospective Markdown for next worker brief |
-| `checkpoint` | `create\|verify\|restore` — git binary patch + untracked snapshot with SHA-256 manifest |
-| `worktree` | `worktree remove` — physically blocks deletion until checkpoint verification passes (`exit 4`) |
-| `reconcile` | Reconcile finished `hc` terminals against open forks by exit code |
-| `settle-orphans` | Reconcile then settle TTL-expired orphan forks (`--no-hc` optional) |
-| `close` / `touch` / `record` | Close fork (`ok\|fail\|rerouted`), heartbeat TTL, or record manual EWMA sample |
-| `stats` | Read-only cost & deduplicated interval execution/wait timing (`--cost`, `--timing`, `--days`) |
-| `report` | Read-only rule candidate report (`--days`, `--out`; never mutates prompts, code, or DB) |
-| `compact` | Compact SQLite decision DB & roll up stats |
-| `hook` | `--guard` (fail-closed readonly & resource guard) · `--collect` (fail-open PostToolUse telemetry) |
-| `setup` | `--check` · `--json` · `--repo <dir>` — inspect CLI tools, hooks, and roster health |
-| `send` / `reap` | Verified `hc send` with retry (`send`) · reap idle finished terminals (`reap --minutes 30`) |
+| `route` | Evaluate `sharp`/`split` routing with 0 LLM turns; supports dynamic cost-aware `θ_sharp` via `--roster`/`--profile` |
+| `gate` | Evaluate entry posterior, hard guards, and forced-split escalation for one route/tool-class pair |
+| `close` | Close a fork as `ok`, `fail`, or `rerouted` |
+| `touch` | Refresh a fork heartbeat TTL |
+| `record` | Record one manual EWMA telemetry sample with optional token/cost metadata |
+| `backprop` | Apply verifier `[FAIL]` or a structured `--verdict-file` verdict back to the source fork, fail-closed |
+| `attempt` | Query or bump fork `generation`/`attempt` fencing (`--bump-gen`) |
+| `retro` | Generate a redacted failure retrospective for the next worker brief |
+| `reconcile` | Reconcile finished `hc` terminals with open forks by exit code |
+| `settle-orphans` | Reconcile, then settle TTL-expired orphan forks (`--no-hc` optional) |
+| `todo-location` | Register, show, or clear `<repo>/.herdr/todo-path` for the web TODO panel |
+| `wrap` | Wrap a worker command with stall watchdogs, artifact contracts, usage/cost capture, retry, and atomic SSOT commit |
+| `compact` | Compact the SQLite decision DB and roll up old events/stats |
+| `stats` | Read cost and deduplicated execution/wait timing (`--cost`, `--timing`, `--days`) |
+| `checkpoint` | `create`/`verify`/`restore` git-native worktree snapshots with SHA-256 manifests |
+| `worktree` | `worktree remove` physically blocks deletion until checkpoint verification passes (`exit 4`) |
+| `report` | Produce a read-only rule-candidate report; never mutates prompts, code, or DB |
+| `hook` | `--guard` fail-closed readonly/resource guard or `--collect` fail-open telemetry hook |
+| `setup` | Inspect environment, generate roster interactively, and opt-in install repo hooks/contracts (`--check`, `--json`, `--yes`, `--force`, `--repo`) |
+| `dispatch` | Issue a dispatch fork and worker command with `--brief-file`, `--after`, roster, and worktree-cap gates |
+| `dispatch-mode` | Read or set `off`/`strict` dispatch enforcement for `delegate_swarm` wraps |
+| `explore` | Delegate a read-only investigation to the low-cost `explore` slot (`--bg` uses `hc run --bg`) |
+| `send` | Send a verified `hc` message with retry (`--attempts`), exiting nonzero when delivery is unconfirmed |
+| `reap` | Reap idle finished `hc` terminals (`--minutes`, `--role`, `--owner`, `--dry-run`) |
+| `suggest-sublead` | Recommend parallel worktree partitioning and sublead count with 0 LLM calls |
+| `suggest-session` | Decide ephemeral vs warm-reuse session lifecycle with 0 LLM calls |
+| `pipeline` | `init`/`step`/`status`/`run` deterministic 0-token sublead state machine |
+| `merge-train` | Serialize ready-PR merges with CI re-checks and sublead merge blocking |
+| `footprint` | `scan`/`show` filesystem growth, DB accumulation, and worker out-of-scope writes |
+| `serve` | Run the localhost SSE web dashboard with optional Cloudflare Access and auto-wake controls |
 
 </details>
 
@@ -259,19 +281,26 @@ All role-to-model bindings live outside the binary. Swap one JSON file whenever 
 --roster <path>  >  HERDR_ROSTER_PATH  >  <repo>/.herdr/roster.json  >  ~/.config/herdr-quad/roster.json  >  built-in (quota-saver)
 ```
 
-Copy [`.herdr/roster.example.json`](.herdr/roster.example.json) to `~/.config/herdr-quad/roster.json`:
+Start with **`dg setup`** rather than hand-copying blindly. In a terminal it runs an interactive CLI auto-detection wizard and can write a tailored `roster.json`; `dg setup --check` and non-TTY runs are read-only. Safe automation modes are explicit:
 
-```jsonc
+- `dg setup --yes` accepts the recommended safe path but **preserves a valid existing `roster.json`**.
+- `dg setup --yes --force` intentionally overwrites even a valid existing roster with the detected recommendation.
+- The global config directory is named `~/.config/herdr-quad/` for historical v1 compatibility. `dgate` v2 keeps that namespace so existing user configuration continues to load; it is not a separate product database.
+
+The following starter profile is copy-paste-valid JSON and mirrors the concrete schema used by [`.herdr/roster.example.json`](.herdr/roster.example.json). It omits model names where the CLI default is desired instead of using placeholder text:
+
+```json
 {
   "defaultProfile": "quota-saver",
   "profiles": {
     "quota-saver": {
+      "dailyTurnBudgets": { "agy": 0 },
       "roles": {
-        "lead":     { "cli": "pi", "model": "<lead-model>", "thinking": "max" },
-        "explore":  { "cli": "pi", "model": "<cheap-model>", "thinking": "medium", "readonly": true },
-        "coder":    { "cli": "custom", "bin": "aider", "extraArgs": ["--no-auto-commits"] },
-        "verifier": { "cli": "pi", "model": "<verifier-model>", "thinking": "max", "readonly": true },
-        "advisor":  { "cli": "pi", "model": "<advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
+        "lead": { "cli": "pi", "thinking": "max" },
+        "explore": { "cli": "pi", "thinking": "medium", "readonly": true },
+        "coder": { "cli": "devin", "permissionMode": "auto" },
+        "verifier": { "cli": "pi", "thinking": "max", "readonly": true },
+        "advisor": { "cli": "pi", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
       }
     }
   }
@@ -280,28 +309,77 @@ Copy [`.herdr/roster.example.json`](.herdr/roster.example.json) to `~/.config/he
 
 | Built-in Profile | Role Binding | Behavior |
 | :--- | :--- | :--- |
-| `quota-saver` *(default)* | `lead`, `verifier`, `advisor` on `pi` (advisor on-demand) | Zero `agy` consumption |
-| `agy-quad` *(opt-in)* | `lead`, `verifier`, `advisor` on `agy` | Auto-demotes to `quota-saver` when daily turn budget is reached |
+| `quota-saver` *(default)* | `lead`, `verifier`, `advisor` on `pi` (advisor on-demand) | Zero `agy` consumption in both always-on and on-demand roles |
+| `agy-quad` *(opt-in)* | `lead`, `verifier`, `advisor` on `agy` | Auto-demotes to `quota-saver` when the daily turn budget is reached |
 
 - Partial overrides inherit built-in defaults; `"cli": "custom"` binds any local terminal CLI (`codex`, `opencode`, `aider`, etc.).
 - Optional `pricing.relativeCost` enables cost-aware dynamic `θ_sharp = clamp((C_eff(explore)+C_switch)/(C_eff(lead)+C_switch), 0.70, 0.90)`.
 
 <details>
-<summary><b>Environment Variables Reference (11 vars)</b></summary>
+<summary><b>Environment Variables Reference (categorized)</b></summary>
+
+The exhaustive per-variable manual is [docs/reference/environment-variables.md](docs/reference/environment-variables.md).
+
+### Database
 
 | Variable | Purpose |
 | :--- | :--- |
-| `DGATE_DB_PATH` | SQLite decision DB path (default `~/.local/state/dgate/decision.db`; legacy aliases supported) |
-| `HERDR_ROSTER_PATH` | Override `roster.json` path |
-| `PI_BIN` / `HERDR_PI_BIN` | Override `pi` binary path |
-| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` / `CODEX_BIN` | Override individual CLI executable paths |
-| `HERDR_AGY_TURN_BUDGET` | Daily `agy` turn budget (default `20` — auto-demotes profile when exceeded) |
-| `DECISION_API` | `off` (default, 0 network) · `shadow` (parallel eval, local unchanged) · `on` (cold-start `basis:prior` only) |
-| `GEMINI_DECISION_API_KEY` | Decision API key — sent strictly via `x-goog-api-key` header (never URL `?key=`); degrades to `off` if absent |
+| `DGATE_DB_PATH` | Primary SQLite decision DB override (default `~/.local/state/dgate/decision.db`; explicit `--db` wins over all env vars) |
+| `DECISION_ORCHESTRATOR_DB_PATH` | Legacy DB-path alias retained for v1 compatibility |
+| `GEMINI_TRICK_DB_PATH` | Older legacy DB-path alias retained for v1 compatibility |
+
+### Decision API
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DECISION_API` | `off` (default, zero network) · `shadow` (parallel evaluation only) · `on` (cold-start `basis:prior` application behind hard guards) |
+| `GEMINI_DECISION_API_KEY` | Decision API key sent only in the `x-goog-api-key` header; missing/blank key forces `DECISION_API=off` |
 | `DECISION_API_BASE_URL` | Endpoint override (default `https://generativelanguage.googleapis.com`) |
 | `DECISION_API_MODEL` | Model override (default `gemini-decision-1`) |
-| `DECISION_API_TIMEOUT_MS` | Timeout ms (default `3000`, clamped `50–30000`) |
-| `DGATE_MAX_WORKTREES` | Override worktree cap (default `5`, or per-repo `.herdr/limits.json`) |
+| `DECISION_API_TIMEOUT_MS` | Request timeout in ms (default `3000`, clamped to `50–30000`) |
+
+### Guard & Role
+
+| Variable | Purpose |
+| :--- | :--- |
+| `HERDR_ROLE` | Role identity (`lead`, `sublead`, `verifier`, etc.) used by guard and lifecycle rules |
+| `HERDR_READONLY` | `1` enables fail-closed readonly guard behavior |
+| `HERDR_DELEGATE_MODE` | `hc` forbids built-in subagent delegation tools so workers are spawned only through `hc` |
+| `HERDR_MERGE_GATE` | `1` blocks merge/publish commands until a fresh advisor pass exists |
+| `HERDR_DB_WRITE` | `1` allows PostToolUse telemetry writes; unset means collect stays inert |
+| `HERDR_CONVERSATION` | Conversation ownership scope used by wrap/verdict accounting |
+| `HERDR_FORK_ID` | Fork ownership scope propagated to workers and verdict validation |
+| `HERDR_ROSTER_PATH` | Override the roster lookup path after an explicit `--roster` flag |
+
+### Wrap & Caps
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DGATE_MAX_WORKTREES` | Worktree cap override (default `5`, or per-repo `.herdr/limits.json`) |
+| `DGATE_MAX_SUBLEADS` | Sublead cap used by dispatch and `suggest-sublead` |
+| `DGATE_STALL_MS` | Default wrap stall window in ms (default `300000`) |
+| `DGATE_STALL_ACTION` | Default stall action: `kill` or `warn` (default `kill`) |
+| `DGATE_WRAP_RETRY` | Default transient-failure retry count (default `1`, valid range `0–5`) |
+| `DGATE_PRICING_FILE` | Pricing table path (default `~/.config/herdr-quad/pricing.json`) |
+| `DGATE_EXPLORE_WARN` | Set to `0` to disable the non-blocking lead explore-delegation soft hint |
+
+### Serve & Cloudflare Access
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DGATE_CF_ACCESS_TEAM` | Cloudflare Access team/issuer setting for `dg serve`; CLI flag wins |
+| `DGATE_CF_ACCESS_AUD` | Allowed Cloudflare Access JWT audience(s); CLI flag wins |
+| `DGATE_CF_ACCESS_EMAIL` | Allowed email claim(s) for Cloudflare Access; CLI flag wins |
+| `DGATE_WAKE_STATE_FILE` | Auto-wake toggle persistence file for `dg serve` |
+
+### Binary & Tooling
+
+| Variable | Purpose |
+| :--- | :--- |
+| `HC_BIN` | Override the `hc` executable path used by CLI integrations |
+| `PI_CODING_AGENT_DIR` | `pi` session/usage root for isolated verification workers (default `~/.pi/agent-verify`) |
+| `DGATE_BIN_DIR` | Target directory used by `scripts/install-global.ts` (default `~/.local/bin`) |
+| `DG_COLLECT_BIN` | `dg` binary path used by the optional pi `dg-collect` extension |
 
 > [!CAUTION]
 > **Never commit API keys to this repository.** Inject credentials exclusively via environment variables; `.env*` files are excluded by `.gitignore`.
@@ -341,17 +419,36 @@ Rust v2 is the **sole implementation** of `dgate` (Node v1 removed; see [docs/v2
 default-members = ["crates/dgate-core", "crates/dgate-cli"]
 ```
 
-- `cargo build --release` builds native `target/release/dg` and `target/release/dgate` (**~3.7ms startup**, macOS · Linux · Windows).
-- **Optional GPUI Desktop App (`crates/dgate-gui`)**: GPU-accelerated native control app built on [gpui 0.2.2](https://www.gpui.rs/) (macOS · Windows) featuring per-repo tabs, resizable panels, 5-role live telemetry, Sublead clusters, Decision Gate bars, and two-step confirmed worker stop (`npm run gui:build` / `npm run dgate-gui`).
+- `cargo build --release` builds only the default members (`target/release/dg` and `target/release/dgate`).
+- `cargo build --release --workspace` builds the CLI plus `dgate-tui` and optional `dgate-gui`; this is exactly what `npm run build` runs.
+- **Optional GPUI Desktop App (`crates/dgate-gui`)**: GPU-accelerated native control app built on [gpui 0.2.2](https://www.gpui.rs/) with per-repo tabs, resizable panels, 5-role live telemetry, Sublead clusters, Decision Gate bars, and two-step confirmed worker stop (`npm run gui:build` or `npm run dgate-gui`).
+- **CI platform coverage:** macOS CI builds and tests the full workspace including `dgate-gui`; Linux and Windows CI validate `dgate-core`, `dgate-cli`, and `dgate-tui`. Treat GUI behavior outside the macOS CI-covered path as platform-dependent until locally verified.
 
 ### Verification
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust Workspace** (`core` · `cli` · `e2e` · `tui` · `gui`) | **542 tests** | `cargo test --workspace` |
-| **Global Installer Contract** (wrappers · idempotency · win32) | **10 tests** | `node --test tests/install-global.test.ts` |
+| **Rust workspace** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46) | **556 tests** | `cargo test --workspace` |
+| **Node suites** (`tests/install-global.test.ts` 10 · `tests/onboarding-docs.test.ts` 10) | **20 tests** | `node --test tests/*.test.ts` |
+| **Total** | **576 tests** | `npm test` |
 
-Run all **552 tests** in one command with `npm test`.
+---
+
+## Documentation & Manuals Hub
+
+Start at the [Documentation Hub](docs/README.md), then choose the shortest manual for your role:
+
+| Reader / Goal | Start Here | Then Use |
+| :--- | :--- | :--- |
+| First-time user | [Getting Started](docs/tutorials/getting-started.md) | [TUI & GUI Monitoring](docs/how-to/tui-and-gui-monitoring.md) |
+| Solo developer without `hc` | [Zero-hc Solo Onboarding](docs/tutorials/zero-hc-solo-onboarding.md) | [Troubleshooting](docs/reference/troubleshooting.md) |
+| Multi-CLI Team Lead | [First Parallel Run](docs/tutorials/first-parallel-run.md) | [Pipeline & Merge Train](docs/how-to/pipeline-and-merge-train.md) |
+| Remote/Web Operator | [Web Dashboard & Remote Access](docs/how-to/web-dashboard-and-remote.md) | [Security & Guard Hooks](docs/how-to/security-and-guard-hooks.md) |
+| AI Agent Integrator | [`llms.txt`](llms.txt) | [`llms-full.txt`](llms-full.txt), [CLI Reference](docs/reference/cli-reference.md), [Environment Variables](docs/reference/environment-variables.md), [Exit Codes](docs/reference/exit-codes.md) |
+| Architecture reader | [Architecture & Mental Model](docs/explanation/architecture-and-mental-model.md) | [Configuration Schemas](docs/reference/configuration-schemas.md) |
+
+> [!TIP]
+> **Need Help?** The [Documentation Hub](docs/README.md) contains a 30-second path chooser, a “What works without `hc`?” matrix, a complete sitemap, and a first-day verification checklist. For failures, go straight to [Troubleshooting](docs/reference/troubleshooting.md); for exact CLI syntax use [CLI Reference](docs/reference/cli-reference.md). When giving repository context to an LLM, prefer [`llms.txt`](llms.txt) for a concise brief and [`llms-full.txt`](llms-full.txt) for the full manual.
 
 ---
 

@@ -1,0 +1,88 @@
+# dgate
+
+> dgate is a Rust v2 empirical multi-agent orchestrator for local CLI coding agents. It routes proven low-risk tasks directly to readonly workers with 0 Lead LLM turns, drives isolated git-worktree pipelines with a deterministic 0-token state machine, and exposes CLI, TUI, web, and optional GPUI monitoring surfaces over one local SQLite SSOT.
+
+## Core Facts
+
+- 30 `dg` subcommands cover routing, gates, telemetry, wrapping, checkpoints, dispatch, pipelines, merge trains, footprints, and serving.
+- Verification baseline: 576 total tests = 556 Rust workspace tests + 20 Node suite tests.
+- `dgate` is non-invasive by default: Monitor-only and Router-only adoption modify zero target-repository files.
+- Repo guard installation is explicit opt-in through `dg setup --repo <dir>`.
+- `hc` (`herdr`) is required only for live background worker control and Lead Console steering, not for standalone routing, monitoring, wrapping, stats, checkpoints, or dry-runs.
+- The implementation is the Rust workspace; Node.js 22.6+ is optional convenience tooling with zero external npm dependencies.
+
+## Core Architecture
+
+- Layer 0 Pre-Lead Gate computes EWMA Beta posteriors and chooses `sharp` or `split` without LLM calls.
+- Layer 1 Lead plans, writes briefs, records statistics, and owns serial merge judgment.
+- Layer 2 Swarm/Pipeline executes readonly exploration and parallel coding in isolated git worktrees.
+- Layer 3 Independent Verifier performs cross-model readonly verification and writes structured verdicts.
+- Layer 4 On-Demand Advisor is invoked only at plan, repeated-error, or pre-merge gates.
+- The local SQLite database, normally `~/.local/state/dgate/decision.db`, is the runtime SSOT.
+
+## Three Adoption Modules
+
+1. Monitor only: `dgate-tui`, `dg serve`, and optional `dgate-gui`; zero repo edits and works without `hc` through OS process plus SQLite observation.
+2. Router only: `dg route`, `dg stats`, and `dg suggest-session`; pure local telemetry and zero repo edits.
+3. Full orchestrator: `dg dispatch`, `dg pipeline`, and `dg merge-train`; requires `hc` plus at least one coding CLI for live workers.
+
+## Start Here
+
+- [Documentation Hub](docs/README.md): Diátaxis hub, 30-second path chooser, `hc` capability matrix, sitemap, checklist, and glossary.
+- [README.md](README.md): English project overview and quick start.
+- [README.ko.md](README.ko.md): Korean project overview with strict H2 parity.
+- [llms-full.txt](llms-full.txt): Comprehensive single-file LLM-ready manual.
+
+## Tutorials
+
+- [Getting Started](docs/tutorials/getting-started.md): Build, inspect, and run a safe first rehearsal.
+- [Zero-hc Solo Onboarding](docs/tutorials/zero-hc-solo-onboarding.md): Use dgate without the `herdr` controller.
+- [First Parallel Run](docs/tutorials/first-parallel-run.md): Run a governed parallel worktree pipeline.
+
+## How-To Guides
+
+- [TUI & GUI Monitoring](docs/how-to/tui-and-gui-monitoring.md): Operate terminal and desktop dashboards.
+- [Web Dashboard & Remote Access](docs/how-to/web-dashboard-and-remote.md): Run `dg serve`, remote access, Cloudflare Access, and auto-wake.
+- [Roster & Models](docs/how-to/roster-and-models.md): Configure role slots, profiles, quotas, and model bindings.
+- [Pipeline & Merge Train](docs/how-to/pipeline-and-merge-train.md): Operate 0-token pipelines and serialized merges.
+- [Security & Guard Hooks](docs/how-to/security-and-guard-hooks.md): Install opt-in guards and tune isolation controls.
+- [Companion Skills Integration](docs/how-to/companion-skills-integration.md): Combine companion task-authoring and validation workflows safely.
+
+## Reference
+
+- [CLI Reference](docs/reference/cli-reference.md): Exact syntax and flags for all 30 `dg` subcommands.
+- [Environment Variables](docs/reference/environment-variables.md): Categorized `DGATE_*`, `HERDR_*`, API, serve, and tooling variables.
+- [Exit Codes](docs/reference/exit-codes.md): Exit codes `0`–`4` and command-specific failure behavior.
+- [Configuration Schemas](docs/reference/configuration-schemas.md): Roster, limits, pricing, verdict, brief, and pipeline schemas.
+- [Troubleshooting](docs/reference/troubleshooting.md): Symptom-based quick fixes.
+- [Verifier Brief Template](docs/verifier-brief-template.md): Strict brief structure for governed work.
+- [Limits Sample](docs/limits.sample.json): Sample worktree/write-root limits.
+- [Pricing Sample](docs/pricing.sample.json): Sample model pricing table.
+
+## Explanation and Workflow
+
+- [Architecture & Mental Model](docs/explanation/architecture-and-mental-model.md): Conceptual architecture and vocabulary.
+- [Workflow](docs/WORKFLOW.md): Full multi-PR orchestration workflow.
+- [Autonomous Run Contract](docs/autonomous-run-contract.md): Long-running autonomous execution contract.
+- [Decision Gate References](docs/decision-gate-references.md): Decision Gate evidence and references.
+- [Sublead Design](docs/sublead-design.md): Parallel partitioning design background.
+- [Sublead Pipeline Design](docs/sublead-pipeline-design.md): 0-token state-machine design background.
+- [v2 SSOT Migration](docs/v2-ssot-migration.md): Rust v2 migration note.
+- [LoopForge References](docs/loopforge-references.md): External guardrail design references.
+
+## Agent Skill and Roles
+
+- [dgate Skill](skills/dgate/SKILL.md): Agent-facing command and operating contract.
+- [dgate Agents Block](skills/dgate/AGENTS-BLOCK.md): Managed repository instruction block.
+- [Lead Role](.herdr/roles/lead.md): Korean lead-agent role.
+- [Verifier Role](.herdr/roles/verifier.md): Korean independent-verifier role.
+- [Carbon Advisor Role](.herdr/roles/carbon.md): Korean advisor role.
+- [Explore Role](.herdr/roles/explore.md): Korean readonly explorer role.
+- [Roster Example](.herdr/roster.example.json): Concrete roster configuration schema.
+
+## Safety Defaults
+
+- Readonly guardrails fail closed; telemetry collection fails open.
+- Worktree deletion is checkpoint-gated; exit `4` means deletion was physically blocked.
+- Structured verdict escalation uses exit `3`; usage errors use exit `2`; ordinary runtime failures use exit `1` where applicable.
+- Never commit secrets. Inject credentials through environment variables and keep API keys out of files, logs, prompts, and documentation.

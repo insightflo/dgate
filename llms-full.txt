@@ -1,0 +1,712 @@
+# dgate — Comprehensive LLM-Ready Manual
+
+> `dgate` is a Rust v2 empirical multi-agent orchestrator for local CLI coding agents. It uses EWMA Beta telemetry in a local SQLite SSOT to choose `sharp` or `split` routing with 0 Lead LLM turns, wraps worker execution with watchdogs and artifact contracts, drives isolated git-worktree pipelines through a deterministic 0-token state machine, and exposes CLI, TUI, web, and optional GPUI control surfaces.
+
+This file is the comprehensive single-file manual for AI agents and operators. For a concise index use `llms.txt`; for human navigation use `docs/README.md`.
+
+## 1. Canonical Facts
+
+- Implementation: Rust v2 workspace; Node v1 was removed.
+- Binaries: `dg`, `dgate`, `dgate-tui`, `dgate-gui`.
+- `dg` exposes exactly 30 subcommands: `route`, `gate`, `close`, `touch`, `record`, `backprop`, `attempt`, `retro`, `reconcile`, `settle-orphans`, `todo-location`, `wrap`, `compact`, `stats`, `checkpoint`, `worktree`, `report`, `hook`, `setup`, `dispatch`, `dispatch-mode`, `explore`, `send`, `reap`, `suggest-sublead`, `suggest-session`, `pipeline`, `merge-train`, `footprint`, `serve`.
+- Verification baseline: 576 total tests = 556 Rust workspace tests (`dgate-core` 376, `dgate-cli` 88, `dgate-tui` 46, `dgate-gui` 46) + 20 Node tests (`install-global` 10, `onboarding-docs` 10).
+- npm packages: zero external npm dependencies. Node.js 22.6+ is optional convenience tooling, not a runtime requirement for the Rust binaries.
+- Primary runtime SSOT: local SQLite decision DB, normally `~/.local/state/dgate/decision.db` (or `$XDG_STATE_HOME/dgate/decision.db`).
+- Default network posture: `DECISION_API=off`; local routing uses SQLite telemetry without network calls.
+
+## 2. Quick Install
+
+### Path A — Pure Rust, zero Node.js
+
+```bash
+git clone https://github.com/insightflo/dgate.git
+cd dgate
+cargo build --release --workspace
+./target/release/dg setup --check
+./target/release/dg serve --port 4747
+```
+
+`cargo build --release` builds only default workspace members (`dgate-core` plus the `dg`/`dgate` CLI). Use `cargo build --release --workspace` when you need `dgate-tui` and `dgate-gui` too.
+
+### Path B — Optional global wrappers, Node.js 22.6+
+
+```bash
+git clone https://github.com/insightflo/dgate.git
+cd dgate
+npm run build
+npm run install:global
+dg setup --check
+dg serve --port 4747
+```
+
+The `~/.local/bin/*` wrappers are path-bound to the clone. They execute binaries inside the repository rather than copying them. Re-run `npm run build` after `git pull` or `cargo clean`; re-run `npm run install:global` after moving the repository.
+
+### First-day verification order
+
+```bash
+cargo build --release --workspace
+dg setup --check --json
+dg dispatch --dry-run
+dgate-tui --demo --snapshot
+dg serve --port 4747
+```
+
+Use `./target/release/dg` instead of `dg` when global wrappers are not installed.
+
+## 3. Three Adoption Modules
+
+### Module 1 — Monitor only
+
+Surfaces: `dgate-tui`, `dg serve`, optional `dgate-gui`.
+
+- Modifies zero target-repository files.
+- Works without `hc` through OS process observation plus SQLite telemetry.
+- Suitable for first-time evaluation and read-only operational visibility.
+
+### Module 2 — Router only
+
+Commands: `dg route`, `dg stats`, `dg suggest-session` and related local telemetry commands.
+
+- Modifies zero target-repository files.
+- Does not require `hc`.
+- Suitable for local routing experiments, cost/timing analysis, and manual `dg wrap` instrumentation.
+
+### Module 3 — Full multi-CLI orchestrator
+
+Commands: `dg dispatch`, `dg pipeline`, `dg merge-train` and live worker lifecycle operations.
+
+- Requires `hc` (`herdr`) plus at least one coding CLI for live background workers.
+- Uses isolated git worktrees, brief validation, verifier verdicts, backpropagation, and merge serialization.
+- Repo guard installation remains explicit opt-in: `dg setup --repo <dir>` installs or refreshes `.agents/hooks.json` and the managed `AGENTS.md` contract block. It is never required for Monitor-only or Router-only use.
+
+## 4. Architecture and Mental Model
+
+| Layer | Responsibility | Key contract |
+| :--- | :--- | :--- |
+| Layer 0 — Pre-Lead Gate | `dg route` / `dg dispatch` with 0 LLM turns | EWMA Beta posterior across task kinds produces `sharp` or `split`. |
+| Layer 1 — Lead | Planning, briefs, serial merge judgment | Records statistics when `HERDR_DB_WRITE=1`; honors merge-danger and `--after` gates. |
+| Layer 2 — Swarm/Pipeline | Readonly exploration and parallel coding | Disjoint scopes run in isolated git worktrees; intra-wave transitions use `dg pipeline run`. |
+| Layer 3 — Independent Verifier | Cross-model readonly verification | Writes `.herdr/verify/<fork_id>-verdict.json`; `dg backprop` applies it fail-closed. |
+| Layer 4 — On-Demand Advisor | Plan, repeated-error, and pre-merge gates | Returns a bounded verdict signal and is cleaned up immediately. |
+
+Core routing terms:
+
+- `sharp`: route a proven low-risk task directly to a readonly worker with 0 Lead LLM turns.
+- `split`: escalate ownership to the Lead for planning, write-heavy work, high risk, or repeated errors.
+- `fork`: durable routing/orchestration record in SQLite with ownership, outcome, TTL, generation/attempt fencing, and verdict state.
+- EWMA Beta: exponentially weighted Beta posterior over observed route/tool-class outcomes.
+- SSOT: single source of truth; for runtime orchestration this is the SQLite decision DB.
+
+## 5. What Requires `hc`?
+
+`hc` is the `herdr` background session controller. It is not required for local routing, monitoring, wrapping, statistics, checkpoints, or dry-runs.
+
+Requires `hc`:
+
+- `dg reconcile`
+- `dg send`
+- `dg reap`
+- live `dg dispatch` worker spawning
+- live `dg pipeline run` worker orchestration
+- interactive Lead Console actions in `dg serve`
+- confirmed worker stop in `dgate-gui`
+
+Enhanced with `hc` but partially usable without it:
+
+- `dg dispatch --dry-run` — safe local rehearsal.
+- `dg pipeline init|step|status` — local state operations.
+- `dg explore` — foreground local exploration can run through a coding CLI; `--bg` uses `hc run --bg`.
+- `dg settle-orphans --no-hc` — orphan settlement without terminal reconciliation.
+- `dg serve` — read-only dashboard works standalone; Lead steering/control requires `hc`.
+- `dgate-gui` — monitoring works standalone; worker stop uses `hc kill`.
+
+Works standalone without `hc` when ordinary prerequisites are met: `route`, `gate`, `close`, `touch`, `record`, `backprop`, `attempt`, `retro`, `todo-location`, `wrap`, `compact`, `stats`, `checkpoint`, `worktree`, `report`, `hook`, `setup`, `dispatch-mode`, `suggest-sublead`, `suggest-session`, `merge-train` as a PR/CI operation, `footprint`, `dgate-tui`, and read-only `dg serve` monitoring.
+
+## 6. Complete `dg` Command Reference
+
+General CLI behavior:
+
+- Running `dg` with no command prints help and exits `2`.
+- `dg --help` or `dg -h` as the first argument prints help and exits `0`.
+- Unknown commands print help and exit `2`.
+- Flag parsing accepts `--key value` and `--key=value`; duplicate or missing values are usage errors.
+- Boolean `--json` is true only as a flag or with the literal value `1`; `--json=true` does not enable JSON output.
+- An explicit `--db` flag wins over database environment variables.
+
+### 6.1 `route`
+
+```bash
+dg route --task-kind <kind> [--risk <risk>] [--title <title>] [--project <project>] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--roster <path>] [--profile <name>] [--json]
+```
+
+Evaluates `sharp`/`split` routing with 0 LLM turns. `--task-kind` is required. Roster/profile input can enable cost-aware dynamic `θ_sharp`.
+
+### 6.2 `gate`
+
+```bash
+dg gate --route <route> --tool-class <class> [--fork <fork_id>] [--risk <risk>] [--conversation <id>] [--project <project>] [--context <text>] [--decision-api <mode>] [--api-eval]
+```
+
+Evaluates entry posterior, hard guards, and forced-split escalation for one route/tool-class pair. `--route` and `--tool-class` are required.
+
+### 6.3 `close`
+
+```bash
+dg close --fork <fork_id> [--outcome <ok|fail|rerouted>] [--ok <0|1>] [--by <actor>] [--reason <text>]
+```
+
+Closes a fork. `--fork` is required.
+
+### 6.4 `touch`
+
+```bash
+dg touch --fork <fork_id> [--ttl-ms <ms>]
+```
+
+Refreshes a fork heartbeat TTL. `--fork` is required.
+
+### 6.5 `record`
+
+```bash
+dg record --route <route> --tool-class <class> --tool <tool> --ok <0|1> [--weight <n>] [--is-retry] [--conversation <id>] [--source <source>] [--target-hash <hash>] [--error <text>] [--step <step>] [--command <cmd>] [--dedupe <key>] [--fork <fork_id>] [--input-tokens <n>] [--output-tokens <n>] [--cache-read-tokens <n>] [--cache-write-tokens <n>] [--cost-usd <usd>] [--cost-status <status>] [--project <project>]
+```
+
+Records one manual EWMA telemetry sample with optional token/cost metadata. Required: `--route`, `--tool-class`, `--tool`, `--ok`.
+
+### 6.6 `backprop`
+
+```bash
+dg backprop --fork <fork_id> [--penalty <n>] [--reason <text>] [--verdict-file <path>] [--expected-head <sha>] [--max-reworks <n>] [--caller-model <model>] [--coder-model <model>] [--producer-model <model>]
+```
+
+Applies verifier failure or a structured verdict back to the source fork. `--fork` is required. Invalid, stale, replayed, contradictory, or `human` verdicts fail closed and can exit `3`.
+
+### 6.7 `attempt`
+
+```bash
+dg attempt --fork <fork_id> [--bump-gen]
+```
+
+Reads or bumps fork generation/attempt fencing. `--fork` is required.
+
+### 6.8 `retro`
+
+```bash
+dg retro --fork <fork_id> [--out <path>]
+```
+
+Generates a redacted failure retrospective for a retry brief. `--fork` is required.
+
+### 6.9 `reconcile`
+
+```bash
+dg reconcile [--db <path>] [--json]
+```
+
+Reconciles finished `hc` terminals with open forks by exit code. This operation depends on `hc` state.
+
+### 6.10 `settle-orphans`
+
+```bash
+dg settle-orphans [--no-hc]
+```
+
+Reconciles and then settles TTL-expired orphan forks. Parser caveat: because `--no-hc` is not currently registered as a boolean flag, prefer `--no-hc=1` when using it.
+
+### 6.11 `todo-location`
+
+```bash
+dg todo-location <show|clear|path-spec> [--repo <dir>]
+```
+
+Registers, shows, or clears `<repo>/.herdr/todo-path` for the web TODO panel. `DG_REPO` can supply the repository default.
+
+### 6.12 `wrap`
+
+```bash
+dg wrap --route <route> --tool-class <class> [--fork <fork_id>] [--source <source>] [--project <project>] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms <ms>] [--stall-action <kill|warn>] [--max-ms <ms>] [--heartbeat-ms <ms>] [--kill-grace-ms <ms>] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env <names>] [--usage-source <source>] [--retry <n>] [--retry-causes <causes>] [--json] -- <command> [args...]
+```
+
+Wraps a child command in a detached process group with stall watchdogs, artifact contracts, usage/cost capture, retry, and atomic outcome commit. `--route` and `--tool-class` are required; the child command follows `--`. The child exit code is normally propagated.
+
+### 6.13 `compact`
+
+```bash
+dg compact [--max-events <n>] [--days <n>]
+```
+
+Compacts the SQLite decision database and rolls up old events/stats. Defaults: `--max-events 50000`, `--days 30`.
+
+### 6.14 `stats`
+
+```bash
+dg stats [--cost] [--timing] [--project <project>] [--fork <fork_id>] [--days <n>] [--db <path>]
+```
+
+Reads cost and deduplicated execution/wait timing. Default window is 14 days.
+
+### 6.15 `checkpoint`
+
+```bash
+dg checkpoint create --worktree <dir> [--run-id <id>] [--repo <dir>] [--name <name>] [--checkpoint-root <dir>]
+dg checkpoint verify --dir <checkpoint-dir>
+dg checkpoint restore --dir <checkpoint-dir> --target <dir>
+```
+
+Creates, verifies, or restores git-native worktree snapshots with SHA-256 manifests. Failures exit `1`; unknown subcommands exit `2`.
+
+### 6.16 `worktree`
+
+```bash
+dg worktree remove --worktree <dir> [--repo <dir>] [--run-id <id>] [--name <name>] [--checkpoint-root <dir>] [--force]
+```
+
+Removes a worktree only after checkpoint verification. Exit `4` is the physical checkpoint gate: deletion is blocked because verification did not pass.
+
+### 6.17 `report`
+
+```bash
+dg report [--days <n>] [--project <project>] [--out <path>] [--repo <dir>] [--db <path>]
+```
+
+Produces a read-only rule-candidate report. Output-path allowlist rejection exits `2`.
+
+### 6.18 `hook`
+
+```bash
+dg hook --guard
+dg hook --collect
+```
+
+Reads hook JSON from stdin. `--guard` is fail-closed readonly/resource guard logic; `--collect` is fail-open telemetry collection. Hook output is JSON and the command is designed to exit `0` for fail-open collection behavior.
+
+### 6.19 `setup`
+
+```bash
+dg setup [--check] [--json] [--yes] [--force] [--repo <dir>] [--help]
+```
+
+Environment detection and setup wizard. Accepted flags are intentionally limited; unknown flags exit `2`.
+
+- `--json` prints an `EnvironmentReport` JSON object and writes nothing; it wins over `--check`.
+- `--check` or non-TTY execution prints a read-only report.
+- Interactive TTY setup can write a roster, create skill symlinks, and install repo hooks/contracts.
+- `--yes` accepts safe recommendations while preserving a valid existing `roster.json`.
+- `--yes --force` intentionally overwrites even a valid existing roster.
+- `--repo <dir>` explicitly installs or refreshes `.agents/hooks.json` plus the managed `AGENTS.md` contract block in that repository.
+
+### 6.20 `dispatch`
+
+```bash
+dg dispatch [--task-kind <kind>] [--risk <risk>] [--repo <dir>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path>|--brief-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--role <role>] [--active-subleads <n>] [--max-subleads <n>] [--tree-active-coding <n>] [--after <fork_id>] [--dry-run] [--context <text>] [--decision-api <mode>] [--api-eval] [--require-worktree] [--help]
+```
+
+Issues a dispatch fork and worker command subject to brief, roster, ordering, and worktree-cap gates. `--dry-run` is the safe rehearsal path and uses isolated/in-memory behavior. A failed plan or worktree block exits `2`; live worker spawning requires `hc`.
+
+### 6.21 `dispatch-mode`
+
+```bash
+dg dispatch-mode [--set <off|strict>]
+```
+
+Reads or sets dispatch enforcement for `delegate_swarm` wraps. `strict` means worker swarm delegation must use the governed `dg dispatch` path. Current caveat: invalid values can be swallowed by the generic fatal-error fallback and report exit `0`; verify the resulting mode after setting it.
+
+### 6.22 `explore`
+
+```bash
+dg explore <prompt> [--repo <dir>|--project <project>] [--label <label>] [--bg] [--out <path>] [--cli <cli>] [--model <model>] [--roster <path>] [--profile <name>] [--stall-ms <ms>] [--max-ms <ms>|--timeout-ms <ms>] [--hc-bin <path>] [--db <path>] [--dry-run] [--json]
+```
+
+Delegates read-only investigation to the low-cost explore slot. `--bg` uses `hc run --bg`; without `--bg`, execution can use a local coding CLI directly. Invalid `--cli` exits `2`; child failures can propagate.
+
+### 6.23 `send`
+
+```bash
+dg send <address> <message...> [--attempts <n>]
+```
+
+Sends a verified `hc` message with retry. Default attempts: 3. Unconfirmed delivery exits `1`. Requires `hc`.
+
+### 6.24 `reap`
+
+```bash
+dg reap [--minutes <n>] [--role <role>] [--owner <owner>] [--dry-run]
+```
+
+Reaps idle finished `hc` terminals. Default idle window: 30 minutes. `hc` removal failures can exit `2`; a sublead without an owner is a usage error. Requires `hc`.
+
+### 6.25 `suggest-sublead`
+
+```bash
+dg suggest-sublead [--project <project>] [--db <path>] [--active-workers <n>] [--max-subleads <n>] [--scopes <p1,p2,...>]
+```
+
+Recommends parallel worktree partitioning and sublead count with 0 LLM calls using database signals or pre-flight scopes.
+
+### 6.26 `suggest-session`
+
+```bash
+dg suggest-session [--role <role>] [--door <one-way|two-way>] [--files <paths>] [--same-domain <0|1>] [--queued <n>] [--session-tasks <n>] [--session-turns <n>] [--compacted] [--consecutive-errors <n>] [--project <project>] [--db <path>]
+```
+
+Decides ephemeral versus warm-reuse session lifecycle with 0 LLM calls. Verifier/advisor roles are always ephemeral; repeated failure, compaction, high task/turn counts, or low first-pass rate reset reuse.
+
+### 6.27 `pipeline`
+
+```bash
+dg pipeline init --fork <fork_id> --brief <path> --branch <branch> [--worktree <dir>] [--scope <paths>] [--max-reworks <n>] [--coder-model <model>] [--verifier-model <model>] [--explore-model <model>] [--skip-explore] [--with-explore] [--state-dir <dir>]
+dg pipeline step [--event <event>] [--head <sha>] [--verdict-file <path>] [--pr <n>] [--reason <text>] [--stalled] [--context-map <path>]
+dg pipeline status
+dg pipeline run [--max-steps <n>] [--repo <dir>] [--dry-run]
+```
+
+Runs the deterministic 0-token sublead state machine stored under `.herdr/pipelines/<run_id>.json`. It advances `explore → coder → verifier → rework/g3 → READY_PR`. Exit `3` indicates escalation for budget exhaustion, `verdict=human`, or protocol violations. `pipeline run` drives live workers through `hc`; `--dry-run` is the safe rehearsal.
+
+Parser caveat: `--skip-explore` and `--with-explore` are not currently registered as boolean flags. Prefer explicit `--skip-explore=1` or `--with-explore=1` forms when needed.
+
+### 6.28 `merge-train`
+
+```bash
+dg merge-train --pr <n> [--repo <dir>] [--ci-label <label>] [--max-reruns <n>] [--worktree <dir>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--dry-run]
+```
+
+Serializes ready-PR merges with CI re-checks and sublead merge-blocking guards. `--pr` is required. Exit `2` is used for sublead merge blocking; ordinary failure exits `1`.
+
+### 6.29 `footprint`
+
+```bash
+dg footprint scan [--roots <paths>] [--since-min <n>] [--max-new <n>] [--no-workers]
+dg footprint show [--since <duration>]
+```
+
+Scans and displays filesystem growth, DB accumulation, newly created artifacts, and worker out-of-scope writes. `--max-new` is implemented but historically undocumented in top-level help.
+
+### 6.30 `serve`
+
+```bash
+dg serve [--port <n>] [--repo <dir>] [--db <path>] [--poll-ms <ms>] [--scope-tabs <n>] [--public-origin <url>] [--cf-access-team <team>] [--cf-access-aud <aud>] [--cf-access-email <email>] [--auto-wake] [--auto-wake-idle-secs <n>] [--auto-wake-solo-secs <n>] [--auto-wake-cooldown-secs <n>] [--auto-wake-max <n>] [--auto-wake-state <path>]
+```
+
+Starts the localhost SSE web dashboard. Defaults include port `4747`, poll interval `1500 ms` clamped to `500–10000`, scope tabs `4`, auto-wake idle `60s`, solo `180s`, cooldown `300s`, max `3`.
+
+`dg serve` binds only to `127.0.0.1`. Remote exposure must be done deliberately through a reverse proxy and should be protected by Cloudflare Access.
+
+Routes:
+
+- GET `/`, `/index.html` — dashboard HTML.
+- GET `/api/snapshot` — current orchestration snapshot.
+- GET `/api/footprint` — filesystem footprint data.
+- GET `/api/tasks?repo=&todo=` — task/TODO data with repo validation.
+- GET `/api/stream` — SSE stream using `event: snapshot`.
+- GET `/api/lead/screen`, `/api/notify` — lead screen/notification surfaces.
+- POST `/api/tasks/location` — the only local JSON write path, writing the TODO location.
+- POST `/api/lead/send`, `/api/lead/attach`, `/api/footprint/scan`, `/api/wake/toggle`, `/api/wake/now` — control actions behind local gates.
+- Unknown GET/POST routes return `404`; unsupported methods return `405`.
+
+## 7. TUI and GUI Surfaces
+
+### `dgate-tui`
+
+```bash
+dgate-tui [--watch|-w [path]] [--watch-db|--db <path>] [--repo|--project <name>] [--all|-a] [--demo] [--snapshot] [--cols <n>] [--rows <n>] [--time <seconds>]
+```
+
+- Default columns/rows for snapshot rendering: `140` × `40`; default demo time: `10.0` seconds.
+- Interactive use requires a TTY; non-TTY interactive invocation exits `2`. Use `--snapshot` for non-TTY output.
+- Data polling cadence: 100 ms event loop and 2000 ms data refresh.
+- Database access is read-only.
+
+TUI keybindings:
+
+| Key | Action |
+| :--- | :--- |
+| `q` / `Q` / `ㅂ` / `Ctrl+C` | Quit |
+| `a` / `A` | Toggle all-repos versus current-repo scope |
+| `r` / `R` | Force refresh |
+| `←` / `→` | Switch scope tab / horizontal worker-card panning |
+| `Tab` / `Shift+Tab` | Cycle focus/view tabs forward and backward |
+| `1`–`4` | Jump directly to compact view tabs |
+
+### `dgate-gui`
+
+```bash
+dgate-gui [--db <path>] [--repo <dir>] [--roster <path>] [--poll-ms <ms>] [--watch-only] [--demo]
+```
+
+- Default poll interval: `2000 ms`, minimum `100 ms`.
+- Window default: `1240×780`, minimum `640×480`.
+- Keys: `Tab`/`Shift+Tab` focus cycle, `Enter` open/close detail, `Esc` close detail, `Space` pause.
+- Controls include LIVE/DEMO toggle, refresh, pause, control permission, and two-step confirmed worker stop.
+- Worker stop uses `hc kill` through a known-worker allowlist. Current caveat: the GUI hardcodes the binary name `hc`; put `hc` on `PATH` because `HC_BIN` is not honored by the GUI.
+
+## 8. Exit Codes `0`–`4`
+
+| Exit | Meaning | Examples / operator action |
+| :--- | :--- | :--- |
+| `0` | Success, help output, or a deliberately fail-open hook result. | Most successful commands; `dg --help`; `dg hook` JSON responses. |
+| `1` | Ordinary runtime failure or unconfirmed/failed operation. | Checkpoint failure, `dg send` unconfirmed delivery, some pipeline/merge-train failures. |
+| `2` | Usage error, validation failure, or blocked plan. | Unknown command, missing required flag, bad CLI value, dispatch plan failure/worktree block, report allowlist rejection. |
+| `3` | Fail-closed verdict/backprop or pipeline escalation. | Invalid/stale/replayed/contradictory/`human` verdict; pipeline budget exhaustion, `verdict=human`, or protocol violation. Stop automation and inspect evidence. |
+| `4` | Checkpoint gate blocked worktree deletion. | `dg worktree remove` could not verify a checkpoint. Create/verify the checkpoint or restore first; do not bypass manually. |
+
+Important current caveat: the top-level dispatcher maps many `DgError::Fatal` cases to a fallback message plus exit `0` for commands other than `wrap`. Examples include `dg serve` bind conflicts, invalid `dg dispatch-mode --set` values, missing `hc` in some paths, and unwritable TODO-location state. Automation should validate expected output or state changes instead of relying only on exit status for those paths.
+
+## 9. Environment Variables
+
+### Database
+
+| Variable | Contract |
+| :--- | :--- |
+| `DGATE_DB_PATH` | Primary SQLite decision DB override. Explicit `--db` wins over all environment variables. |
+| `DECISION_ORCHESTRATOR_DB_PATH` | Legacy v1 DB-path alias. |
+| `GEMINI_TRICK_DB_PATH` | Older legacy v1 DB-path alias. |
+| `XDG_STATE_HOME` | When set, default DB location is `$XDG_STATE_HOME/dgate/decision.db`; otherwise `~/.local/state/dgate/decision.db`. |
+
+### Decision API
+
+| Variable | Contract |
+| :--- | :--- |
+| `DECISION_API` | `off` default, `shadow` for parallel evaluation, `on` for guarded cold-start prior application. Missing/blank key forces `off`. |
+| `GEMINI_DECISION_API_KEY` | API key sent only in the `x-goog-api-key` header. Never write it to the repository. |
+| `DECISION_API_BASE_URL` | Endpoint override; default `https://generativelanguage.googleapis.com`. |
+| `DECISION_API_MODEL` | Model override; default `gemini-decision-1`. |
+| `DECISION_API_TIMEOUT_MS` | Request timeout in ms; default `3000`, clamped to `50–30000`. |
+
+### Guard and role ownership
+
+| Variable | Contract |
+| :--- | :--- |
+| `HERDR_ROLE` | Role identity used by guard and lifecycle rules. |
+| `HERDR_READONLY` | `1` enables fail-closed readonly guard behavior. |
+| `HERDR_DELEGATE_MODE` | `hc` blocks built-in subagent delegation so workers are spawned through `hc`. |
+| `HERDR_MERGE_GATE` | `1` blocks merge/publish commands until a fresh advisor pass exists. |
+| `HERDR_DB_WRITE` | `1` allows PostToolUse telemetry writes; unset means collection stays inert. |
+| `HERDR_CONVERSATION` | Conversation ownership scope for wrap/verdict accounting. |
+| `HERDR_FORK_ID` | Fork ownership scope propagated to workers and verdict validation. |
+| `HERDR_ROSTER_PATH` | Roster path override after explicit `--roster`. |
+
+### Wrap, limits, and cost
+
+| Variable | Contract |
+| :--- | :--- |
+| `DGATE_MAX_WORKTREES` | Worktree cap override; default `5` unless repository limits say otherwise. |
+| `DGATE_MAX_SUBLEADS` | Sublead cap used by dispatch and sublead suggestions. |
+| `DGATE_STALL_MS` | Default wrap stall window in ms; default `300000`. |
+| `DGATE_STALL_ACTION` | Default stall action `kill` or `warn`; default `kill`. |
+| `DGATE_WRAP_RETRY` | Default transient failure retry count; default `1`, valid range `0–5`. |
+| `DGATE_WRAP_RETRY_CAUSES` | Optional retry-cause filter. |
+| `DGATE_USAGE_SOURCE` | Optional usage-source override. |
+| `DGATE_PRICING_FILE` | Pricing table path; default `~/.config/herdr-quad/pricing.json`. |
+| `DGATE_EXPLORE_WARN` | Set `0` to disable the non-blocking lead explore-delegation soft hint. |
+| `DGATE_EXPLORE_WARN_THRESHOLD` | Threshold for explore soft-hint triggering. |
+| `DGATE_EXPLORE_STREAK_DIR` | State directory for explore-hint streak tracking. |
+| `DGATE_FOOTPRINT_INCLUDE_LIBRARY` | Opt-in library-path inclusion for footprint scans. |
+
+### Serve and Cloudflare Access
+
+| Variable | Contract |
+| :--- | :--- |
+| `DGATE_CF_ACCESS_TEAM` | Cloudflare Access team/issuer; CLI flag wins. |
+| `DGATE_CF_ACCESS_AUD` | Allowed Cloudflare Access JWT audience; CLI flag wins. |
+| `DGATE_CF_ACCESS_EMAIL` | Allowed email claim; CLI flag wins. |
+| `DGATE_WAKE_STATE_FILE` | Auto-wake toggle persistence file. |
+
+### Binary, model, and tooling paths
+
+| Variable | Contract |
+| :--- | :--- |
+| `HC_BIN` | Overrides `hc` executable path for CLI integrations. |
+| `HC_TERMINAL_ID` | Terminal identity used by some `hc` integrations. |
+| `PI_CODING_AGENT_DIR` | `pi` session/usage root; default `~/.pi/agent-verify`. |
+| `DGATE_BIN_DIR` | Target directory for optional global wrappers; default `~/.local/bin`. |
+| `DG_COLLECT_BIN` | `dg` binary path used by optional pi collection integration. |
+| `DGATE_ORCHESTRATOR_ROOT` | Orchestrator repository root override. |
+| `DG_REPO` | Default repository for `dg todo-location`. |
+| `HERDR_BIN`, `HERDR_PI_BIN`, `PI_BIN`, `DEVIN_BIN`, `AGY_BIN`, `CLAUDE_BIN`, `CODEX_BIN` | Worker binary overrides used during roster/live synchronization. |
+| `HERDR_MODEL`, `HERDR_CODER_MODEL`, `HERDR_VERIFIER_MODEL`, `HERDR_EXPLORE_MODEL` | Model defaults for pipeline/backpropagation roles. |
+| `CODEX_HOME` | Codex usage-scan root. |
+| `XDG_CONFIG_HOME` | Base for `herdr-quad/roster.json` and `herdr-quad/secrets.env` when set. |
+
+## 10. Roster and Model Configuration
+
+Roster precedence, highest to lowest:
+
+```text
+--roster <path>  >  HERDR_ROSTER_PATH  >  <repo>/.herdr/roster.json  >  ~/.config/herdr-quad/roster.json  >  built-in quota-saver
+```
+
+`~/.config/herdr-quad/` is a historical v1 namespace retained for backwards compatibility. It does not mean the configuration belongs to a separate product.
+
+Recommended setup flow:
+
+1. Run `dg setup --check` or `dg setup --check --json` first.
+2. Run interactive `dg setup` in a terminal to generate a roster from detected CLIs.
+3. Use `dg setup --yes` only for safe automation; it preserves a valid existing roster.
+4. Use `dg setup --yes --force` only when intentionally replacing a valid existing roster.
+5. Use `dg setup --repo <dir>` only when you intentionally opt a repository into guard hooks and the managed contract block.
+
+Copy-paste-valid starter profile:
+
+```json
+{
+  "defaultProfile": "quota-saver",
+  "profiles": {
+    "quota-saver": {
+      "dailyTurnBudgets": { "agy": 0 },
+      "roles": {
+        "lead": { "cli": "pi", "thinking": "max" },
+        "explore": { "cli": "pi", "thinking": "medium", "readonly": true },
+        "coder": { "cli": "devin", "permissionMode": "auto" },
+        "verifier": { "cli": "pi", "thinking": "max", "readonly": true },
+        "advisor": { "cli": "pi", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
+      }
+    }
+  }
+}
+```
+
+Built-in profiles:
+
+- `quota-saver` (default): `lead`, `verifier`, and `advisor` use `pi`; `agy` is zero in both always-on and on-demand roles.
+- `agy-quad` (opt-in): `lead`, `verifier`, and `advisor` use `agy`; daily budget exhaustion demotes to `quota-saver`.
+
+Partial roster overrides inherit built-in defaults. `"cli": "custom"` can bind another local terminal CLI. Optional `pricing.relativeCost` enables cost-aware dynamic `θ_sharp` in the documented clamp range.
+
+## 11. Strict Dispatch Mode and Brief Format
+
+### Strict mode
+
+`dg dispatch-mode --set strict` enforces governed dispatch for `delegate_swarm` wraps. Use it when ad hoc worker spawning must be prevented and all orchestrated work should pass through `dg dispatch` gates. `dg dispatch-mode --set off` relaxes that enforcement.
+
+Because invalid `dispatch-mode` values can currently hit the generic fatal fallback and still exit `0`, verify the stored mode after changing it.
+
+### Worker brief format
+
+`dg dispatch --brief-file <path>` mechanically validates strict brief structure. A brief must include:
+
+- `## Standards`
+- `## Spec`
+- `## Merge Danger`
+- `door: one-way` or `door: two-way`
+- `blast_radius: ...`
+
+The brief body must remain within the dispatcher size limit of 64 KiB UTF-8, and the blast-radius summary must remain concise (500 characters or less). Use `docs/verifier-brief-template.md` as the canonical template.
+
+`door` meanings:
+
+- `one-way`: the work is not expected to require upstream reconciliation.
+- `two-way`: downstream changes may need review, merge coordination, or cross-track reconciliation.
+
+`--after <fork_id>` defers dispatch until predecessor forks close.
+
+## 12. Safety Invariants
+
+- Non-invasive adoption: Monitor-only and Router-only modules modify zero target-repository files.
+- Repo guard installation is explicit opt-in through `dg setup --repo <dir>`.
+- Readonly guard behavior is fail-closed: guard errors deny rather than allow.
+- Telemetry collection is fail-open: collection errors do not block worker execution.
+- `HERDR_DB_WRITE=1` is required before PostToolUse telemetry writes are allowed.
+- `pi` explore workers receive readonly tool pinning: `read,grep,find,ls` with edit/write excluded.
+- `--dry-run` orchestration uses isolated/in-memory behavior rather than the production DB.
+- Session names are validated against a constrained lowercase alphabet plus suffix rules to avoid collisions and injection.
+- `dg hook --guard` enforces worktree caps and configured write roots.
+- `dg worktree remove` is checkpoint-gated; exit `4` means deletion was physically blocked. There is no documented bypass flag.
+- `dg report` is read-only (`PRAGMA query_only`) and never mutates prompts, code, or the DB.
+- Verdict files are schema-validated and bound to `fork_id`/HEAD; stale, replayed, contradictory, or human-required verdicts park automation at exit `3`.
+- API keys are sent only through headers, child environments can be sanitized with `--sanitize-env`, and logs/verdicts/retros are redacted.
+- `dg serve` binds to loopback only. Do not expose it publicly without a reverse proxy and Cloudflare Access or an equivalent strong authentication boundary.
+- Never commit secrets, tokens, personal absolute paths, private network addresses, or email addresses to the repository or documentation.
+
+## 13. Troubleshooting Quick Fixes
+
+| Symptom | Likely cause | Quick fix |
+| :--- | :--- | :--- |
+| `target/release/dgate-tui` or `target/release/dgate-gui` missing after build | Built default members only | Run `cargo build --release --workspace`. |
+| Global `dg` wrapper stops working after `git pull` or `cargo clean` | Wrappers are path-bound to the clone and execute target binaries | Re-run `npm run build`; after moving the clone, re-run `npm run install:global`. |
+| `dg` with no command exits `2` | No subcommand supplied | Run `dg --help` or supply one of the 30 subcommands. |
+| `--json=true` still prints human output | Boolean parser accepts only literal `1` as a true value | Use `--json` or `--json=1`. |
+| `--no-hc`, `--skip-explore`, or `--with-explore` behaves oddly | These three flags are currently missing from the boolean-flag registry | Prefer explicit `--no-hc=1`, `--skip-explore=1`, or `--with-explore=1` until fixed. |
+| `dg serve` appears successful but the port is unavailable | Current fatal-fallback caveat can return exit `0` on bind failure | Check the printed error and verify the listener separately; choose another `--port`. |
+| `dg dispatch-mode --set bogus` appears accepted | Same fatal-fallback caveat | Re-read the mode and set exactly `off` or `strict`. |
+| `dg dispatch` exits `2` | Plan validation failed or worktree gate blocked dispatch | Inspect the plan error, brief format, worktree cap, and `--after` dependency. |
+| `dg dispatch --dry-run` cannot spawn workers | Dry-run is intentionally non-spawning | Use dry-run only as a rehearsal; live spawn requires `hc` and rostered CLIs. |
+| `dg send` exits `1` | Message delivery was not confirmed after retries | Check `hc` availability, terminal address, and increase `--attempts` only if the terminal is alive. |
+| `dg reap` fails | `hc` missing, terminal removal failed, or owner/role input invalid | Install/select `hc` through `HC_BIN`, use `--dry-run` first, and verify owner scoping. |
+| `dg pipeline run` exits `3` | Budget exhausted, `verdict=human`, or protocol violation | Inspect `.herdr/pipelines/<run_id>.json` and the verdict evidence before retrying. |
+| `dg backprop` exits `3` | Verdict invalid, stale, replayed, contradictory, or requires human judgment | Regenerate a schema-valid verdict bound to the correct fork and HEAD; do not force automation past it. |
+| `dg worktree remove` exits `4` | Checkpoint verification did not pass | Run `dg checkpoint create`/`verify` for the worktree, inspect mismatch, or restore before removal. |
+| TUI exits `2` in a pipe or CI log | Interactive mode requires a TTY | Use `dgate-tui --demo --snapshot` or run inside a real terminal. |
+| GUI worker stop does nothing | GUI hardcodes `hc` and does not honor `HC_BIN` | Put `hc` on `PATH`; confirm control permission and the two-step stop prompt. |
+| Decision API never activates | Missing or blank `GEMINI_DECISION_API_KEY` forces `off` | Export the key in the environment; do not write it to files. |
+| Database appears in an unexpected place | `XDG_STATE_HOME`, `DGATE_DB_PATH`, or legacy aliases are set | Use explicit `--db` for the highest-precedence local override and inspect `dg setup --check --json`. |
+| Cloudflare Access requests fail | Team/audience/email mismatch or missing reverse-proxy headers | Verify `DGATE_CF_ACCESS_*` or corresponding CLI flags, JWT issuer/audience/expiry, and keep loopback-only direct access. |
+| Wrappers or hooks cannot find a coding CLI | CLI absent or binary override wrong | Run `dg setup --check --json`; set the appropriate `*_BIN` override or update `roster.json`. |
+
+## 14. Documentation Map
+
+Primary human entry points:
+
+- `README.md` — English overview and quick start.
+- `README.ko.md` — Korean overview with strict H2 parity.
+- `docs/README.md` — Diátaxis documentation hub.
+- `llms.txt` — concise LLM-oriented index.
+
+Canonical manuals:
+
+- `docs/tutorials/getting-started.md`
+- `docs/tutorials/zero-hc-solo-onboarding.md`
+- `docs/tutorials/first-parallel-run.md`
+- `docs/how-to/tui-and-gui-monitoring.md`
+- `docs/how-to/web-dashboard-and-remote.md`
+- `docs/how-to/roster-and-models.md`
+- `docs/how-to/pipeline-and-merge-train.md`
+- `docs/how-to/security-and-guard-hooks.md`
+- `docs/how-to/companion-skills-integration.md`
+- `docs/reference/cli-reference.md`
+- `docs/reference/environment-variables.md`
+- `docs/reference/exit-codes.md`
+- `docs/reference/configuration-schemas.md`
+- `docs/reference/troubleshooting.md`
+- `docs/explanation/architecture-and-mental-model.md`
+
+Existing supporting documents:
+
+- `docs/WORKFLOW.md`
+- `docs/autonomous-run-contract.md`
+- `docs/decision-gate-references.md`
+- `docs/harness-evolution-references.md`
+- `docs/loopforge-analysis.md`
+- `docs/loopforge-arch-hydrogen.md`
+- `docs/loopforge-references.md`
+- `docs/sublead-design.md`
+- `docs/sublead-pipeline-design.md`
+- `docs/v2-ssot-migration.md`
+- `docs/verifier-brief-template.md`
+- `docs/limits.sample.json`
+- `docs/pricing.sample.json`
+
+Agent-facing operational files:
+
+- `skills/dgate/SKILL.md`
+- `skills/dgate/AGENTS-BLOCK.md`
+- `.herdr/roles/lead.md`
+- `.herdr/roles/verifier.md`
+- `.herdr/roles/carbon.md`
+- `.herdr/roles/explore.md`
+- `.herdr/roster.example.json`
+
+## 15. Glossary
+
+| Term | Meaning |
+| :--- | :--- |
+| `herdr-quad` | Historical v1 config namespace retained for backwards-compatible roster/pricing/secrets paths. |
+| Argon / Carbon / Neon | Legacy codenames approximately corresponding to Lead / Advisor / Verifier. |
+| `fork` | Durable orchestration/routing unit in SQLite. |
+| `sharp` | Low-risk direct readonly-worker route with 0 Lead LLM turns. |
+| `split` | Lead-owned escalation route. |
+| `backprop` | Fail-closed application of verifier outcome to source fork state. |
+| EWMA Beta | Exponentially weighted Beta posterior over local route/tool-class outcomes. |
+| SSOT | Single source of truth. |
+| `door` | Brief merge-direction contract: `one-way` or `two-way`. |
+| `strict` | Dispatch mode enforcing governed `dg dispatch` for swarm delegation. |
+| checkpoint gate | Physical deletion guard for worktrees, surfaced as exit `4`. |

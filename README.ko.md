@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/dependencies-0_npm-2ea043?style=flat-square" alt="npm 의존성 0개">
   <a href="#rust-v2-워크스페이스--선택적-gpui-관제앱"><img src="https://img.shields.io/badge/Rust_v2_+_GPUI-~3.7ms_startup-dea584?style=flat-square" alt="Rust v2 ~3.7ms 기동"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0078d4?style=flat-square" alt="macOS Linux Windows">
-  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-528_Rust_%2B_10_installer-2ea043?style=flat-square" alt="538건 테스트"></a>
+  <a href="#테스트-검증"><img src="https://img.shields.io/badge/tests-576_total-2ea043?style=flat-square" alt="576건 테스트"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.6-339933?style=flat-square" alt="Node 22.6+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License"></a>
 </p>
@@ -95,7 +95,7 @@ dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보�
 dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 리드 유휴(TODO≥1, 60s) 또는 리드 단독 작업(TODO≥2, 180s) 상태 자동 깨우기
 dg explore "인증 미들웨어와 관련 테스트 구조 조사"  # 저비용 읽기전용 explore 워커 1줄 위임 (--bg로 병렬 hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
-  --cf-access-team my-team --cf-access-aud <aud> --cf-access-email me@example.com  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
+  --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
 dg todo-location docs/roadmap.md --repo <dir>    # 프로젝트 TODO 위치 등록 → 웹 할 일 패널 연동
 npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가속 데스크톱 관제앱
@@ -103,11 +103,12 @@ npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가�
 
 | 단축키 | 동작 |
 | :--- | :--- |
-| `Tab` / `Shift+Tab` | 패널 포커스 전환 |
-| `←` / `→` | 워커 카드 선택 이동 (`+N개 더` 오버플로 가로 팬) |
-| `Enter` | 선택 워커 상세 모달 |
-| `a` | 전체 / 현재 레포 스코프 토글 |
-| `r` · `?` · `q` | 즉시 새로고침 · 도움말 · 종료 |
+| `q` / `Q` / `ㅂ` / `Ctrl+C` | 종료 |
+| `a` / `A` | 전체 레포 / 현재 레포 스코프 토글 |
+| `r` / `R` | 즉시 새로고침 |
+| `←` / `→` | 선택 워커 카드 좌우 이동 (가로 오버플로 팬) |
+| `Tab` / `Shift+Tab` | 포커스 / 뷰 탭 앞뒤 순환 |
+| `1`–`4` | 컴팩트 뷰 탭 1–4 직접 이동 |
 
 </details>
 
@@ -143,21 +144,39 @@ npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가�
 
 ## 30초 Quick Start
 
+Node.js는 **선택 사항**입니다. 실제 제품은 Rust 워크스페이스이며, 실행 방식에 맞는 경로를 고르면 됩니다.
+
+### 경로 A: 순수 Rust (Node.js 0개)
+
+```bash
+git clone https://github.com/insightflo/dgate.git && cd dgate
+cargo build --release --workspace       # dg · dgate · dgate-tui · dgate-gui 빌드
+./target/release/dg setup --check       # 읽기전용 환경 진단
+./target/release/dg serve --port 4747   # 웹 대시보드 — 또는 ./target/release/dgate-tui 실행
+```
+
+`cargo build --release`만 실행하면 기본 워크스페이스 멤버(`dgate-core` + `dg`/`dgate` CLI)만 빌드됩니다. TUI·GUI 바이너리까지 필요하면 `--workspace`를 붙여야 합니다.
+
+### 경로 B: 전역 래퍼 (Node.js >= 22.6)
+
 ```bash
 git clone https://github.com/insightflo/dgate.git && cd dgate
 npm run build            # cargo build --release --workspace
-npm run install:global   # ~/.local/bin에 dg · dgate · dgate-tui · dgate-gui 전역 설치
-npm run setup:check      # Rust · 코딩 CLI · hc(herdr) · roster 읽기전용 진단
+npm run install:global   # ~/.local/bin에 dg · dgate · dgate-tui · dgate-gui 래퍼 설치
+dg setup --check         # Rust · 코딩 CLI · hc(herdr) · roster 읽기전용 진단
 dg serve --port 4747     # localhost SSE 웹 대시보드 시작 — 또는 dgate-tui / dgate-gui
 ```
 
+> [!WARNING]
+> `~/.local/bin/*` 래퍼는 **이 클론 경로에 묶여 있습니다**. 바이너리를 복사하는 것이 아니라 저장소 안의 `target/release` 또는 `target/debug`를 실행합니다. `git pull` 또는 `cargo clean` 뒤에는 `npm run build`를 다시 실행하고, 저장소를 이동하면 `npm run install:global`도 다시 실행하세요.
+
 > [!TIP]
-> **무침습 3모듈 독립 도입**: 전면 도입 없이 필요한 모듈만 골라 쓸 수 있습니다:
-> 1. **모니터 단독** (`dgate-tui` · `dg serve` · `dgate-gui`, 레포 파일 수정 0건, `hc` 없이 OS `ps`+SQLite 관측 가능)
-> 2. **라우터 단독** (`dg route` · `dg suggest-session`, 로컬 SQLite 통계, `hc` 불필요)
-> 3. **풀 오케스트레이터** (`dg dispatch` · `dg pipeline` · `dg merge-train` — `hc` + 코딩 CLI 필요).
+> **무침습 3모듈 독립 도입**: 필요한 모듈만 골라 쓸 수 있습니다. 모듈 1–2는 대상 저장소 파일을 **0개** 수정합니다:
+> 1. **모니터 단독** (`dgate-tui` · `dg serve` · `dgate-gui`) — 레포 파일 수정 0건, `hc` 없이도 OS `ps` + SQLite 관측 가능.
+> 2. **라우터 단독** (`dg route` · `dg stats` · `dg suggest-session`) — 순수 로컬 SQLite 텔레메트리, `hc` 불필요.
+> 3. **풀 오케스트레이터** (`dg dispatch` · `dg pipeline` · `dg merge-train`) — `hc` + 1종 이상의 코딩 CLI 필요.
 >
-> 레포 훅/계약 블록은 명시 동의 opt-in이며, 대화형 로스터 구성은 `npm run setup`(0토큰 위저드)으로 끝납니다.
+> 레포 가드 설치는 명시적 opt-in입니다. `dg setup --repo <dir>`를 실행해야만 `.agents/hooks.json`과 `AGENTS.md` 관리 계약 블록(및 로컬 git exclude 메타데이터)을 설치·갱신합니다. Monitor-only 또는 Router-only 사용에는 절대 필요하지 않습니다.
 
 <details>
 <summary><b>단독 3줄 리허설 (<code>hc</code>·외부 CLI·API 키 없이 바로 실행)</b></summary>
@@ -215,37 +234,40 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **디스패처 게이트** — `--brief-file <path>`는 `## Standards` · `## Spec` · `## Merge Danger`, `door: one-way|two-way`, `blast_radius`(≤500자, ≤64KB UTF-8)를 입구에서 기계 검증하며(템플릿: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)), `--after <fork_id>`는 선행 fork가 닫힐 때까지 발행을 보류합니다.
 
 <details>
-<summary><b><code>dg</code> 서브커맨드 29종 전체 참조</b></summary>
+<summary><b><code>dg</code> 서브커맨드 전체 참조 (30개 명령)</b></summary>
 
 | 명령 | 용도 |
 | :--- | :--- |
-| `route` | 태스크 종류별 `sharp`/`split` 판정(LLM 0턴). `--roster`/`--profile` 지정 시 비용 인식 동적 `θ_sharp` 적용 |
-| `gate` | 게이트 진입 사후확률·강제 조건 평가 (동적 `θ_sharp` 연동) |
-| `dispatch` | fork 발급(`dispatch:true`) + 워커 커맨드 생성 (`--brief-file`, `--after`, 워크트리 상한 체크) |
-| `dispatch-mode` | `--set off\|strict` — strict 모드에서 `delegate_swarm` wrap은 dispatch 발급 `--fork`만 허용 |
-| `explore` | 로스터의 저비용 읽기전용 `explore` 워커 1줄 위임 (`HERDR_READONLY=1` + `dg wrap --role explore`, `--bg`는 `hc run --bg` 병렬 기동) |
-| `wrap` | 워커 래핑 — 워치독(`--stall-ms`, `--stall-action kill\|warn`), 산출물 계약, 토큰·비용 수집, 자동 재시도, 원자 SSOT 커밋 |
-| `pipeline` | `init\|step\|status\|run [--dry-run] [--with-explore\|--skip-explore]` — 0토큰 결정적 sublead 상태머신 |
-| `merge-train` | 직렬 머지 트레인 — CI 재실행 확인 및 sublead 머지 차단 가드 |
-| `serve` | localhost SSE 웹 대시보드 (`--port 4747`, `--repo`, `--scope-tabs`, `--public-origin`, `--cf-access-team/aud/email`, `--auto-wake`) |
-| `footprint` | `scan\|show` — 파일시스템 디스크·새 파일·DB·워커 범위 밖 변경 감사 |
-| `todo-location` | `<repo>/.herdr/todo-path` 등록/조회/해제 → 웹 할 일 패널 즉시 연동 |
-| `suggest-sublead` | 3축 신호 기반 sublead 분리·병렬 배치 추천 (LLM 0호출) |
-| `suggest-session` | 하이브리드 세션 수명 정책(`ephemeral` vs `warm_reuse` + 리셋 판정, LLM 0호출) |
-| `backprop` | 검증 `[FAIL]` 또는 `--verdict-file` 구조화 판정을 원본 fork에 역전파 (fail-closed) |
-| `attempt` | fork `generation`·`attempt` 펜스 조회·증가 (`--bump-gen`, DDL v2) |
-| `retro` | fork 실패 회고 리덕션 마크다운 생성(다음 워커 브리프용) |
-| `checkpoint` | `create\|verify\|restore` — git 바이너리 패치 + untracked 스냅숏 SHA-256 manifest 검증 |
-| `worktree` | `worktree remove` — 체크포인트 검증 통과 전 삭제 물리 차단 (`exit 4`, 우회 불가) |
-| `reconcile` | hc 종료 터미널 ↔ 열린 fork 대조, exit 코드로 닫기 |
-| `settle-orphans` | reconcile 뒤 TTL 만료 fork 일괄 정산 (`--no-hc` 선택) |
-| `close` / `touch` / `record` | fork 종료(`ok\|fail\|rerouted`), TTL 하트비트, 수동 EWMA 표본 기록 |
-| `stats` | 비용·실행/대기 시간 통계 (`--cost`, `--timing`, `--days`) — 완전 읽기전용, 병렬 구간 중복 제거 |
-| `report` | 읽기전용 규칙 후보 리포트 (`--days`, `--out` — 프롬프트·코드·DB 자동 변조 영구 금지) |
-| `compact` | 결정 DB 압축·통계 정리 |
-| `hook` | `--guard` (fail-closed 읽기전용·자원 가드) · `--collect` (fail-open PostToolUse 텔레메트리) |
-| `setup` | `--check` · `--json` · `--repo <dir>` — 설치·훅·로스터 상태 점검 |
-| `send` / `reap` | 전달 확인·재전송 `hc send` (`send`) · 종료 유휴 터미널 자동 정리 (`reap --minutes 30`) |
+| `route` | LLM 0턴으로 `sharp`/`split` 라우팅 판정. `--roster`/`--profile` 지정 시 비용 인식 동적 `θ_sharp` 적용 |
+| `gate` | route/tool-class 한 쌍의 진입 사후확률·하드 가드·강제 split 에스컬레이션 평가 |
+| `close` | fork를 `ok` · `fail` · `rerouted` 상태로 종료 |
+| `touch` | fork 하트비트 TTL 갱신 |
+| `record` | 수동 EWMA 텔레메트리 표본 1건 기록(토큰·비용 메타데이터 선택) |
+| `backprop` | 검증 `[FAIL]` 또는 `--verdict-file` 구조화 판정을 원본 fork에 fail-closed로 역전파 |
+| `attempt` | fork `generation`/`attempt` 펜스 조회·증가 (`--bump-gen`) |
+| `retro` | 다음 워커 브리프용 리덕션 실패 회고 생성 |
+| `reconcile` | 종료된 `hc` 터미널과 열린 fork를 exit 코드로 대조·정산 |
+| `settle-orphans` | reconcile 후 TTL 만료 고아 fork 정산 (`--no-hc` 선택) |
+| `todo-location` | `<repo>/.herdr/todo-path` 등록·조회·해제 — 웹 TODO 패널 연동 |
+| `wrap` | 워커 명령을 스톨 워치독·산출물 계약·토큰/비용 수집·재시도·원자 SSOT 커밋으로 래핑 |
+| `compact` | SQLite 결정 DB와 오래된 이벤트·통계 압축 |
+| `stats` | 비용 및 중복 제거된 실행/대기 시간 읽기전용 통계 (`--cost`, `--timing`, `--days`) |
+| `checkpoint` | git 네이티브 워크트리 스냅숏 `create`/`verify`/`restore` + SHA-256 manifest |
+| `worktree` | `worktree remove` — 체크포인트 검증 전 삭제 물리 차단 (`exit 4`) |
+| `report` | 읽기전용 규칙 후보 리포트 생성 — 프롬프트·코드·DB 자동 변경 없음 |
+| `hook` | `--guard` fail-closed 읽기전용/자원 가드 · `--collect` fail-open 텔레메트리 훅 |
+| `setup` | 환경 점검, 대화형 roster 생성, opt-in 레포 훅/계약 설치 (`--check`, `--json`, `--yes`, `--force`, `--repo`) |
+| `dispatch` | `--brief-file` · `--after` · roster · 워크트리 상한 게이트를 거쳐 dispatch fork와 워커 명령 발급 |
+| `dispatch-mode` | `delegate_swarm` wrap의 `off`/`strict` dispatch 강제 모드 조회·설정 |
+| `explore` | 저비용 읽기전용 `explore` 슬롯에 조사 위임 (`--bg`는 `hc run --bg` 사용) |
+| `send` | 전달 확인·재시도가 있는 `hc` 메시지 전송 (`--attempts`), 미확인 시 nonzero 종료 |
+| `reap` | 종료된 유휴 `hc` 터미널 정리 (`--minutes`, `--role`, `--owner`, `--dry-run`) |
+| `suggest-sublead` | LLM 0호출로 병렬 worktree 분할과 sublead 수 추천 |
+| `suggest-session` | LLM 0호출로 ephemeral vs warm-reuse 세션 수명 정책 판정 |
+| `pipeline` | 결정적 0토큰 sublead 상태머신 `init`/`step`/`status`/`run` |
+| `merge-train` | CI 재확인과 sublead 머지 차단을 적용한 직렬 PR 머지 트레인 |
+| `footprint` | 파일시스템 증가·DB 누적·워커 범위 밖 쓰기 `scan`/`show` |
+| `serve` | localhost SSE 웹 대시보드 — 선택적 Cloudflare Access·auto-wake 제어 |
 
 </details>
 
@@ -259,19 +281,26 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 --roster <path>  >  HERDR_ROSTER_PATH  >  <repo>/.herdr/roster.json  >  ~/.config/herdr-quad/roster.json  >  내장 기본값 (quota-saver)
 ```
 
-[`.herdr/roster.example.json`](.herdr/roster.example.json)을 `~/.config/herdr-quad/roster.json`으로 복사해 편집합니다:
+무작정 손으로 복사하기보다 **`dg setup`**부터 시작하세요. 터미널에서 실행하면 설치된 CLI를 자동 감지하는 대화형 위저드가 맞춤 `roster.json`을 만들 수 있습니다. `dg setup --check`와 비TTY 실행은 읽기전용입니다. 안전 자동화 모드는 명시적으로 구분됩니다:
 
-```jsonc
+- `dg setup --yes`는 권장 안전 경로를 자동 수락하지만 **유효한 기존 `roster.json`은 보존**합니다.
+- `dg setup --yes --force`는 유효한 기존 roster까지 감지된 추천값으로 의도적으로 덮어씁니다.
+- 전역 설정 디렉터리가 `~/.config/herdr-quad/`인 이유는 v1 설정 네임스페이스를 하위호환으로 유지하기 때문입니다. `dgate` v2도 같은 경로를 읽으며, 별도 제품 DB라는 뜻은 아닙니다.
+
+아래 시작 프로필은 [`.herdr/roster.example.json`](.herdr/roster.example.json)의 실제 스키마를 따르는 복사·붙여넣기 가능한 JSON입니다. 자리표시자 대신 CLI 기본 모델을 쓰는 슬롯은 `model` 필드를 생략했습니다:
+
+```json
 {
   "defaultProfile": "quota-saver",
   "profiles": {
     "quota-saver": {
+      "dailyTurnBudgets": { "agy": 0 },
       "roles": {
-        "lead":     { "cli": "pi", "model": "<lead-model>", "thinking": "max" },
-        "explore":  { "cli": "pi", "model": "<cheap-model>", "thinking": "medium", "readonly": true },
-        "coder":    { "cli": "custom", "bin": "aider", "extraArgs": ["--no-auto-commits"] },
-        "verifier": { "cli": "pi", "model": "<verifier-model>", "thinking": "max", "readonly": true },
-        "advisor":  { "cli": "pi", "model": "<advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
+        "lead": { "cli": "pi", "thinking": "max" },
+        "explore": { "cli": "pi", "thinking": "medium", "readonly": true },
+        "coder": { "cli": "devin", "permissionMode": "auto" },
+        "verifier": { "cli": "pi", "thinking": "max", "readonly": true },
+        "advisor": { "cli": "pi", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi" }
       }
     }
   }
@@ -287,21 +316,70 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - `pricing.relativeCost`(선택) 지정 시 상수 `0.70` 대신 비용 인식 동적 `θ_sharp = clamp((C_eff(explore)+C_switch)/(C_eff(lead)+C_switch), 0.70, 0.90)`을 산출합니다.
 
 <details>
-<summary><b>환경변수 전체 참조 (11종)</b></summary>
+<summary><b>환경변수 전체 참조 (분류별)</b></summary>
+
+변수별 상세 매뉴얼은 [docs/reference/environment-variables.md](docs/reference/environment-variables.md)에 있습니다.
+
+### 데이터베이스
 
 | 변수 | 용도 |
 | :--- | :--- |
-| `DGATE_DB_PATH` | SQLite 결정 DB 경로 (기본 `~/.local/state/dgate/decision.db`, 레거시 별칭 지원) |
-| `HERDR_ROSTER_PATH` | `roster.json` 경로 오버라이드 |
-| `PI_BIN` / `HERDR_PI_BIN` | `pi` 실행 파일 경로 오버라이드 |
-| `AGY_BIN` / `DEVIN_BIN` / `HC_BIN` / `CLAUDE_BIN` / `CODEX_BIN` | 각 CLI 실행 파일 경로 오버라이드 |
-| `HERDR_AGY_TURN_BUDGET` | `agy` 일일 턴 예산 (기본 `20` — 초과 시 프로필 자동 강등) |
-| `DECISION_API` | `off`(기본, 네트워크 0) · `shadow`(병행 평가·로컬 불변) · `on`(콜드스타트 `basis:prior`만 적용) |
-| `GEMINI_DECISION_API_KEY` | Decision API 키 — `x-goog-api-key` 헤더 전용(URL `?key=` 미사용). 부재 시 `off` 강등 |
+| `DGATE_DB_PATH` | 기본 SQLite 결정 DB 경로 오버라이드 (기본 `~/.local/state/dgate/decision.db`; 명시 `--db`가 모든 env보다 우선) |
+| `DECISION_ORCHESTRATOR_DB_PATH` | v1 하위호환용 레거시 DB 경로 별칭 |
+| `GEMINI_TRICK_DB_PATH` | 더 오래된 v1 하위호환용 레거시 DB 경로 별칭 |
+
+### Decision API
+
+| 변수 | 용도 |
+| :--- | :--- |
+| `DECISION_API` | `off`(기본, 네트워크 0) · `shadow`(병행 평가만) · `on`(하드 가드 뒤 콜드스타트 `basis:prior` 적용) |
+| `GEMINI_DECISION_API_KEY` | Decision API 키 — `x-goog-api-key` 헤더로만 전송. 없거나 공백이면 `DECISION_API=off` 강등 |
 | `DECISION_API_BASE_URL` | 엔드포인트 오버라이드 (기본 `https://generativelanguage.googleapis.com`) |
 | `DECISION_API_MODEL` | 모델 오버라이드 (기본 `gemini-decision-1`) |
 | `DECISION_API_TIMEOUT_MS` | 요청 타임아웃 ms (기본 `3000`, `50–30000` 클램프) |
-| `DGATE_MAX_WORKTREES` | 워크트리 개수 상한 오버라이드 (기본 `5`, 저장소별 `.herdr/limits.json` 지원) |
+
+### 가드·역할
+
+| 변수 | 용도 |
+| :--- | :--- |
+| `HERDR_ROLE` | 가드·수명주기 규칙이 사용하는 역할 식별자 (`lead`, `sublead`, `verifier` 등) |
+| `HERDR_READONLY` | `1`이면 fail-closed 읽기전용 가드 활성화 |
+| `HERDR_DELEGATE_MODE` | `hc`이면 내장 서브에이전트 위임 도구를 막고 워커 생성을 `hc`로 단일화 |
+| `HERDR_MERGE_GATE` | `1`이면 최근 advisor pass가 없는 머지·발행 명령 차단 |
+| `HERDR_DB_WRITE` | `1`이면 PostToolUse 텔레메트리 기록 허용. 미설정이면 수집은 비활성 |
+| `HERDR_CONVERSATION` | wrap/verdict 계산의 대화 소유 범위 |
+| `HERDR_FORK_ID` | 워커와 verdict 검증에 전달되는 fork 소유 범위 |
+| `HERDR_ROSTER_PATH` | 명시 `--roster` 다음 우선순위의 roster 경로 오버라이드 |
+
+### Wrap·상한
+
+| 변수 | 용도 |
+| :--- | :--- |
+| `DGATE_MAX_WORKTREES` | 워크트리 상한 오버라이드 (기본 `5`, 또는 저장소별 `.herdr/limits.json`) |
+| `DGATE_MAX_SUBLEADS` | dispatch와 `suggest-sublead`가 사용하는 sublead 상한 |
+| `DGATE_STALL_MS` | wrap 기본 스톨 감시 창 ms (기본 `300000`) |
+| `DGATE_STALL_ACTION` | 기본 스톨 동작 `kill` 또는 `warn` (기본 `kill`) |
+| `DGATE_WRAP_RETRY` | 일시 실패 기본 재시도 횟수 (기본 `1`, 범위 `0–5`) |
+| `DGATE_PRICING_FILE` | 단가표 경로 (기본 `~/.config/herdr-quad/pricing.json`) |
+| `DGATE_EXPLORE_WARN` | `0`이면 리드의 explore 위임 soft hint 비활성화 |
+
+### Serve·Cloudflare Access
+
+| 변수 | 용도 |
+| :--- | :--- |
+| `DGATE_CF_ACCESS_TEAM` | `dg serve` Cloudflare Access team/issuer 설정 — CLI 플래그 우선 |
+| `DGATE_CF_ACCESS_AUD` | 허용 Cloudflare Access JWT audience — CLI 플래그 우선 |
+| `DGATE_CF_ACCESS_EMAIL` | 허용 email claim — CLI 플래그 우선 |
+| `DGATE_WAKE_STATE_FILE` | `dg serve` auto-wake 토글 영속화 파일 |
+
+### 바이너리·도구
+
+| 변수 | 용도 |
+| :--- | :--- |
+| `HC_BIN` | CLI 통합이 사용하는 `hc` 실행 파일 경로 오버라이드 |
+| `PI_CODING_AGENT_DIR` | 격리 검증 워커의 `pi` 세션/usage 루트 (기본 `~/.pi/agent-verify`) |
+| `DGATE_BIN_DIR` | `scripts/install-global.ts` 설치 대상 디렉터리 (기본 `~/.local/bin`) |
+| `DG_COLLECT_BIN` | 선택적 pi `dg-collect` 확장이 사용하는 `dg` 바이너리 경로 |
 
 > [!CAUTION]
 > **API 키는 절대 이 저장소에 커밋하지 않습니다.** 키 주입은 환경변수로만 수행하며 `.env*` 파일은 `.gitignore`로 차단돼 있습니다.
@@ -341,17 +419,36 @@ dgate의 **유일한 구현체**입니다(Node v1 제거 완료, [docs/v2-ssot-m
 default-members = ["crates/dgate-core", "crates/dgate-cli"]
 ```
 
-- `cargo build --release` → 네이티브 `target/release/dg` · `target/release/dgate` 생성(**~3.7ms 기동**, macOS · Linux · Windows).
-- **선택적 GPUI 데스크톱 관제앱 (`crates/dgate-gui`)**: [gpui 0.2.2](https://www.gpui.rs/) 기반 GPU 가속 네이티브 앱(macOS · Windows) — 저장소별 탭, 패널 드래그 리사이즈, 5-역할 라이브 텔레메트리, Sublead 클러스터, Decision Gate 바, 2단계 명시 확인 워커 정지 (`npm run gui:build` / `npm run dgate-gui`).
+- `cargo build --release`는 기본 멤버(`target/release/dg` · `target/release/dgate`)만 빌드합니다.
+- `cargo build --release --workspace`는 CLI에 `dgate-tui`와 선택적 `dgate-gui`까지 함께 빌드합니다. `npm run build`도 정확히 이 명령을 실행합니다.
+- **선택적 GPUI 데스크톱 관제앱 (`crates/dgate-gui`)**: [gpui 0.2.2](https://www.gpui.rs/) 기반 GPU 가속 네이티브 앱 — 저장소별 탭, 패널 드래그 리사이즈, 5-역할 라이브 텔레메트리, Sublead 클러스터, Decision Gate 바, 2단계 명시 확인 워커 정지 (`npm run gui:build` 또는 `npm run dgate-gui`).
+- **CI 플랫폼 커버리지:** macOS CI는 `dgate-gui`를 포함한 전체 워크스페이스를 빌드·테스트하고, Linux·Windows CI는 `dgate-core` · `dgate-cli` · `dgate-tui`를 검증합니다. macOS 전체 워크스페이스 경로 밖의 GUI 동작은 로컬 검증 전까지 플랫폼 의존적이라고 간주하세요.
 
 ### 테스트 검증
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`core` · `cli` · `e2e` · `tui` · `gui`) | **542건** | `cargo test --workspace` |
-| **전역 설치 스크립트** (래퍼 생성 · 멱등 · win32 계약) | **10건** | `node --test tests/install-global.test.ts` |
+| **Rust 워크스페이스** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46) | **556건** | `cargo test --workspace` |
+| **Node 스위트** (`tests/install-global.test.ts` 10 · `tests/onboarding-docs.test.ts` 10) | **20건** | `node --test tests/*.test.ts` |
+| **전체** | **576건** | `npm test` |
 
-`npm test`로 **552건** 전수를 한 번에 실행합니다.
+---
+
+## 문서·매뉴얼 허브
+
+먼저 [문서 허브](docs/README.md)를 열고, 역할에 맞는 가장 짧은 매뉴얼을 고르세요:
+
+| 독자 / 목표 | 시작 문서 | 다음 문서 |
+| :--- | :--- | :--- |
+| 처음 사용자 | [Getting Started](docs/tutorials/getting-started.md) | [TUI & GUI Monitoring](docs/how-to/tui-and-gui-monitoring.md) |
+| `hc` 없는 solo 개발자 | [Zero-hc Solo Onboarding](docs/tutorials/zero-hc-solo-onboarding.md) | [Troubleshooting](docs/reference/troubleshooting.md) |
+| 멀티 CLI 팀 리드 | [First Parallel Run](docs/tutorials/first-parallel-run.md) | [Pipeline & Merge Train](docs/how-to/pipeline-and-merge-train.md) |
+| 원격/웹 운영자 | [Web Dashboard & Remote Access](docs/how-to/web-dashboard-and-remote.md) | [Security & Guard Hooks](docs/how-to/security-and-guard-hooks.md) |
+| AI 에이전트 통합자 | [`llms.txt`](llms.txt) | [`llms-full.txt`](llms-full.txt), [CLI Reference](docs/reference/cli-reference.md), [Environment Variables](docs/reference/environment-variables.md), [Exit Codes](docs/reference/exit-codes.md) |
+| 아키텍처 독자 | [Architecture & Mental Model](docs/explanation/architecture-and-mental-model.md) | [Configuration Schemas](docs/reference/configuration-schemas.md) |
+
+> [!TIP]
+> **도움이 필요하면** [문서 허브](docs/README.md)에 30초 경로 선택표, “`hc` 없이 무엇이 되나?” 매트릭스, 전체 사이트맵, 첫날 검증 체크리스트가 있습니다. 실패 시에는 [Troubleshooting](docs/reference/troubleshooting.md)으로 바로 이동하고, 정확한 CLI 문법은 [CLI Reference](docs/reference/cli-reference.md)를 확인하세요. LLM에 저장소 맥락을 줄 때는 짧은 [`llms.txt`](llms.txt) 또는 전체 매뉴얼 [`llms-full.txt`](llms-full.txt)를 사용하면 됩니다.
 
 ---
 
