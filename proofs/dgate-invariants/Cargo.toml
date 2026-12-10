@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "dgate_invariants"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Zero-dependency scalar invariant kernels extracted from dgate-core for Google Anneal Lean 4 formal verification"
+
+[dependencies]

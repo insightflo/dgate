@@ -1,5 +1,6 @@
 .DS_Store
 /target/
+proofs/*/target/
 node_modules/
 dist/
 *.log
