@@ -1,5 +1,9 @@
 # LoopForge 참조 — `Tencent/LoopForge` × dgate (2026-12-01 정리)
 
+> [Docs Hub](./README.md)
+>
+> **Status: Reference — Current**
+
 dgate(전신 `decision-orchestrator`)의 실행 가드레일·체크포인트·텔레메트리 설계는 **Tencent/LoopForge**(Go, `internal/engine/*`, `internal/procwatch`)를 원문 교차 검증해 흡수했다. 원 분석서 두 편을 전신 저장소에서 옮겨 왔다(경로만 치환).
 
 | 문서 | 내용 |

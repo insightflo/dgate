@@ -1,5 +1,7 @@
 # 자율 실행 계약 — pstack 흡수 (2026-11-21)
 
+> [Docs Hub](./README.md) · [Pipeline & Merge Train](./how-to/pipeline-and-merge-train.md) · [Exit Codes](./reference/exit-codes.md)
+
 장기 자율 실행·검증·자동화에 가져올 계약만 뽑은 참조 문서.
 출처: github.com/cursor/plugins pstack(poteto, MIT) 스냅샷 검토.
 

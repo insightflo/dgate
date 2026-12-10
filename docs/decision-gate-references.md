@@ -1,5 +1,9 @@
 # 외부 결정 계층 참조 — aptly·CAO 흡수 (2026-11-21)
 
+> [Docs Hub](./README.md)
+>
+> **Status: Reference — Current**
+
 dgate 게이트 설계(Neon §5)와 `DECISION_API` 평가에 가져올 것만 뽑은 참조 문서.
 출처 스냅샷 검토: github.com/abruption/aptly · github.com/awslabs/cli-agent-orchestrator
 
