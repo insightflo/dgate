@@ -66,7 +66,7 @@ dg route --task-kind <kind> [--risk <low|medium|high>] [--title <text>] [--proje
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--task-kind` | string | **required** | Task kind used by the router. |
+| `--task-kind` | enum | **required** | Task kind used by the router. Valid values: `explore_read`, `code_search`, `static_check`, `single_edit`, `multi_edit`, `test_or_deploy`, `swarm_fanout`. |
 | `--risk` | enum/string | none documented | Risk hint. `medium` or `high` can force stronger isolation. |
 | `--title` | string | none documented | Human-readable task title. |
 | `--project` | string | none documented | Project scope for statistics and routing context. |
@@ -84,7 +84,7 @@ Example:
 
 ```sh
 dg route \
-  --task-kind code.write \
+  --task-kind single_edit \
   --risk medium \
   --title "Implement isolated documentation update" \
   --project dgate \
@@ -101,7 +101,7 @@ dg gate --route <route-id> --tool-class <class> [--fork <fork-id>] [--risk <low|
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--route` | string | **required** | Route identifier being exercised. |
+| `--route` | enum | **required** | Route decision point being exercised. Valid values: `file_select`, `tool_select`, `retry_or_abort`, `delegate_swarm`. |
 | `--tool-class` | string | **required** | Tool/action class to gate. |
 | `--fork` | string | none documented | Fork identity used for scoped state. |
 | `--risk` | string | none documented | Risk override or hint. |
@@ -117,7 +117,7 @@ Example:
 
 ```sh
 dg gate \
-  --route rt_example \
+  --route file_select \
   --tool-class fs.write \
   --fork fk_example \
   --risk medium \
@@ -179,7 +179,7 @@ dg record --route <route-id> --tool-class <class> --tool <tool> --ok <0|1> [opti
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--route` | string | **required** | Route identifier associated with the event. |
+| `--route` | enum | **required** | Route decision point associated with the event. Valid values: `file_select`, `tool_select`, `retry_or_abort`, `delegate_swarm`. |
 | `--tool-class` | string | **required** | Tool/action class. |
 | `--tool` | string | **required** | Concrete tool name. |
 | `--ok` | boolean-ish value | **required** | Whether the event succeeded. |
@@ -198,7 +198,7 @@ dg record --route <route-id> --tool-class <class> --tool <tool> --ok <0|1> [opti
 | `--cache-read-tokens` | integer | none documented | Cache-read token count. |
 | `--cache-write-tokens` | integer | none documented | Cache-write token count. |
 | `--cost-usd` | number | none documented | Direct cost in USD. |
-| `--cost-status` | string | none documented | Cost measurement status. |
+| `--cost-status` | enum | none documented | Cost measurement status. Valid values: `reported`, `estimated`. |
 | `--project` | string | none documented | Project scope. |
 
 Exit codes: `0` success; validation errors may exit `2`; fatal errors may use the exit-0 fallback.
@@ -207,7 +207,7 @@ Example:
 
 ```sh
 dg record \
-  --route rt_example \
+  --route tool_select \
   --tool-class shell.exec \
   --tool bash \
   --ok 1 \
@@ -245,12 +245,12 @@ dg attempt --fork fk_example --bump-gen
 Create an execution plan and, when allowed, dispatch work.
 
 ```text
-dg dispatch [--task-kind <kind>] [--risk <low|medium|high>] [--repo <path>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path> | --brief-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--role <role>] [--active-subleads <n>] [--max-subleads <n>] [--tree-active-coding <n>] [--after <dependency>] [--dry-run] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--require-worktree]
+dg dispatch --task-kind <kind> [--risk <low|medium|high>] [--repo <path>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path> | --brief-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--role <role>] [--active-subleads <n>] [--max-subleads <n>] [--tree-active-coding <n>] [--after <dependency>] [--dry-run] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--require-worktree]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--task-kind` | string | none documented | Task kind used for routing. |
+| `--task-kind` | enum | **required** | Task kind used for routing. Valid values: `explore_read`, `code_search`, `static_check`, `single_edit`, `multi_edit`, `test_or_deploy`, `swarm_fanout`. |
 | `--risk` | string | none documented | Risk level used for routing/gating. |
 | `--repo` | path | current repository/default resolution | Repository path. |
 | `--roster` | path | roster resolution | Roster file. |
@@ -279,7 +279,7 @@ Example:
 
 ```sh
 dg dispatch \
-  --task-kind code.write \
+  --task-kind multi_edit \
   --risk medium \
   --repo . \
   --brief-file ./brief.md \
@@ -353,18 +353,18 @@ dg explore "Map the documentation surface without editing files" \
 Run a command under dgate's watchdog, telemetry, and ownership wrapper.
 
 ```text
-dg wrap --route <route-id> --tool-class <class> [--fork <fork-id>] [--source <source>] [--project <name>] [--require-artifact <path>] [--require-nonempty <path>] [--require-stdout-nonempty] [--stall-ms <ms>] [--stall-action <action>] [--max-ms <ms>] [--heartbeat-ms <ms>] [--kill-grace-ms <ms>] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env <name>] [--usage-source <source>] [--retry <n>] [--retry-causes <list>] [--json] -- <command> [args…]
+dg wrap --route <route-id> --tool-class <class> [--fork <fork-id>] [--source <source>] [--project <name>] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms <ms>] [--stall-action <action>] [--max-ms <ms>] [--heartbeat-ms <ms>] [--kill-grace-ms <ms>] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env <name>] [--usage-source <source>] [--retry <n>] [--retry-causes <list>] [--json] -- <command> [args…]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--route` | string | **required** | Route identity for telemetry and gate accounting. |
+| `--route` | enum | **required** | Route decision point for telemetry and gate accounting. Valid values: `file_select`, `tool_select`, `retry_or_abort`, `delegate_swarm`. |
 | `--tool-class` | string | **required** | Tool/action class. |
 | `--fork` | string | none documented | Fork ownership. |
 | `--source` | string | none documented | Event source; `wrap` is one verified source value. |
 | `--project` | string | none documented | Project scope. |
 | `--require-artifact` | path | none documented | Require an artifact to exist. |
-| `--require-nonempty` | path | none documented | Require a file/artifact to be non-empty. |
+| `--require-nonempty` | bool | off | Presence-only flag; requires the `--require-artifact <path>` file to be non-empty. |
 | `--require-stdout-nonempty` | boolean | off | Fail if stdout is empty. |
 | `--stall-ms` | integer | `DGATE_STALL_MS` if set; otherwise binary default | Silence duration before stall handling. |
 | `--stall-action` | string | `DGATE_STALL_ACTION` if set; otherwise binary default | Action when stalled. |
@@ -391,7 +391,7 @@ Example:
 
 ```sh
 dg wrap \
-  --route rt_example \
+  --route tool_select \
   --tool-class shell.exec \
   --fork fk_example \
   --project dgate \
@@ -452,19 +452,19 @@ dg suggest-sublead --project dgate --active-workers 6 --max-subleads 2 --scopes 
 Suggest session shape/splitting from current coordination signals.
 
 ```text
-dg suggest-session [--role <role>] [--door <door>] [--files <list>] [--same-domain <n>] [--queued <n>] [--session-tasks <n>] [--session-turns <n>] [--compacted <n>] [--consecutive-errors <n>] [--project <name>] [--db <path>]
+dg suggest-session [--role <role>] [--door <door>] [--files <n>] [--same-domain] [--queued <n>] [--session-tasks <n>] [--session-turns <n>] [--compacted] [--consecutive-errors <n>] [--project <name>] [--db <path>]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
 | `--role` | string | none documented | Role being evaluated. |
 | `--door` | string | none documented | Merge danger/door classification. |
-| `--files` | list/string | none documented | Files involved. |
-| `--same-domain` | integer/count | none documented | Same-domain signal. |
+| `--files` | integer | none documented | Count of files involved, not a file list or path. |
+| `--same-domain` | boolean | off | Presence-only same-domain signal; omit when false. Never pass a separate `0`/`1` value. |
 | `--queued` | integer/count | none documented | Queued-task signal. |
 | `--session-tasks` | integer | none documented | Tasks in current session. |
 | `--session-turns` | integer | none documented | Conversation/tool turns in session. |
-| `--compacted` | integer/count | none documented | Compaction count/status. |
+| `--compacted` | boolean | off | Presence-only compaction signal; omit when false. Never pass a separate `0`/`1` value. |
 | `--consecutive-errors` | integer | none documented | Consecutive error count. |
 | `--project` | string | none documented | Project scope. |
 | `--db` | path | database precedence chain | Database override. |
@@ -474,7 +474,7 @@ Exit codes: `0` success; fatal errors may use the exit-0 fallback.
 Example:
 
 ```sh
-dg suggest-session --role lead --door two-way --files docs/reference --queued 3 --session-tasks 2 --session-turns 18 --project dgate
+dg suggest-session --role lead --door two-way --files 3 --same-domain --queued 3 --session-tasks 2 --session-turns 18 --project dgate
 ```
 
 ## 3. Pipeline and merge
@@ -502,7 +502,7 @@ dg pipeline init --fork <fork-id> --brief <path> --branch <branch> [--worktree <
 | `--explore-model` | string | `HERDR_EXPLORE_MODEL`/binary default | Explore model. |
 | `--skip-explore` | boolean | off, with parser quirk | Prefer `--skip-explore=1`; do not leave as final bare token. |
 | `--with-explore` | boolean | off, with parser quirk | Prefer `--with-explore=1`; do not leave as final bare token. |
-| `--state-dir` | path | `.herdr/pipeline` conventional location | Pipeline state directory. |
+| `--state-dir` | path | `.herdr/pipelines` conventional location | Pipeline state directory. |
 
 #### `dg pipeline step`
 
@@ -523,10 +523,10 @@ dg pipeline step [--event <event>] [--head <sha>] [--verdict-file <path>] [--pr 
 #### `dg pipeline status`
 
 ```text
-dg pipeline status [--fork <fork-id>] [--state-dir <path>]
+dg pipeline status --fork <fork-id> [--state-dir <path>]
 ```
 
-The audit establishes `status` as a pipeline subcommand but does not enumerate extra status-only flags beyond the shared state inputs. Use `dg pipeline status` and inspect the state JSON if machine consumption is needed.
+`status` requires `--fork <fork-id>` and accepts the shared state-location override. Use `dg pipeline status --fork <fork-id>` and inspect the state JSON if machine consumption is needed.
 
 #### `dg pipeline run`
 
@@ -554,6 +554,7 @@ dg pipeline init \
   --verifier-model verifier-default \
   --skip-explore=1
 
+dg pipeline status --fork fk_example
 dg pipeline run --repo . --max-steps 20 --dry-run
 ```
 
@@ -650,7 +651,7 @@ Create, verify, or restore a SHA-256 checkpoint.
 #### `dg checkpoint create`
 
 ```text
-dg checkpoint create --worktree <path> [--run-id <id>] [--repo <path>] [--name <name>] [--checkpoint-root <path>]
+dg checkpoint create --worktree <path> --run-id <id> [--repo <path>] [--name <name>] [--checkpoint-root <path>]
 ```
 
 #### `dg checkpoint verify`
@@ -668,7 +669,7 @@ dg checkpoint restore --dir <path> --target <path> [--checkpoint-root <path>]
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
 | `--worktree` | path | required for `create` | Worktree to checkpoint. |
-| `--run-id` | string | none documented | Run identifier. |
+| `--run-id` | string | required for `create` | Run identifier. |
 | `--repo` | path | current repository/default resolution | Repository path. |
 | `--name` | string | none documented | Checkpoint name. |
 | `--checkpoint-root` | path | conventional checkpoint root | Override checkpoint storage root. |
@@ -696,7 +697,7 @@ dg worktree remove --worktree <path> [--repo <path>] [--run-id <id>] [--name <na
 |---|---:|---|---|
 | `--worktree` | path | **required** | Worktree path to remove. |
 | `--repo` | path | current repository/default resolution | Repository path. |
-| `--run-id` | string | none documented | Run identifier. |
+| `--run-id` | string | required for `create` | Run identifier. |
 | `--name` | string | none documented | Checkpoint name. |
 | `--checkpoint-root` | path | conventional checkpoint root | Override checkpoint root. |
 | `--force` | boolean | off | Passed only to `git worktree remove`; **does not bypass** the checkpoint gate. |
@@ -886,25 +887,30 @@ dg footprint show --since 2h
 Show, set, or clear the repository's TODO-path specification.
 
 ```text
-dg todo-location show [--repo <path>]
-dg todo-location clear [--repo <path>]
-dg todo-location <spec> [--repo <path>]
+dg todo-location [--repo <path>]
+dg todo-location [--repo <path>] -- show
+dg todo-location [--repo <path>] -- clear
+dg todo-location [--repo <path>] -- <spec>
 ```
 
 | Argument/flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `show` | positional mode | optional | Show current specification. |
-| `clear` | positional mode | optional | Clear current specification. |
-| `<spec>` | positional | required when setting | Specification written to `.herdr/todo-path`; see [configuration schemas](./configuration-schemas.md). |
+| `show` | post-`--` mode token | optional | Show current specification; omitting it also shows the current registration. |
+| `clear` | post-`--` mode token | required when clearing | Clear current specification. |
+| `<spec>` | post-`--` value | required when setting | Specification written to `.herdr/todo-path`; see [configuration schemas](./configuration-schemas.md). |
 | `--repo` | path | `DG_REPO` if set; otherwise current repository/default resolution | Repository path. |
+
+The `--` separator is required before `<spec>`, `show`, or `clear` because the shared CLI parser routes post-`--` tokens to `args.rest`. A bare positional token before `--` exits `2` as an unexpected positional argument.
 
 Exit codes: `0` success; `2` validation/usage error. Fatal errors may use the exit-0 fallback, including some unwritable clear operations.
 
 Example:
 
 ```sh
-dg todo-location show --repo .
-dg todo-location "TODO.md" --repo .
+dg todo-location --repo .
+dg todo-location --repo . -- show
+dg todo-location --repo . -- "TODO.md"
+dg todo-location --repo . -- clear
 ```
 
 ### `dg serve`

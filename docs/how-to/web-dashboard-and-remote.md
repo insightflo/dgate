@@ -145,24 +145,24 @@ The dashboard can discover TODO/task state from common project layouts:
 You can override the location explicitly:
 
 ```bash
-dg todo-location ".todo-flow/tracks" --repo /path/to/repo
+dg todo-location --repo /path/to/repo -- ".todo-flow/tracks"
 ```
 
 Inspect the effective setting:
 
 ```bash
-dg todo-location show --repo /path/to/repo
+dg todo-location --repo /path/to/repo -- show
 ```
 
 Clear the override:
 
 ```bash
-dg todo-location clear --repo /path/to/repo
+dg todo-location --repo /path/to/repo -- clear
 ```
 
 The web UI exposes a TODO status filter and sorting toolbar so you can focus on active, blocked, or review-ready work without editing the underlying files from the browser.
 
-`DG_REPO` can supply the repo when `--repo` is omitted, but explicit `--repo` is clearer in documentation and scripts.
+`DG_REPO` can supply the repo when `--repo` is omitted, but explicit `--repo` is clearer in documentation and scripts. The mode/spec token must follow `--`; bare positional tokens before the separator are usage errors.
 
 ## 7. Remote access with Cloudflare Tunnel + Access
 

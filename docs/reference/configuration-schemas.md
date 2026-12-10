@@ -24,39 +24,39 @@ Related samples and templates:
 
 1. explicit `--roster` path where supported
 2. `HERDR_ROSTER_PATH`
-3. `~/.config/herdr-quad/roster.json`
-4. repository-local `.herdr/roster.json` when used by the workflow
+3. `<repo>/.herdr/roster.json`
+4. `~/.config/herdr-quad/roster.json`
 
-**Purpose:** declares the worker pool, CLI/model assignments, role eligibility, and optional routing parameters used by `route`, `dispatch`, `explore`, `setup`, and pipeline defaults.
+**Purpose:** declares profile-based role bindings for the five canonical runtime slots (`lead`, `explore`, `coder`, `verifier`, `advisor`), per-profile turn budgets, optional fallback profiles, and optional relative-cost routing weights used by `route`, `dispatch`, `explore`, `setup`, and pipeline defaults.
 
 ### Annotated shape
 
-```jsonc
+```json
 {
-  "version": 1,
-  "theta_sharp": 0.70,              // optional roster-derived sharp threshold; default policy value is 0.70
-  "workers": [
-    {
-      "name": "coder-main",          // stable display/selection name
-      "cli": "pi",                   // worker CLI family; use values understood by dispatch/explore
-      "model": "model-placeholder",  // no secrets; model selection only
-      "roles": ["coder"],            // canonical roles: lead, sublead, explore, coder, verifier, advisor
-      "bin": "pi",                   // optional executable override; prefer env vars for machine-local paths
-      "enabled": true
-    },
-    {
-      "name": "verifier-independent",
-      "cli": "codex",
-      "model": "other-model-family-placeholder",
-      "roles": ["verifier"],
-      "enabled": true
-    }
-  ],
+  "defaultProfile": "agy-quad",
   "profiles": {
-    "default": {
-      "coder": "coder-main",
-      "verifier": "verifier-independent",
-      "explore": "explore-placeholder"
+    "agy-quad": {
+      "description": "Higher-capability agy lead/verifier/advisor profile with a quota-saver fallback.",
+      "fallbackProfile": "quota-saver",
+      "dailyTurnBudgets": { "agy": 20, "pi": 120, "devin": 80 },
+      "roles": {
+        "lead": { "cli": "agy", "model": "<agy-lead-model>", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
+        "explore": { "cli": "pi", "model": "<pi-explore-model>", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
+        "coder": { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
+        "verifier": { "cli": "agy", "model": "<agy-verifier-model>", "readonly": true, "pricing": { "relativeCost": 1.5 } },
+        "advisor": { "cli": "agy", "model": "<agy-advisor-model>", "readonly": true, "onDemand": true, "quotaBucket": "agy", "pricing": { "relativeCost": 8.0 } }
+      }
+    },
+    "quota-saver": {
+      "description": "Lower-cost fallback profile with zero agy use.",
+      "dailyTurnBudgets": { "agy": 0, "pi": 200, "devin": 80 },
+      "roles": {
+        "lead": { "cli": "pi", "model": "<pi-lead-model>", "thinking": "max", "pricing": { "relativeCost": 5.0 } },
+        "explore": { "cli": "pi", "model": "<pi-explore-model>", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
+        "coder": { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
+        "verifier": { "cli": "pi", "model": "<pi-verifier-model>", "thinking": "max", "readonly": true, "pricing": { "relativeCost": 1.5 } },
+        "advisor": { "cli": "pi", "model": "<pi-advisor-model>", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi", "pricing": { "relativeCost": 8.0 } }
+      }
     }
   }
 }
@@ -66,16 +66,28 @@ Related samples and templates:
 
 | Field | Owner | Type | Meaning | Validation/operational notes |
 |---|---|---|---|---|
-| `version` | operator | integer | Roster format version. | Keep stable unless migrating the whole file. |
-| `theta_sharp` | operator | number | Optional sharp-routing threshold. | Default policy is `0.70` when not roster-derived. Higher values make sharp routing more selective. |
-| `workers` | operator | array | Worker entries available for routing/dispatch. | Entries should have stable names and canonical roles. |
-| `workers[].name` | operator | string | Human- and automation-facing worker key. | Must be unique in practice. |
-| `workers[].cli` | operator | string | Worker CLI family. | Must correspond to an installed/detectable CLI for execution. |
-| `workers[].model` | operator | string | Worker model selection. | Verification independence compares model families; do not use the same family for producer and verifier when independent verification is required. |
-| `workers[].roles` | operator | array of strings | Role eligibility. | Canonical role spellings are `lead`, `sublead`, `explore`, `coder`, `verifier`, `advisor`. |
-| `workers[].bin` | operator | string | Optional executable override. | Machine-local absolute paths should stay out of committed samples. Environment variables such as `PI_BIN`, `DEVIN_BIN`, `AGY_BIN`, `CLAUDE_BIN`, and `CODEX_BIN` are usually cleaner. |
-| `workers[].enabled` | operator | boolean | Whether the worker can be selected. | Disabled workers should not be assigned new work. |
-| `profiles` | operator | object | Named role-to-worker mappings. | `route`/`explore` expose profile selection flags. |
+| `defaultProfile` | operator | string | Profile selected when `--profile` is not supplied. | Must name a key under `profiles` for predictable behavior. |
+| `profiles` | operator | object | Named profile map. | Partial profiles inherit built-in defaults where the loader supports inheritance. |
+| `profiles.<name>.description` | operator | string | Human-readable profile summary. | Optional. |
+| `profiles.<name>.dailyTurnBudgets` | operator | object | Per-CLI daily turn budgets for this profile. | Profile-level field; do not place it at the JSON root. Use `0` for intentionally disabled CLI families. |
+| `profiles.<name>.fallbackProfile` | operator | string | Optional safer/cheaper fallback profile. | Profile-level field; reference another profile in the same file. |
+| `profiles.<name>.roles` | operator | object | Canonical role-slot bindings. | Required for a profile to bind roles. Role objects directly under `profiles.<name>` are not the loader contract. |
+| `profiles.<name>.roles.lead` | operator | object/null | Lead slot binding. | One of exactly five canonical slots. |
+| `profiles.<name>.roles.explore` | operator | object/null | Read-only exploration slot binding. | Usually low-cost and `readonly: true`. |
+| `profiles.<name>.roles.coder` | operator | object/null | Implementation slot binding. | Should differ in model family from `verifier` for independent verification. |
+| `profiles.<name>.roles.verifier` | operator | object/null | Independent verification slot binding. | Should be read-only and outside the producer's model family. |
+| `profiles.<name>.roles.advisor` | operator | object/null | On-demand advisor slot binding. | Usually read-only and `onDemand: true`. |
+| `roles.<slot>.cli` | operator | string | Logical worker CLI adapter. | Must correspond to an installed/detectable CLI for execution. |
+| `roles.<slot>.bin` | operator | string | Optional executable override. | Prefer stable command names or environment variables over machine-specific absolute paths. |
+| `roles.<slot>.model` | operator | string | Model identifier. | Omit only when the CLI default is intentional. |
+| `roles.<slot>.thinking` | operator | string | Reasoning-effort hint understood by the adapter. | Adapter-specific labels are not portable unless documented. |
+| `roles.<slot>.readonly` | operator | boolean | Read-only role posture. | Keep `true` for explore/verifier/advisor roles. |
+| `roles.<slot>.onDemand` | operator | boolean | Launch only when needed. | Useful for advisor/verifier quota control. |
+| `roles.<slot>.permissionMode` | operator | string | CLI permission posture. | Use least privilege that can perform the role. |
+| `roles.<slot>.quotaBucket` | operator | string | Shared upstream quota bucket. | Budgets are grouped by this accounting identity. |
+| `roles.<slot>.pricing.relativeCost` | operator | number | Dimensionless relative cost weight for cost-aware routing. | This is not a dollar-per-token price; central token prices belong in `pricing.json`. |
+
+Only the five canonical role slots are loaded. Additional keys inside `roles` (for example UI-specific aliases) are silently ignored rather than validated, so they can create a false sense of configuration. There is no top-level `workers` array or `theta_sharp` key in this schema; sharp-threshold inputs are derived from valid profile/role/cost data.
 
 ### Setup interaction
 
@@ -128,14 +140,10 @@ Related samples and templates:
 
 ### Annotated shape
 
-```jsonc
+```json
 {
-  "version": 1,
-  "max_worktrees": 5,
-  "max_subleads": 2,
-  "explore_warn_threshold": 3,
-  "require_verdict": true,
-  "merge_gate": true
+  "maxWorktrees": 5,
+  "writeRoots": ["."]
 }
 ```
 
@@ -143,14 +151,10 @@ Related samples and templates:
 
 | Field | Owner | Type | Meaning | Notes |
 |---|---|---|---|---|
-| `version` | operator | integer | Limits format version. | Keep aligned with the repository sample. |
-| `max_worktrees` | operator | integer | Maximum active coding worktrees. | `DGATE_MAX_WORKTREES` is the environment-level override/input; strict dispatch fails closed at the cap. |
-| `max_subleads` | operator | integer | Maximum active subleads. | `DGATE_MAX_SUBLEADS` is the related environment input. |
-| `explore_warn_threshold` | operator | integer | Soft warning threshold for repeated lead exploration. | Warning state is a hint, not a substitute for write guards. |
-| `require_verdict` | operator | boolean | Whether protected completion requires verdict evidence. | Keep enabled for risky write workflows. |
-| `merge_gate` | operator | boolean | Whether merge actions are gated. | Complements `HERDR_MERGE_GATE`. |
+| `maxWorktrees` | operator | integer | Maximum active coding worktrees, excluding the main checkout. | Default is `5`. The snake_case alias `max_worktrees` is also accepted. `DGATE_MAX_WORKTREES` is the environment-level override/input. |
+| `writeRoots` | operator | array of strings | Optional allowed relative write prefixes for shell-command write guards. | The snake_case alias `write_roots` is also accepted. Omit the key to disable write-root checking; use narrow roots for stricter repository policy. |
 
-Treat limits as policy. Do not loosen them merely to make a failing dispatch pass; diagnose the underlying blockage using [Troubleshooting](./troubleshooting.md).
+These are the only two keys parsed by the current loader. Do not add policy-looking keys such as version markers, verifier requirements, explore thresholds, or merge-gate booleans here; they will not enforce anything. Treat limits as policy. Do not loosen them merely to make a failing dispatch pass; diagnose the underlying blockage using [Troubleshooting](./troubleshooting.md).
 
 ## 4. Verdict JSON
 
@@ -162,28 +166,41 @@ Treat limits as policy. Do not loosen them merely to make a failing dispatch pas
 
 ```json
 {
-  "verdict": "pass",
-  "summary": "Independent verification completed against the expected head.",
-  "head_sha": "0123456789abcdef0123456789abcdef01234567",
-  "verifier_model": "verifier-model-placeholder",
+  "schema_version": 1,
+  "fork_id": "fk_replace_me",
+  "decision": "pass",
+  "reason": "Approved scope is implemented and the required verification evidence passes.",
+  "findings": [],
+  "merge_danger": {
+    "door": "two-way",
+    "blast_radius": "low — documentation-only example"
+  },
   "producer_model": "producer-model-placeholder",
+  "target_head": "0123456789abcdef0123456789abcdef01234567"
+}
+```
+
+For a rework decision, `findings` carries machine-actionable evidence:
+
+```json
+{
+  "schema_version": 1,
+  "fork_id": "fk_replace_me",
+  "decision": "rework",
+  "reason": "One verified requirement is not met.",
   "findings": [
     {
-      "severity": "blocking",
-      "title": "Short finding title",
-      "detail": "Evidence and impact.",
-      "file": "relative/path/example",
-      "lines": "10-20"
+      "severity": "P1",
+      "title": "Required verification evidence is missing",
+      "evidence": "The referenced check was not run and no passing output exists."
     }
   ],
-  "checks": [
-    {
-      "name": "targeted-test-or-review-check",
-      "status": "pass",
-      "command": "command-placeholder",
-      "evidence": "short output summary or artifact path"
-    }
-  ]
+  "merge_danger": {
+    "door": "two-way",
+    "blast_radius": "low — documentation-only example"
+  },
+  "producer_model": "producer-model-placeholder",
+  "target_head": "0123456789abcdef0123456789abcdef01234567"
 }
 ```
 
@@ -191,24 +208,21 @@ Treat limits as policy. Do not loosen them merely to make a failing dispatch pas
 
 | Field | Required | Type | Meaning | Fail-closed rules |
 |---|---|---|---|---|
-| `verdict` | yes | string | Verification outcome, normally `pass`, `rework`, or `fail`. | `rework`/`fail` cause `dg backprop --verdict-file` to stop with exit 3. |
-| `summary` | yes | string | Concise verifier summary. | Must describe the actual verification, not merely restate the prompt. |
-| `head_sha` | yes | string | Commit SHA verified by the verifier. | Compared with `--expected-head`; drift causes exit 3. |
-| `verifier_model` | yes | string | Model used by the verifier. | Same model family as producer is rejected for independent verification. |
-| `producer_model` | yes | string | Model that produced the implementation. | Used for independence validation. |
-| `findings` | yes | array | Structured findings. | Blocking findings are incompatible with a pass verdict. |
-| `findings[].severity` | per finding | string | Severity such as blocking/major/minor/info. | Use consistent severity vocabulary in a repository. |
+| `schema_version` | yes | integer | Verdict schema version. | Must be exactly `1`. |
+| `fork_id` | yes | string | Fork being verified. | Must match the `--fork` passed to `dg backprop`. |
+| `decision` | yes | string | Verification outcome. | Must be one of `pass`, `rework`, `fail`, or `human`. Non-pass outcomes stop protected automation; `human` parks for operator judgment. |
+| `reason` | yes | string | Concise verifier rationale. | Must be non-empty and describe the actual verification decision. |
+| `findings` | yes | array | Structured findings. | May be empty for a clean pass. Finding objects use the exact fields below. |
+| `findings[].severity` | per finding | string | Finding severity. | Must be one of `P0`, `P1`, `P2`, or `info`. |
 | `findings[].title` | per finding | string | Short finding label. | Should be actionable. |
-| `findings[].detail` | per finding | string | Evidence and impact. | Do not include secrets. |
-| `findings[].file` | optional | string | Repository-relative affected file. | Avoid dead or personal absolute paths. |
-| `findings[].lines` | optional | string | Line or range reference. | Human-readable range; not a machine-critical field. |
-| `checks` | yes | array | Verification commands/checks performed. | Missing or malformed check evidence can make the verdict unusable. |
-| `checks[].name` | per check | string | Check name. | Use stable names for trend analysis. |
-| `checks[].status` | per check | string | Result such as pass/fail/not-run. | Do not mark unexecuted checks as passed. |
-| `checks[].command` | optional | string | Command or check identifier. | Redact secrets. |
-| `checks[].evidence` | optional | string | Concise output summary or artifact reference. | Keep large logs outside the verdict when possible. |
+| `findings[].evidence` | per finding | string | Reproducible evidence or impact summary. | Do not include secrets. |
+| `merge_danger` | yes | object | Merge-risk classification carried from the verified brief. | Required object. |
+| `merge_danger.door` | yes | string | Change reversibility class. | Must be `one-way` or `two-way`. |
+| `merge_danger.blast_radius` | yes | string | Concise blast-radius description. | Keep factual and scope-specific. |
+| `producer_model` | yes | string | Model that produced the implementation. | Used for independent-verification validation. |
+| `target_head` | yes | string | Full 40-character git commit SHA reviewed by the verifier. | Must match `--expected-head`; drift invalidates the verdict for protected automation. |
 
-A `pass` verdict is not fully closed until `dg backprop` records it; otherwise ownership can remain open. See [Troubleshooting](./troubleshooting.md#verification--backprop-exit-3).
+Do not add legacy outcome, summary, reviewed-head, issue-list, or check-list keys as substitutes for this contract. Evidence belongs in `reason` and `findings[].evidence`; large logs should remain outside the verdict and be referenced in operator-facing artifacts. A `pass` verdict is not fully closed until `dg backprop` records it; otherwise ownership can remain open. See [Troubleshooting](./troubleshooting.md#verification--backprop-exit-3).
 
 ## 5. `.agents/hooks.json`
 
@@ -258,16 +272,17 @@ Because hooks fail open, hook exit 0 is not proof that a write was recorded. Use
 **Management rule:** treat this as engine-owned state. Use commands rather than manual edits:
 
 ```sh
-dg todo-location show --repo /path/to/repo
-dg todo-location '<spec>' --repo /path/to/repo
-dg todo-location clear --repo /path/to/repo
+dg todo-location --repo /path/to/repo
+dg todo-location --repo /path/to/repo -- show
+dg todo-location --repo /path/to/repo -- '<spec>'
+dg todo-location --repo /path/to/repo -- clear
 ```
 
-`--repo` wins over `DG_REPO`. Invalid specifications are rejected by the command validator with exit 2. If clearing the file fails, the operation may pass through the non-`wrap` fatal fallback path described in [Exit Codes](./exit-codes.md), so inspect stderr rather than relying on status alone.
+`--repo` wins over `DG_REPO`. The mode/spec token must follow `--` because the shared CLI parser routes post-`--` tokens to `args.rest`; a bare positional token before `--` is a usage error. Invalid specifications are rejected by the command validator with exit 2. If clearing the file fails, the operation may pass through the non-`wrap` fatal fallback path described in [Exit Codes](./exit-codes.md), so inspect stderr rather than relying on status alone.
 
 ## 7. Pipeline state JSON
 
-**Path convention:** `.herdr/pipeline/<fork_id>.json`
+**Path convention:** `.herdr/pipelines/<fork_id>.json`
 
 **Purpose:** engine-owned state machine for `dg pipeline init`, `step`, `status`, and `run`. It connects a fork, brief, branch, optional explore phase, implementation, independent verification, rework/escalation, and merge handoff.
 

@@ -1,14 +1,13 @@
 {
-  "$comment": "roster.json 예시 — 역할별 CLI·모델 바인딩을 코드 수정 없이 교체한다. 사용법: 이 파일을 ~/.config/herdr-quad/roster.json(로컬 전체 기본) 또는 프로젝트 루트의 .herdr/roster.json(프로젝트 오버라이드)으로 복사한 뒤 구독/쿼터 상황에 맞게 bin·provider·model·dailyTurnBudgets를 편집한다. 우선순위: --roster 플래그 > HERDR_ROSTER_PATH > 프로젝트 .herdr/roster.json > ~/.config/herdr-quad/roster.json > 내장 기본값. 미지정 필드는 내장 quota-saver 값을 상속한다. bin은 포터블한 명령 이름을 권장하며 절대경로는 필요할 때만 쓴다. uiCoder는 UI 전용 코딩 슬롯이 필요한 팀을 위한 예시 별칭이며, 지원하지 않는 런타임에서는 coder와 같은 값을 유지한다.",
+  "$comment": "roster.json 예시 — 역할별 CLI·모델 바인딩을 코드 수정 없이 교체한다. 사용법: 이 파일을 ~/.config/herdr-quad/roster.json(로컬 전체 기본) 또는 프로젝트 루트의 .herdr/roster.json(프로젝트 오버라이드)으로 복사한 뒤 구독/쿼터 상황에 맞게 bin·provider·model·dailyTurnBudgets를 편집한다. 우선순위: --roster 플래그 > HERDR_ROSTER_PATH > 프로젝트 .herdr/roster.json > ~/.config/herdr-quad/roster.json > 내장 기본값. 미지정 필드는 내장 quota-saver 값을 상속한다. bin은 포터블한 명령 이름을 권장하며 절대경로는 필요할 때만 쓴다. dgate-core가 로드하는 역할 슬롯은 정확히 5개(lead·explore·coder·verifier·advisor)다. uiCoder 같은 알려지지 않은 키는 로더가 조용히 버리므로 추가하지 않는다. UI 전용 모델이 필요하면 CLI 오버라이드나 해당 프로필의 coder 슬롯으로 표현한다.",
   "defaultProfile": "quota-saver",
   "profiles": {
     "quota-saver": {
-      "description": "기본 프로필 — agy 0(상시·온디맨드 모두), Lead/Verifier/Advisor는 pi, Coder/UI Coder는 devin, Advisor는 온디맨드 1회성",
+      "description": "기본 프로필 — agy 0(상시·온디맨드 모두), Lead/Verifier/Advisor는 pi, Coder는 devin, Advisor는 온디맨드 1회성",
       "dailyTurnBudgets": { "agy": 0, "pi": 200, "devin": 80 },
       "roles": {
         "lead":     { "cli": "pi", "model": "glm-5.3", "thinking": "max", "pricing": { "relativeCost": 5.0 } },
         "coder":    { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
-        "uiCoder":  { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
         "explore":  { "cli": "pi", "model": "deepseek-v4.1-flash", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
         "verifier": { "cli": "pi", "model": "glm-5.3", "thinking": "max", "readonly": true, "pricing": { "relativeCost": 1.5 } },
         "advisor":  { "cli": "pi", "model": "glm-5.3", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi", "pricing": { "relativeCost": 8.0 } }
@@ -21,7 +20,6 @@
       "roles": {
         "lead":     { "cli": "agy", "model": "gemini-4-argon-high", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
         "coder":    { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
-        "uiCoder":  { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
         "explore":  { "cli": "pi", "model": "deepseek-v4.1-flash", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
         "verifier": { "cli": "agy", "model": "gemini-4-neon-high", "readonly": true, "pricing": { "relativeCost": 1.5 } },
         "advisor":  { "cli": "agy", "model": "gemini-4-carbon-high", "readonly": true, "onDemand": true, "quotaBucket": "agy", "pricing": { "relativeCost": 8.0 } }
@@ -34,20 +32,18 @@
       "roles": {
         "lead":     { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
         "coder":    { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
-        "uiCoder":  { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
         "explore":  { "cli": "pi", "model": "deepseek-v4.1-flash", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
         "verifier": { "cli": "pi", "model": "glm-5.3", "thinking": "max", "readonly": true, "pricing": { "relativeCost": 1.5 } },
         "advisor":  { "cli": "pi", "model": "glm-5.3", "thinking": "high", "readonly": true, "onDemand": true, "quotaBucket": "pi", "pricing": { "relativeCost": 8.0 } }
       }
     },
     "claude-hybrid": {
-      "description": "예시 — 리드·UI 코딩을 Claude Sonnet, 검증·자문을 Claude Opus, 탐색을 pi 저가 모델로 분리. pricing.relativeCost는 theta_sharp 상대비용 가중치다",
+      "description": "예시 — 리드를 Claude Sonnet, 검증·자문을 Claude Opus, 탐색을 pi 저가 모델로 분리. pricing.relativeCost는 theta_sharp 상대비용 가중치다",
       "fallbackProfile": "quota-saver",
       "dailyTurnBudgets": { "agy": 0, "claude": 120, "pi": 160, "devin": 60 },
       "roles": {
         "lead":     { "cli": "claude", "model": "claude-sonnet-4-6", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
         "coder":    { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
-        "uiCoder":  { "cli": "claude", "model": "claude-sonnet-4-6", "permissionMode": "auto", "pricing": { "relativeCost": 3.5 } },
         "explore":  { "cli": "pi", "model": "deepseek-v4.1-flash", "thinking": "high", "readonly": true, "pricing": { "relativeCost": 3.5 } },
         "verifier": { "cli": "claude", "model": "claude-opus-4-8", "permissionMode": "plan", "readonly": true, "pricing": { "relativeCost": 1.5 } },
         "advisor":  { "cli": "claude", "model": "claude-opus-4-8", "permissionMode": "plan", "readonly": true, "onDemand": true, "quotaBucket": "claude", "pricing": { "relativeCost": 8.0 } }

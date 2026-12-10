@@ -202,7 +202,7 @@ Example:
 
 ```bash
 dg wrap \
-  --route solo_edit \
+  --route tool_select \
   --tool-class shell \
   --fork fk_replace_me \
   --require-stdout-nonempty \

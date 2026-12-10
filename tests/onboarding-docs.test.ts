@@ -151,6 +151,20 @@ function parseCommandsArray(rustSource) {
   return [...body.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasStructuredCommandDocumentation(markdown, command) {
+  const escaped = escapeRegExp(command);
+  const patterns = [
+    new RegExp("^\\s*\\|\\s*`(?:dg\\s+)?" + escaped + "`\\s*\\|", "m"),
+    new RegExp("^\\s{0,3}#{2,6}\\s+(?:\\d+(?:\\.\\d+)*\\s+)?`(?:dg\\s+)?" + escaped + "`(?:\\s|$)", "m"),
+    new RegExp("^\\s*dg\\s+" + escaped + "(?:\\s|$)", "m"),
+  ];
+  return patterns.some((pattern) => pattern.test(markdown));
+}
+
 function hasTableKeyRow(markdown, key) {
   return markdown.split(/\r?\n/).some((line) => {
     if (!line.trim().startsWith("|")) return false;
@@ -217,7 +231,10 @@ test("R10-02: all 30 Rust CLI subcommands from crates/dgate-cli/src/lib.rs are d
   ].map((relPath) => [relPath, readText(relPath)]);
   for (const command of commands) {
     for (const [relPath, text] of documentation) {
-      assert.ok(text.includes(command), `${relPath} must document CLI subcommand ${command}`);
+      assert.ok(
+        hasStructuredCommandDocumentation(text, command),
+        `${relPath} must document CLI subcommand ${command} in a command table row, command heading, or dg usage line`,
+      );
     }
   }
 });
@@ -285,6 +302,45 @@ test("R10-06: JSON config samples and roster example parse cleanly with zero ang
   }
   const combined = jsonFiles.map(readText).join("\n");
   assert.doesNotMatch(combined, /<[a-z-]+-model>/, "JSON examples must not contain angle-bracket model placeholders");
+
+  const onboardingDocs = unique([
+    "README.md",
+    "README.ko.md",
+    "docs/README.md",
+    "llms.txt",
+    "llms-full.txt",
+    "docs/tutorials/getting-started.md",
+    "docs/tutorials/zero-hc-solo-onboarding.md",
+    "docs/tutorials/first-parallel-run.md",
+    "docs/how-to/roster-and-models.md",
+    "docs/how-to/pipeline-and-merge-train.md",
+    "docs/how-to/web-dashboard-and-remote.md",
+    "docs/how-to/security-and-guard-hooks.md",
+    "docs/how-to/companion-skills-integration.md",
+    "docs/reference/cli-reference.md",
+    "docs/reference/configuration-schemas.md",
+    "docs/reference/troubleshooting.md",
+    "docs/v2-ssot-migration.md",
+    ".herdr/roles/lead.md",
+    ".herdr/roster.example.json",
+    "skills/dgate/AGENTS-BLOCK.md",
+  ]).filter(exists);
+  const forbiddenRegressionPatterns = [
+    ["invented enum value solo_edit", /\bsolo_edit\b/],
+    ["invented enum value code.write", /\bcode\.write\b/],
+    ["invented enum value rt_example", /\brt_example\b/],
+    ["invented free cost status", /--cost-status(?:\s+|=)free\b/],
+    ["invented verdict head_sha key", /"head_sha"\s*:/],
+    ["invented roster workers key", /"workers"\s*:/],
+  ];
+  const regressionFindings = [];
+  for (const relPath of onboardingDocs) {
+    const text = readText(relPath);
+    for (const [label, pattern] of forbiddenRegressionPatterns) {
+      if (pattern.test(text)) regressionFindings.push(`${relPath}: ${label}`);
+    }
+  }
+  assert.deepEqual(regressionFindings, []);
 });
 
 test("R10-08: zero PII, personal paths, private Tailscale IPs, or hardcoded secrets in docs/skills/roles", () => {

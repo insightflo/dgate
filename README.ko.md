@@ -97,7 +97,7 @@ dg explore "인증 미들웨어와 관련 테스트 구조 조사"  # 저비용 
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
-dg todo-location docs/roadmap.md --repo <dir>    # 프로젝트 TODO 위치 등록 → 웹 할 일 패널 연동
+dg todo-location --repo <dir> -- "docs/roadmap.md"  # 프로젝트 TODO 위치 등록 → 웹 할 일 패널 연동
 npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가속 데스크톱 관제앱
 ```
 
@@ -226,7 +226,7 @@ dg serve --port 4747     # localhost SSE 웹 대시보드 시작 — 또는 dgat
 dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 ```
 
-- **`dg pipeline init|step|status|run`** — 상주 sublead LLM의 기계적 상태 전이 토큰 낭비(~70%)를 제거하는 **0토큰 결정적 상태머신**([docs/sublead-pipeline-design.md](docs/sublead-pipeline-design.md)). `.herdr/pipelines/<run_id>.json` 기반으로 `explore → coder → verifier(이종 모델 강제) → rework/g3 → READY_PR`까지 자동 구동하고, 예산 소진·`verdict=human`·프로토콜 위반 시에만 `exit 3`으로 단발 에스컬레이션(1~2턴)을 트리거합니다.
+- **`dg pipeline init|step|status|run`** — 상주 sublead LLM의 기계적 상태 전이 토큰 낭비(~70%)를 제거하는 **0토큰 결정적 상태머신**([docs/sublead-pipeline-design.md](docs/sublead-pipeline-design.md)). `.herdr/pipelines/<fork_id>.json` 기반으로 `explore → coder → verifier(이종 모델 강제) → rework/g3 → READY_PR`까지 자동 구동하고, 예산 소진·`verdict=human`·프로토콜 위반 시에만 `exit 3`으로 단발 에스컬레이션(1~2턴)을 트리거합니다.
 - **`dg suggest-sublead`** — `decision.db` 3축 신호 또는 착수 전 `--scopes <p1,p2,...>`로 비겹침 병렬 그룹 수와 sublead 분리 여부를 LLM 호출 0회로 판정합니다([docs/sublead-design.md](docs/sublead-design.md)).
 - **`dg suggest-session`** — 코더 세션의 **에페머럴(1작업 1세션) vs Warm 재사용(프롬프트 캐시)**을 LLM 호출 0회로 판정합니다(`verifier`/`advisor`는 항상 에페머럴, 연속 실패 2회·컴팩션·5작업/35턴·1차 통과율 <70% 시 자동 리셋).
 - **`dg merge-train`** — strict 브랜치 보호 환경에서 `READY_PR`들을 직렬 머지하며 CI 재실행·sublead 머지 차단 가드를 적용합니다.
@@ -422,7 +422,7 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 - `cargo build --release`는 기본 멤버(`target/release/dg` · `target/release/dgate`)만 빌드합니다.
 - `cargo build --release --workspace`는 CLI에 `dgate-tui`와 선택적 `dgate-gui`까지 함께 빌드합니다. `npm run build`도 정확히 이 명령을 실행합니다.
 - **선택적 GPUI 데스크톱 관제앱 (`crates/dgate-gui`)**: [gpui 0.2.2](https://www.gpui.rs/) 기반 GPU 가속 네이티브 앱 — 저장소별 탭, 패널 드래그 리사이즈, 5-역할 라이브 텔레메트리, Sublead 클러스터, Decision Gate 바, 2단계 명시 확인 워커 정지 (`npm run gui:build` 또는 `npm run dgate-gui`).
-- **CI 플랫폼 커버리지:** macOS CI는 `dgate-gui`를 포함한 전체 워크스페이스를 빌드·테스트하고, Linux·Windows CI는 `dgate-core` · `dgate-cli` · `dgate-tui`를 검증합니다. macOS 전체 워크스페이스 경로 밖의 GUI 동작은 로컬 검증 전까지 플랫폼 의존적이라고 간주하세요.
+- **CI 플랫폼 커버리지:** `dgate-gui`(GPUI 데스크톱 앱)는 macOS에서 `--workspace`로 CI 빌드·테스트되며, Linux·Windows CI는 `dgate-core` · `dgate-cli` · `dgate-tui`만 테스트합니다(Linux/Windows GUI 빌드는 플랫폼 의존적/선택 사항).
 
 ### 테스트 검증
 

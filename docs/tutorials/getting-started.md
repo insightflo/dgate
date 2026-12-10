@@ -9,7 +9,7 @@ What you will do:
 1. Build dgate (two install options, side by side)
 2. Verify your environment with `dg setup --check --json`
 3. Understand the four `dg setup` modes before you run any of them
-4. Rehearse a dispatch with `dg dispatch --dry-run --json` (zero side effects)
+4. Rehearse a dispatch with `dg dispatch --task-kind code_search --dry-run --json` (zero side effects)
 5. Read your first `dg stats` output
 
 ---
@@ -39,7 +39,7 @@ cargo build --release --workspace
 ./target/release/dg --help
 ```
 
-This produces four native binaries in `./target/release/`: `dg` (and its `dgate` alias — the same CLI), `dgate-tui` (terminal dashboard), and `dgate-gui` (desktop dashboard, macOS/Windows). Use `--workspace`: a plain `cargo build --release` compiles only the default members (core + CLI) and silently skips the TUI and GUI crates.
+This produces four native binaries in `./target/release/`: `dg` (and its `dgate` alias — the same CLI), `dgate-tui` (terminal dashboard), and `dgate-gui` (GPUI desktop app). Use `--workspace`: a plain `cargo build --release` compiles only the default members (core + CLI) and silently skips the TUI and GUI crates. The unified platform statement is: `dgate-gui` (GPUI desktop app) is built and tested in CI on macOS (`--workspace`); Linux and Windows CI test `dgate-core`, `dgate-cli`, and `dgate-tui` only (GUI builds on Linux/Windows are platform-dependent / optional).
 
 To use `dg` from anywhere, either add the directory to your `PATH`:
 
@@ -64,7 +64,7 @@ export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile to persist
 Three wrapper behaviors you must know:
 
 - **Path-bound.** Each wrapper is a tiny `sh` (or `.cmd` on Windows) script with the clone's absolute path baked in, executing `<repo>/target/release/<name>` (falling back to `target/debug/<name>`). If you **move or delete the clone**, or run `cargo clean`, every global command fails with `dg: Rust binary not found — build first: cargo build --release --workspace` (exit 1). Rebuild — or reinstall after relocating — to recover.
-- **Stale-binary warning.** After a `git pull` that changed Rust sources, the next `dg` invocation prints a one-line stderr warning: `[dg] 바이너리가 Rust 소스보다 오래됨 — npm run rust:build 갱신 권장 (pull 후 미빌드)`. This is a warning, not an error — but treat it as a prompt: run `npm run build` (equivalently `npm run rust:build`) so the binary matches the sources. Docs-only commits never trigger it, because the check only compares Rust source mtimes.
+- **Stale-binary warning.** After a `git pull` that changed Rust sources, the next `dg` invocation prints a one-line stderr warning: ``[dg] 바이너리가 Rust 소스보다 오래됨 — `npm run rust:build` 갱신 권장 (pull 후 미빌드)``. This is a warning, not an error — but treat it as a prompt: run `npm run build` (equivalently `npm run rust:build`) so the binary matches the sources. Docs-only commits never trigger it, because the check only compares Rust source mtimes.
 - **Non-destructive.** Wrappers carry a `# dgate-global-wrapper` marker line; the installer refuses to overwrite or remove any file without that marker. Preview with `npm run install:global -- --dry-run`; remove cleanly with `npm run uninstall:global`.
 
 ---

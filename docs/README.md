@@ -31,7 +31,7 @@ Run these five checks in order. Use `./target/release/dg` instead of `dg` if you
 | :--- | :--- | :--- |
 | 1 | `cargo build --release --workspace` | Builds `dg`, `dgate`, `dgate-tui`, and `dgate-gui`. |
 | 2 | `dg setup --check --json` | Prints a read-only environment report as JSON; makes zero writes. |
-| 3 | `dg dispatch --dry-run` | Rehearses orchestration against an in-memory database without spawning workers. |
+| 3 | `dg dispatch --task-kind explore_read --repo . --dry-run --json` | Rehearses orchestration against an in-memory database without spawning workers. If `strict` dispatch mode is enabled, also pass `--brief-file <path>`. |
 | 4 | `dgate-tui --demo --snapshot` | Prints a static demo dashboard frame without requiring a database or `hc`. |
 | 5 | `dg serve --port 4747` | Starts the localhost-only SSE dashboard at `127.0.0.1:4747`; stop with `Ctrl+C`. |
 

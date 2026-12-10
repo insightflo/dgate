@@ -55,7 +55,7 @@ Why both variables matter:
 For one-shot inspection commands that should leave **no file at all**, you can point the process at SQLite's in-memory database:
 
 ```bash
-DGATE_DB_PATH=:memory: ./target/release/dg route --task-kind solo_edit --risk low --title "inspect route only" --json
+DGATE_DB_PATH=:memory: ./target/release/dg route --task-kind single_edit --risk low --title "inspect route only" --json
 ```
 
 `:memory:` is scoped to one process. Use it for dry inspection, not for a record-then-stats sequence, because the next process cannot see the previous process's memory database. The environment-variable form is also uniform across commands whose direct `--db` support differs.
@@ -162,7 +162,7 @@ No worker dispatch is required.
 
 ```bash
 ./target/release/dg route \
-  --task-kind solo_edit \
+  --task-kind single_edit \
   --risk low \
   --title "fix a small docs typo" \
   --project dgate-tutorial \
@@ -174,8 +174,8 @@ Representative output shape:
 
 ```json
 {
-  "route": "solo_edit",
-  "task_kind": "solo_edit",
+  "route": "sharp",
+  "task_kind": "single_edit",
   "risk": "low",
   "decision_api": "off",
   "reasons": ["deterministic local routing"]
@@ -190,7 +190,7 @@ A gate is a second, narrower decision: “is this route allowed to use this clas
 
 ```bash
 ./target/release/dg gate \
-  --route solo_edit \
+  --route file_select \
   --tool-class file_edit \
   --risk low \
   --project dgate-tutorial \
@@ -218,7 +218,7 @@ Use a harder case to see how immutable guards behave:
 
 ```bash
 ./target/release/dg record \
-  --route solo_edit \
+  --route file_select \
   --tool-class file_edit \
   --tool manual-edit \
   --ok 1 \
@@ -227,7 +227,7 @@ Use a harder case to see how immutable guards behave:
   --input-tokens 1200 \
   --output-tokens 300 \
   --cost-usd 0 \
-  --cost-status free \
+  --cost-status reported \
   --step tutorial-record \
   --command "manual sandbox exercise"
 ```
@@ -236,7 +236,7 @@ Record a failed outcome too, so the stats have both sides:
 
 ```bash
 ./target/release/dg record \
-  --route solo_edit \
+  --route tool_select \
   --tool-class shell \
   --tool local-test \
   --ok 0 \
@@ -259,7 +259,7 @@ Useful variations:
 
 # Machine-readable route inspection for a follow-up task
 ./target/release/dg route \
-  --task-kind solo_edit \
+  --task-kind single_edit \
   --risk low \
   --title "use recorded evidence" \
   --project dgate-tutorial \
@@ -301,11 +301,10 @@ Use this before creating parallel work. Disjoint scopes are easier to review and
 ./target/release/dg suggest-session \
   --role coder \
   --door two-way \
-  --files "docs/a.md,docs/b.md" \
-  --same-domain 1 \
+  --files 2 \
+  --same-domain \
   --session-tasks 1 \
   --session-turns 4 \
-  --compacted 0 \
   --consecutive-errors 0 \
   --json
 
@@ -313,10 +312,10 @@ Use this before creating parallel work. Disjoint scopes are easier to review and
 ./target/release/dg suggest-session \
   --role coder \
   --door two-way \
-  --files "docs/a.md" \
+  --files 1 \
   --session-tasks 5 \
   --session-turns 35 \
-  --compacted 1 \
+  --compacted \
   --consecutive-errors 2 \
   --json
 ```

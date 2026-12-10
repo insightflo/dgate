@@ -14,6 +14,6 @@
 - **검증 pi 워커 격리**: `pi --no-session` 워커는 `PI_CODING_AGENT_DIR=~/.pi/agent-verify` 환경으로 실행(세션 의존 확장 충돌 회피).
 - 전체 계약·설명: dgate 저장소 `skills/dgate/SKILL.md`.
 
-- **TODO 위치 등록**: `TODO.md` · `.sdd/`(`sdd-tool` 최초 진행 태스크) · `.todo-flow/`(`todo-flow` 후속 트랙)는 자동 감지된다. 그 외 위치에 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 `dg todo-location <위치규칙> --repo <루트>`로 등록한다(웹 대시보드 할 일 패널이 바로 읽음). 이미 등록된 저장소는 규칙을 덮어쓰지 말고 그 위치에 만든다.
+- **TODO 위치 등록**: `TODO.md` · `.sdd/`(`sdd-tool` 최초 진행 태스크) · `.todo-flow/`(`todo-flow` 후속 트랙)는 자동 감지된다. 그 외 위치에 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 `dg todo-location --repo <루트> -- "<위치규칙>"`으로 등록한다(웹 대시보드 할 일 패널이 바로 읽음). 이미 등록된 저장소는 규칙을 덮어쓰지 말고 그 위치에 만든다. `<위치규칙>`/`show`/`clear`는 공유 CLI 파서가 post-`--` 토큰을 읽으므로 반드시 `--` 뒤에 둔다.
 
 <!-- dgate:end -->

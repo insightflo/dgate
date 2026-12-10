@@ -46,12 +46,12 @@ The `~/.local/bin/*` wrappers are path-bound to the clone. They execute binaries
 ```bash
 cargo build --release --workspace
 dg setup --check --json
-dg dispatch --dry-run
+dg dispatch --task-kind explore_read --repo . --dry-run --json
 dgate-tui --demo --snapshot
 dg serve --port 4747
 ```
 
-Use `./target/release/dg` instead of `dg` when global wrappers are not installed.
+Use `./target/release/dg` instead of `dg` when global wrappers are not installed. If `strict` dispatch mode is enabled, step 3 also requires `--brief-file <path>`.
 
 ## 3. Three Adoption Modules
 
@@ -113,7 +113,7 @@ Requires `hc`:
 
 Enhanced with `hc` but partially usable without it:
 
-- `dg dispatch --dry-run` — safe local rehearsal.
+- `dg dispatch --task-kind explore_read --dry-run` — safe local rehearsal.
 - `dg pipeline init|step|status` — local state operations.
 - `dg explore` — foreground local exploration can run through a coding CLI; `--bg` uses `hc run --bg`.
 - `dg settle-orphans --no-hc` — orphan settlement without terminal reconciliation.
@@ -139,7 +139,7 @@ General CLI behavior:
 dg route --task-kind <kind> [--risk <risk>] [--title <title>] [--project <project>] [--context <text>] [--decision-api <off|shadow|on>] [--api-eval] [--roster <path>] [--profile <name>] [--json]
 ```
 
-Evaluates `sharp`/`split` routing with 0 LLM turns. `--task-kind` is required. Roster/profile input can enable cost-aware dynamic `θ_sharp`.
+Evaluates `sharp`/`split` routing with 0 LLM turns. `--task-kind` is required; valid values are `explore_read`, `code_search`, `static_check`, `single_edit`, `multi_edit`, `test_or_deploy`, and `swarm_fanout`. Roster/profile input can enable cost-aware dynamic `θ_sharp`.
 
 ### 6.2 `gate`
 
@@ -147,7 +147,7 @@ Evaluates `sharp`/`split` routing with 0 LLM turns. `--task-kind` is required. R
 dg gate --route <route> --tool-class <class> [--fork <fork_id>] [--risk <risk>] [--conversation <id>] [--project <project>] [--context <text>] [--decision-api <mode>] [--api-eval]
 ```
 
-Evaluates entry posterior, hard guards, and forced-split escalation for one route/tool-class pair. `--route` and `--tool-class` are required.
+Evaluates entry posterior, hard guards, and forced-split escalation for one route/tool-class pair. `--route` and `--tool-class` are required; valid `--route` values are `file_select`, `tool_select`, `retry_or_abort`, and `delegate_swarm`.
 
 ### 6.3 `close`
 
@@ -171,7 +171,7 @@ Refreshes a fork heartbeat TTL. `--fork` is required.
 dg record --route <route> --tool-class <class> --tool <tool> --ok <0|1> [--weight <n>] [--is-retry] [--conversation <id>] [--source <source>] [--target-hash <hash>] [--error <text>] [--step <step>] [--command <cmd>] [--dedupe <key>] [--fork <fork_id>] [--input-tokens <n>] [--output-tokens <n>] [--cache-read-tokens <n>] [--cache-write-tokens <n>] [--cost-usd <usd>] [--cost-status <status>] [--project <project>]
 ```
 
-Records one manual EWMA telemetry sample with optional token/cost metadata. Required: `--route`, `--tool-class`, `--tool`, `--ok`.
+Records one manual EWMA telemetry sample with optional token/cost metadata. Required: `--route`, `--tool-class`, `--tool`, `--ok`. Valid `--cost-status` values are `reported` and `estimated`.
 
 ### 6.6 `backprop`
 
@@ -216,10 +216,13 @@ Reconciles and then settles TTL-expired orphan forks. Parser caveat: because `--
 ### 6.11 `todo-location`
 
 ```bash
-dg todo-location <show|clear|path-spec> [--repo <dir>]
+dg todo-location [--repo <dir>]
+dg todo-location [--repo <dir>] -- show
+dg todo-location [--repo <dir>] -- clear
+dg todo-location [--repo <dir>] -- <path-spec>
 ```
 
-Registers, shows, or clears `<repo>/.herdr/todo-path` for the web TODO panel. `DG_REPO` can supply the repository default.
+Registers, shows, or clears `<repo>/.herdr/todo-path` for the web TODO panel. `DG_REPO` can supply the repository default. The `--` separator is required before `<path-spec>`, `show`, or `clear` because those tokens are read from post-`--` `args.rest`; a bare positional token before `--` exits `2`.
 
 ### 6.12 `wrap`
 
@@ -248,7 +251,7 @@ Reads cost and deduplicated execution/wait timing. Default window is 14 days.
 ### 6.15 `checkpoint`
 
 ```bash
-dg checkpoint create --worktree <dir> [--run-id <id>] [--repo <dir>] [--name <name>] [--checkpoint-root <dir>]
+dg checkpoint create --worktree <dir> --run-id <id> [--repo <dir>] [--name <name>] [--checkpoint-root <dir>]
 dg checkpoint verify --dir <checkpoint-dir>
 dg checkpoint restore --dir <checkpoint-dir> --target <dir>
 ```
@@ -298,10 +301,10 @@ Environment detection and setup wizard. Accepted flags are intentionally limited
 ### 6.20 `dispatch`
 
 ```bash
-dg dispatch [--task-kind <kind>] [--risk <risk>] [--repo <dir>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path>|--brief-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--role <role>] [--active-subleads <n>] [--max-subleads <n>] [--tree-active-coding <n>] [--after <fork_id>] [--dry-run] [--context <text>] [--decision-api <mode>] [--api-eval] [--require-worktree] [--help]
+dg dispatch --task-kind <kind> [--risk <risk>] [--repo <dir>] [--roster <path>] [--db <path>] [--run-id <id>] [--task-file <path>|--brief-file <path>] [--idx <n>] [--active-explore <n>] [--active-coding <n>] [--role <role>] [--active-subleads <n>] [--max-subleads <n>] [--tree-active-coding <n>] [--after <fork_id>] [--dry-run] [--context <text>] [--decision-api <mode>] [--api-eval] [--require-worktree] [--help]
 ```
 
-Issues a dispatch fork and worker command subject to brief, roster, ordering, and worktree-cap gates. `--dry-run` is the safe rehearsal path and uses isolated/in-memory behavior. A failed plan or worktree block exits `2`; live worker spawning requires `hc`.
+Issues a dispatch fork and worker command subject to brief, roster, ordering, and worktree-cap gates. `--task-kind` is required and accepts the same seven values as `dg route`. `--dry-run` is the safe rehearsal path and uses isolated/in-memory behavior. A failed plan or worktree block exits `2`; live worker spawning requires `hc`.
 
 ### 6.21 `dispatch-mode`
 
@@ -346,21 +349,21 @@ Recommends parallel worktree partitioning and sublead count with 0 LLM calls usi
 ### 6.26 `suggest-session`
 
 ```bash
-dg suggest-session [--role <role>] [--door <one-way|two-way>] [--files <paths>] [--same-domain <0|1>] [--queued <n>] [--session-tasks <n>] [--session-turns <n>] [--compacted] [--consecutive-errors <n>] [--project <project>] [--db <path>]
+dg suggest-session [--role <role>] [--door <one-way|two-way>] [--files <n>] [--same-domain] [--queued <n>] [--session-tasks <n>] [--session-turns <n>] [--compacted] [--consecutive-errors <n>] [--project <project>] [--db <path>]
 ```
 
-Decides ephemeral versus warm-reuse session lifecycle with 0 LLM calls. Verifier/advisor roles are always ephemeral; repeated failure, compaction, high task/turn counts, or low first-pass rate reset reuse.
+Decides ephemeral versus warm-reuse session lifecycle with 0 LLM calls. `--files` is an integer count, while `--same-domain` and `--compacted` are presence-only booleans (omit them when false; never pass separate `0`/`1` values). Verifier/advisor roles are always ephemeral; repeated failure, compaction, high task/turn counts, or low first-pass rate reset reuse.
 
 ### 6.27 `pipeline`
 
 ```bash
 dg pipeline init --fork <fork_id> --brief <path> --branch <branch> [--worktree <dir>] [--scope <paths>] [--max-reworks <n>] [--coder-model <model>] [--verifier-model <model>] [--explore-model <model>] [--skip-explore] [--with-explore] [--state-dir <dir>]
 dg pipeline step [--event <event>] [--head <sha>] [--verdict-file <path>] [--pr <n>] [--reason <text>] [--stalled] [--context-map <path>]
-dg pipeline status
+dg pipeline status --fork <fork_id>
 dg pipeline run [--max-steps <n>] [--repo <dir>] [--dry-run]
 ```
 
-Runs the deterministic 0-token sublead state machine stored under `.herdr/pipelines/<run_id>.json`. It advances `explore → coder → verifier → rework/g3 → READY_PR`. Exit `3` indicates escalation for budget exhaustion, `verdict=human`, or protocol violations. `pipeline run` drives live workers through `hc`; `--dry-run` is the safe rehearsal.
+Runs the deterministic 0-token sublead state machine stored under `.herdr/pipelines/<fork_id>.json`. It advances `explore → coder → verifier → rework/g3 → READY_PR`. Exit `3` indicates escalation for budget exhaustion, `verdict=human`, or protocol violations. `pipeline run` drives live workers through `hc`; `--dry-run` is the safe rehearsal.
 
 Parser caveat: `--skip-explore` and `--with-explore` are not currently registered as boolean flags. Prefer explicit `--skip-explore=1` or `--with-explore=1` forms when needed.
 
@@ -629,10 +632,10 @@ The brief body must remain within the dispatcher size limit of 64 KiB UTF-8, and
 | `dg serve` appears successful but the port is unavailable | Current fatal-fallback caveat can return exit `0` on bind failure | Check the printed error and verify the listener separately; choose another `--port`. |
 | `dg dispatch-mode --set bogus` appears accepted | Same fatal-fallback caveat | Re-read the mode and set exactly `off` or `strict`. |
 | `dg dispatch` exits `2` | Plan validation failed or worktree gate blocked dispatch | Inspect the plan error, brief format, worktree cap, and `--after` dependency. |
-| `dg dispatch --dry-run` cannot spawn workers | Dry-run is intentionally non-spawning | Use dry-run only as a rehearsal; live spawn requires `hc` and rostered CLIs. |
+| `dg dispatch --task-kind explore_read --dry-run` cannot spawn workers | Dry-run is intentionally non-spawning | Use dry-run only as a rehearsal; live spawn requires `hc` and rostered CLIs. |
 | `dg send` exits `1` | Message delivery was not confirmed after retries | Check `hc` availability, terminal address, and increase `--attempts` only if the terminal is alive. |
 | `dg reap` fails | `hc` missing, terminal removal failed, or owner/role input invalid | Install/select `hc` through `HC_BIN`, use `--dry-run` first, and verify owner scoping. |
-| `dg pipeline run` exits `3` | Budget exhausted, `verdict=human`, or protocol violation | Inspect `.herdr/pipelines/<run_id>.json` and the verdict evidence before retrying. |
+| `dg pipeline run` exits `3` | Budget exhausted, `verdict=human`, or protocol violation | Inspect `.herdr/pipelines/<fork_id>.json` and the verdict evidence before retrying. |
 | `dg backprop` exits `3` | Verdict invalid, stale, replayed, contradictory, or requires human judgment | Regenerate a schema-valid verdict bound to the correct fork and HEAD; do not force automation past it. |
 | `dg worktree remove` exits `4` | Checkpoint verification did not pass | Run `dg checkpoint create`/`verify` for the worktree, inspect mismatch, or restore before removal. |
 | TUI exits `2` in a pipe or CI log | Interactive mode requires a TTY | Use `dgate-tui --demo --snapshot` or run inside a real terminal. |

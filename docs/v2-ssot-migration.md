@@ -36,7 +36,7 @@ Rust v2(`crates/dgate-core`, `crates/dgate-cli`, `crates/dgate-gui`)를 dgate의
 | `src/decision/suggestSublead.ts` | `dgate-core/src/suggest_sublead.rs` |
 | `scripts/dispatch.ts` | `dgate-cli` `dispatch`·`dispatch-mode` 명령 |
 
-**근거**: `crates/dgate-core`는 v1 엔진을 1:1 포팅했고, `dgate-cli`의 `COMMANDS[22]`(`route`·`gate`·`close`·`touch`·`record`·`backprop`·`attempt`·`retro`·`settle-orphans`·`wrap`·`compact`·`stats`·`checkpoint`·`worktree`·`report`·`hook`·`setup`·`dispatch`·`dispatch-mode`·`send`·`reap`·`suggest-sublead`)는 Node `dg.ts`의 15명령 상위집합이다. 동결 대상은 신규 기능·수정 금지 — 버그 수정도 v2에만 적용한다.
+**근거**: `crates/dgate-core`는 v1 엔진을 1:1 포팅했고, `dgate-cli`의 `COMMANDS[22]`(v2 마이그레이션 완료 시점의 역사적 스냅샷이며, 현재 v2 명령 표면은 `COMMANDS[30]`으로 확장됨)(`route`·`gate`·`close`·`touch`·`record`·`backprop`·`attempt`·`retro`·`settle-orphans`·`wrap`·`compact`·`stats`·`checkpoint`·`worktree`·`report`·`hook`·`setup`·`dispatch`·`dispatch-mode`·`send`·`reap`·`suggest-sublead`)는 Node `dg.ts`의 15명령 상위집합이다. 동결 대상은 신규 기능·수정 금지 — 버그 수정도 v2에만 적용한다.
 
 ## 동결 보류 3축
 

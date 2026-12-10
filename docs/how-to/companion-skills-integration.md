@@ -232,7 +232,7 @@ If you want the simplest correct setup, use only this:
 
 ```bash
 dg setup --check --json
-dg route --task-kind solo_edit --risk low --title "small bounded task" --json
+dg route --task-kind single_edit --risk low --title "small bounded task" --json
 dg stats --cost --timing --days 7
 ```
 

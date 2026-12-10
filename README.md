@@ -97,7 +97,7 @@ dg explore "map auth middleware and test files"  # 1-line delegation to low-cost
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
-dg todo-location docs/roadmap.md --repo <dir>    # Register TODO path → picked up by web TODO pane
+dg todo-location --repo <dir> -- "docs/roadmap.md"  # Register TODO path → picked up by web TODO pane
 npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accelerated desktop app
 ```
 
@@ -226,7 +226,7 @@ Run `dgate` against any local repository via `--repo` (full multi-PR playbook in
 dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 ```
 
-- **`dg pipeline init|step|status|run`** — Deterministic **0-token state machine** eliminating ~70% mechanical sublead transition token waste ([docs/sublead-pipeline-design.md](docs/sublead-pipeline-design.md)). Drives `explore → coder → verifier (cross-model enforced) → rework/g3 → READY_PR` from `.herdr/pipelines/<run_id>.json`, exiting `3` only on budget exhaustion, `verdict=human`, or protocol violations for a 1–2 turn escalation.
+- **`dg pipeline init|step|status|run`** — Deterministic **0-token state machine** eliminating ~70% mechanical sublead transition token waste ([docs/sublead-pipeline-design.md](docs/sublead-pipeline-design.md)). Drives `explore → coder → verifier (cross-model enforced) → rework/g3 → READY_PR` from `.herdr/pipelines/<fork_id>.json`, exiting `3` only on budget exhaustion, `verdict=human`, or protocol violations for a 1–2 turn escalation.
 - **`dg suggest-sublead`** — Evaluates 3-axis signals from `decision.db` or pre-flight `--scopes <p1,p2,...>` with 0 LLM calls to recommend parallel worktree partitioning ([docs/sublead-design.md](docs/sublead-design.md)).
 - **`dg suggest-session`** — Decides **ephemeral (1-task)** vs. **warm reuse (prompt cache)** for coders with 0 LLM calls (`verifier`/`advisor` are always ephemeral; auto-resets on 2× consecutive failure, compaction, 5 tasks / 35 turns, or <70% first-pass rate).
 - **`dg merge-train`** — Serializes `READY_PR` merges under strict branch protection with CI re-check and sublead merge-blocking guards.
@@ -422,7 +422,7 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 - `cargo build --release` builds only the default members (`target/release/dg` and `target/release/dgate`).
 - `cargo build --release --workspace` builds the CLI plus `dgate-tui` and optional `dgate-gui`; this is exactly what `npm run build` runs.
 - **Optional GPUI Desktop App (`crates/dgate-gui`)**: GPU-accelerated native control app built on [gpui 0.2.2](https://www.gpui.rs/) with per-repo tabs, resizable panels, 5-role live telemetry, Sublead clusters, Decision Gate bars, and two-step confirmed worker stop (`npm run gui:build` or `npm run dgate-gui`).
-- **CI platform coverage:** macOS CI builds and tests the full workspace including `dgate-gui`; Linux and Windows CI validate `dgate-core`, `dgate-cli`, and `dgate-tui`. Treat GUI behavior outside the macOS CI-covered path as platform-dependent until locally verified.
+- **CI platform coverage:** `dgate-gui` (GPUI desktop app) is built and tested in CI on macOS (`--workspace`); Linux and Windows CI test `dgate-core`, `dgate-cli`, and `dgate-tui` only (GUI builds on Linux/Windows are platform-dependent / optional).
 
 ### Verification
 

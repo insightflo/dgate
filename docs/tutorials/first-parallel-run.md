@@ -314,51 +314,58 @@ Run the verifier against each completed worktree. The verifier must write:
 .herdr/verify/<fork>-verdict.json
 ```
 
-Use this exact JSON envelope for the verdict file. Keys are snake_case; do not substitute camelCase:
+Use this exact JSON envelope for the verdict file. Keys are snake_case; do not substitute camelCase or legacy field names:
 
 ```json
 {
+  "schema_version": 1,
   "fork_id": "fk_replace_me",
-  "verdict": "pass",
-  "head_sha": "0123456789abcdef0123456789abcdef01234567",
-  "summary": "Approved scope is implemented and evidence passes.",
-  "issues": [],
-  "evidence": [
-    "command or inspection that passed",
-    "link/path validation result"
-  ]
+  "decision": "pass",
+  "reason": "Approved scope is implemented and the required verification evidence passes.",
+  "findings": [],
+  "merge_danger": {
+    "door": "two-way",
+    "blast_radius": "low — isolated documentation update"
+  },
+  "producer_model": "producer-model-placeholder",
+  "target_head": "0123456789abcdef0123456789abcdef01234567"
 }
 ```
 
-For rework, keep the same envelope but use `verdict: "rework"` and populate `issues`:
+For rework, keep the same envelope but use `decision: "rework"` and populate `findings` with the verified severity/title/evidence triples:
 
 ```json
 {
+  "schema_version": 1,
   "fork_id": "fk_replace_me",
-  "verdict": "rework",
-  "head_sha": "0123456789abcdef0123456789abcdef01234567",
-  "summary": "One blocking requirement is not met.",
-  "issues": [
+  "decision": "rework",
+  "reason": "One verified requirement is not met.",
+  "findings": [
     {
-      "severity": "blocking",
-      "file": "docs/a.md",
-      "line": 42,
-      "message": "Required verification evidence is missing."
+      "severity": "P1",
+      "title": "Required verification evidence is missing",
+      "evidence": "The required documentation gate was not run, so there is no passing output to inspect."
     }
   ],
-  "evidence": [
-    "failing command or missing check"
-  ]
+  "merge_danger": {
+    "door": "two-way",
+    "blast_radius": "low — isolated documentation update"
+  },
+  "producer_model": "producer-model-placeholder",
+  "target_head": "0123456789abcdef0123456789abcdef01234567"
 }
 ```
 
 Field rules:
 
+- `schema_version` must be the integer `1`;
 - `fork_id` must match the dispatched fork being judged;
-- `verdict` must be exactly `pass` or `rework` for this workflow;
-- `head_sha` must be the full commit SHA at the reviewed worktree `HEAD`;
-- `issues` may be empty only for `pass`;
-- `evidence` should contain reproducible commands or concrete inspection results, not “looks good”.
+- `decision` must be one of `pass`, `rework`, `fail`, or `human` — this tutorial normally expects `pass` or `rework`;
+- `reason` must be non-empty and summarize the actual verification decision;
+- every finding must use `severity` (`P0`, `P1`, `P2`, or `info`), `title`, and `evidence`;
+- `merge_danger.door` must be `one-way` or `two-way`, and `merge_danger.blast_radius` must describe the reviewed change;
+- `producer_model` identifies the implementation model for cross-model independence checks;
+- `target_head` must be the full 40-character commit SHA at the reviewed worktree `HEAD` and must match `--expected-head` during backpropagation.
 
 Get the expected head explicitly:
 
@@ -464,7 +471,7 @@ dg worktree remove \
   --name post-verify-docs-b
 ```
 
-Exit `4` means the checkpoint gate blocked removal. Create or repair the checkpoint first; use `--force` only when you deliberately accept the data-loss risk.
+Exit `4` means the checkpoint gate blocked removal. Create or repair the checkpoint first. `--force` only passes force through to the final `git worktree remove` after the SHA-256 checkpoint gate succeeds; it never bypasses the checkpoint gate or exit `4`.
 
 ## 12. Reconcile, settle, and reap
 

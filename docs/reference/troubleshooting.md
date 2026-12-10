@@ -12,7 +12,7 @@ Before changing limits or bypassing a guard, capture the safe [1-minute zero-sec
 
 **Symptom** — The shell cannot find the binary, or only one of the CLI/TUI/GUI surfaces exists.
 
-**Root cause** — The binary was not built, was built into a target directory not on `PATH`, or the workspace build omitted the GUI target. On Windows/Linux, GUI dependencies or the GUI binary may be absent even when the CLI works.
+**Root cause** — The binary was not built, was built into a target directory not on `PATH`, or the workspace build omitted the GUI target. The platform support contract is: `dgate-gui` (GPUI desktop app) is built and tested in CI on macOS (`--workspace`); Linux and Windows CI test `dgate-core`, `dgate-cli`, and `dgate-tui` only (GUI builds on Linux/Windows are platform-dependent / optional).
 
 **Verify**
 
@@ -38,7 +38,7 @@ ls -l target/release/dg target/release/dgate-tui target/release/dgate-gui 2>/dev
    hash -r 2>/dev/null || true
    ```
 
-4. If only the GUI is missing on Windows/Linux, treat it as a platform/build-target issue rather than a CLI database problem.
+4. If only the GUI is missing on Windows/Linux, treat it as an optional platform-dependent GUI build issue rather than a CLI database problem; CI covers the GUI workspace build on macOS.
 
 ### Moved repository or `cargo clean` broke path-bound wrappers
 
@@ -184,7 +184,7 @@ printf 'PATH=%s\n' "$PATH"
 
 ```sh
 dg dispatch-mode
-dg dispatch --dry-run --task-kind coding --risk medium --brief-file path/to/brief.md
+dg dispatch --task-kind multi_edit --risk medium --brief-file path/to/brief.md --dry-run
 ```
 
 Check whether the brief contains all required sections and merge-danger metadata.
@@ -340,7 +340,7 @@ git -C /path/to/worktree rev-parse HEAD
 cat /path/to/verdict.json
 ```
 
-Compare `head_sha` in the verdict with the current expected head. Do not expose secret contents if any logs are embedded.
+Compare `target_head` in the verdict with the current expected head. Do not expose secret contents if any logs are embedded.
 
 **Fix**
 
@@ -355,7 +355,7 @@ Compare `head_sha` in the verdict with the current expected head. Do not expose 
 
 **Root cause** — The verifier and producer are in the same model family, so the verifier is not independent enough for the fail-closed verification contract.
 
-**Verify** — Inspect `producer_model` and `verifier_model` in the verdict JSON and the configured `HERDR_CODER_MODEL` / `HERDR_VERIFIER_MODEL` values.
+**Verify** — Inspect `producer_model` in the verdict JSON and the verifier model selected through the active roster, pipeline metadata, or `HERDR_VERIFIER_MODEL`/`HERDR_MODEL` defaults.
 
 **Fix**
 
@@ -367,16 +367,16 @@ Compare `head_sha` in the verdict with the current expected head. Do not expose 
 
 **Symptom** — `dg backprop --verdict-file` rejects the file or automation cannot parse it.
 
-**Root cause** — Required fields are missing or malformed: `verdict`, `summary`, `head_sha`, `verifier_model`, `producer_model`, `findings`, or `checks`.
+**Root cause** — Required fields are missing or malformed: `schema_version`, `fork_id`, `decision`, `reason`, `findings`, `merge_danger`, `producer_model`, or `target_head`.
 
 **Verify** — Compare the file with [Configuration Schemas](./configuration-schemas.md#4-verdict-json) and validate that it is strict JSON.
 
 **Fix**
 
 1. Regenerate the verdict using the required schema.
-2. Ensure every check marked `pass` was actually executed.
-3. Keep blocking findings incompatible with a `pass` verdict.
-4. Never repair a failed verification by editing only the verdict label.
+2. Use `schema_version: 1`, a `decision` of `pass`/`rework`/`fail`/`human`, a non-empty `reason`, and findings whose severities are limited to `P0`, `P1`, `P2`, or `info`.
+3. Bind `target_head` to the exact reviewed 40-character git commit SHA and `fork_id` to the fork passed to `dg backprop`.
+4. Never repair a failed verification by editing only the decision label.
 
 ### Pass was verified but `closed_by` remains open
 
@@ -404,23 +404,23 @@ dg retro --fork <fork-id>
 **Verify**
 
 ```sh
-dg checkpoint verify --worktree /path/to/worktree
+dg checkpoint verify --dir /path/to/checkpoint-dir
 ```
 
-Use the same `--run-id`, `--repo`, `--name`, or `--checkpoint-root` values originally used if the checkpoint is not in the default location.
+Use the same `--checkpoint-root` value originally used if the checkpoint is not in the default location.
 
 **Fix**
 
 1. Create a checkpoint if none exists:
 
    ```sh
-   dg checkpoint create --worktree /path/to/worktree
+   dg checkpoint create --worktree /path/to/worktree --run-id <run-id>
    ```
 
 2. Verify it:
 
    ```sh
-   dg checkpoint verify --worktree /path/to/worktree
+   dg checkpoint verify --dir /path/to/checkpoint-dir
    ```
 
 3. Only then retry:
@@ -570,6 +570,23 @@ dg settle-orphans --no-hc=1
 ```
 
 If a command rejects that form, avoid trailing placement and validate with `--dry-run` where available.
+
+### `dg todo-location` reports an unexpected positional argument
+
+**Symptom** — Placing `show`, `clear`, or a spec immediately after `dg todo-location` (before `--`) exits `2` with an unexpected-positional-argument usage error.
+
+**Root cause** — Unlike the two-stage command families, `todo-location` reads its mode/spec from tokens after `--` (`args.rest`). A bare positional token before `--` is rejected by the shared parser.
+
+**Verify / Fix**
+
+```sh
+dg todo-location --repo /path/to/repo
+dg todo-location --repo /path/to/repo -- show
+dg todo-location --repo /path/to/repo -- "docs/roadmap.md"
+dg todo-location --repo /path/to/repo -- clear
+```
+
+Use the first form to inspect the current registration. Put the spec or explicit `show`/`clear` mode only after `--`.
 
 ### Unknown flags are silently ignored
 

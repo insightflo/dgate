@@ -57,7 +57,7 @@ final gate / G3
 accepted, rework, or escalation
 ```
 
-`ExploreRunning` is a real automatic phase when context is insufficient. The other names above are operator vocabulary for the lifecycle; always treat `dg pipeline status` output as the authoritative persisted state.
+`ExploreRunning` is a real automatic phase when context is insufficient. The other names above are operator vocabulary for the lifecycle; always treat `dg pipeline status --fork <fork-id>` output as the authoritative persisted state.
 
 Important boundary: the pipeline does **not** replace the coder or verifier. It records and sequences what happened. Workers still run through `hc`, `dg wrap`, or your chosen supervised launcher.
 
@@ -132,7 +132,7 @@ dg pipeline init \
   --fork fk_replace_me \
   --brief /path/to/repo/.herdr/briefs/docs-a.md \
   --branch feat/docs-a \
-  --skip-explore 1
+  --skip-explore=1
 ```
 
 or:
@@ -142,7 +142,7 @@ dg pipeline init \
   --fork fk_replace_me \
   --brief /path/to/repo/.herdr/briefs/docs-a.md \
   --branch feat/docs-a \
-  --with-explore 1
+  --with-explore=1
 ```
 
 Keep them before the next `--flag`; do not place a bare positional word immediately after them. See [Troubleshooting](../reference/troubleshooting.md) for parser-edge updates.
@@ -152,7 +152,7 @@ Keep them before the next `--flag`; do not place a bare positional word immediat
 Use:
 
 ```bash
-dg pipeline status
+dg pipeline status --fork <fork-id>
 ```
 
 If you initialized a custom state location, inspect with the same state location used by the run. Treat status as the control-plane view; do not hand-edit state files unless you are deliberately repairing a corrupted experiment.
@@ -354,12 +354,11 @@ Use before reusing a warm agent session.
 dg suggest-session \
   --role coder \
   --door two-way \
-  --files "docs/a.md,docs/b.md" \
-  --same-domain 1 \
+  --files 2 \
+  --same-domain \
   --queued 1 \
   --session-tasks 2 \
   --session-turns 12 \
-  --compacted 0 \
   --consecutive-errors 0 \
   --json
 ```
@@ -399,7 +398,7 @@ If any reset line is crossed, start a fresh session. Warm reuse is an optimizati
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| `missing value for --skip-explore` / `--with-explore` | boolean parser edge | use explicit `1` value and keep another `--flag` after it |
+| `missing value for --skip-explore` / `--with-explore` | boolean parser edge | use the explicit `--skip-explore=1` or `--with-explore=1` form and keep another `--flag` after it |
 | pipeline escalates with exit `3` | rework/failure boundary reached | inspect evidence; do not blindly retry |
 | merge train exits `2` immediately | `HERDR_ROLE=sublead` | escalate landing to lead/human owner |
 | merge train never finishes | CI polling timeout or unavailable checks | use `--dry-run`, adjust polling/timeout, inspect CI externally |
