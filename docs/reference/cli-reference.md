@@ -697,7 +697,7 @@ dg worktree remove --worktree <path> [--repo <path>] [--run-id <id>] [--name <na
 |---|---:|---|---|
 | `--worktree` | path | **required** | Worktree path to remove. |
 | `--repo` | path | current repository/default resolution | Repository path. |
-| `--run-id` | string | required for `create` | Run identifier. |
+| `--run-id` | string | none documented | Optional run identifier used to select the relevant checkpoint. |
 | `--name` | string | none documented | Checkpoint name. |
 | `--checkpoint-root` | path | conventional checkpoint root | Override checkpoint root. |
 | `--force` | boolean | off | Passed only to `git worktree remove`; **does not bypass** the checkpoint gate. |
