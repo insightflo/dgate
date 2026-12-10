@@ -282,7 +282,7 @@ dg todo-location --repo /path/to/repo -- clear
 
 ## 7. Pipeline state JSON
 
-**Path convention:** `.herdr/pipelines/<fork_id>.json`
+**Path convention:** `.herdr/pipelines/<run_id>.json` (`run_id` defaults to `fork_id`, so in typical runs this is `.herdr/pipelines/<fork_id>.json`)
 
 **Purpose:** engine-owned state machine for `dg pipeline init`, `step`, `status`, and `run`. It connects a fork, brief, branch, optional explore phase, implementation, independent verification, rework/escalation, and merge handoff.
 
@@ -308,18 +308,18 @@ Matches `PipelineState` serialized by `crates/dgate-core/src/pipeline.rs` and [S
   "context_map_path": ".herdr/context/fk_pipe1-map.md",
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "last_verdict_path": ".herdr/verify/fk_pipe1-verdict.json",
-  "pr_number": null,
   "history": [
     {
       "from": "init",
       "event": "init",
       "to": "coder_running",
-      "action": "spawn_coder",
-      "note": null
+      "action": "spawn_coder"
     }
   ]
 }
 ```
+
+Optional fields with `skip_serializing_if = Option::is_none` (`pr_number`, `escalation_reason`, `explore_model`, `context_map_path`, `note`, etc.) are omitted from the serialized JSON when unset.
 
 ### Lifecycle and transitions
 
@@ -348,14 +348,16 @@ init
 | `worktree_path` | engine | string/null | Optional isolated worktree path (`--worktree`). |
 | `branch` | engine | string | Branch supplied at initialization (`--branch`). |
 | `scope_glob` | engine | string/null | Optional scope glob constraint (`--scope`). |
-| `phase` | engine | string | Current engine-owned phase (`init`, `explore_running`, `coder_running`, `verifier_running`, `rework_pending`, `gate3_pending`, `ready_pr`, `escalated`). Do not hand-edit. |
+| `phase` | engine | string | Current engine-owned phase (`init`, `explore_running`, `coder_running`, `verifier_running`, `rework_pending`, `advisor_g3_running`, `ready_pr`, `escalated`, `failed`). Do not hand-edit. |
 | `attempt` | engine | integer | Rework/attempt counter consumed by the state machine. |
 | `max_reworks` | engine | integer | Rework limit supplied at initialization (default `2`). |
-| `coder_model` / `verifier_model` / `explore_model` | engine | string/null | Flat optional model identifiers for coder, verifier, and explore stages. |
-| `context_map_path` | engine | string/null | Path to the exploration context map produced during `explore_running`. |
-| `head_sha` | engine | string/null | Latest commit SHA observed from coder completion. |
-| `last_verdict_path` | engine | string/null | Path to the latest verifier verdict JSON passed via `--verdict-file`. |
-| `pr_number` | engine | integer/null | Pull request number recorded on `g3-pass --pr`. |
+| `coder_model` / `verifier_model` | engine | string | Flat model identifiers for coder and verifier stages. |
+| `explore_model` | engine | string (optional) | Flat optional model identifier for the explore stage (omitted when unset). |
+| `context_map_path` | engine | string (optional) | Path to the exploration context map produced during `explore_running`. |
+| `head_sha` | engine | string (optional) | Latest commit SHA observed from coder completion. |
+| `last_verdict_path` | engine | string (optional) | Path to the latest verifier verdict JSON passed via `--verdict-file`. |
+| `pr_number` | engine | integer (optional) | Pull request number recorded on `g3-pass --pr` (omitted when unset). |
+| `escalation_reason` | engine | string (optional) | Reason recorded when entering `escalated` phase (omitted when unset). |
 | `history` | engine | array | Append-only deterministic transition entries (`from`, `event`, `to`, `action`, optional `note`; no timestamps). |
 
 **Safety rule:** do not repair a pipeline by editing this JSON unless a maintainer has explicitly chosen state surgery as the recovery plan. Prefer `status`, valid `step` events, `run --dry-run`, or recreating the fork state.

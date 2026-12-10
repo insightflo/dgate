@@ -336,6 +336,7 @@ test("R10-06: JSON config samples and roster example parse cleanly with zero ang
     ["broken pre-'--' todo-location positional subcommand", /\bdg todo-location\s+(?:show|clear)\b/],
     ["unsafe trailing bare settle-orphans --no-hc", /\bdg settle-orphans\s+(?:[^\n`]*\s)?--no-hc(?:\s*$|\s*`|\s*\])/m],
     ["optional brackets on required pipeline --fork", /\bdg pipeline (?:step|run|status)\b[^\n]*\[--fork\b/],
+    ["nonexistent pipeline phase gate3_pending", /\bgate3_pending\b/],
   ];
   const regressionFindings = [];
   for (const relPath of onboardingDocs) {
@@ -353,6 +354,9 @@ test("R10-06: JSON config samples and roster example parse cleanly with zero ang
       const verdictSection = text.slice(text.indexOf("## 4."), text.indexOf("## 5."));
       if (/"head_sha"\s*:/.test(verdictSection)) {
         regressionFindings.push(`${relPath} §4: invented verdict head_sha key`);
+      }
+      if (!text.includes("advisor_g3_running")) {
+        regressionFindings.push(`${relPath} §7: missing real pipeline phase advisor_g3_running`);
       }
     }
     // Ensure every fenced example of `dg pipeline step|run|status` includes required `--fork`
