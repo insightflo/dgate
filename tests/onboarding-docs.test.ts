@@ -324,20 +324,52 @@ test("R10-06: JSON config samples and roster example parse cleanly with zero ang
     ".herdr/roles/lead.md",
     ".herdr/roster.example.json",
     "skills/dgate/AGENTS-BLOCK.md",
+    "skills/dgate/SKILL.md",
   ]).filter(exists);
   const forbiddenRegressionPatterns = [
     ["invented enum value solo_edit", /\bsolo_edit\b/],
     ["invented enum value code.write", /\bcode\.write\b/],
     ["invented enum value rt_example", /\brt_example\b/],
     ["invented free cost status", /--cost-status(?:\s+|=)free\b/],
-    ["invented verdict head_sha key", /"head_sha"\s*:/],
     ["invented roster workers key", /"workers"\s*:/],
+    ["broken checkpoint verify --worktree flag", /\bdg checkpoint verify\b[^\n]*--worktree\b/],
+    ["broken pre-'--' todo-location positional subcommand", /\bdg todo-location\s+(?:show|clear)\b/],
+    ["unsafe trailing bare settle-orphans --no-hc", /\bdg settle-orphans\s+(?:[^\n`]*\s)?--no-hc(?:\s*$|\s*`|\s*\])/m],
+    ["optional brackets on required pipeline --fork", /\bdg pipeline (?:step|run|status)\b[^\n]*\[--fork\b/],
   ];
   const regressionFindings = [];
   for (const relPath of onboardingDocs) {
     const text = readText(relPath);
     for (const [label, pattern] of forbiddenRegressionPatterns) {
       if (pattern.test(text)) regressionFindings.push(`${relPath}: ${label}`);
+    }
+    // Check Verdict JSON sections never use invented "head_sha" (PipelineState legitimately has head_sha)
+    if (relPath === "docs/tutorials/first-parallel-run.md" || relPath === "docs/reference/troubleshooting.md") {
+      if (/"head_sha"\s*:/.test(text)) {
+        regressionFindings.push(`${relPath}: invented verdict head_sha key`);
+      }
+    }
+    if (relPath === "docs/reference/configuration-schemas.md") {
+      const verdictSection = text.slice(text.indexOf("## 4."), text.indexOf("## 5."));
+      if (/"head_sha"\s*:/.test(verdictSection)) {
+        regressionFindings.push(`${relPath} §4: invented verdict head_sha key`);
+      }
+    }
+    // Ensure every fenced example of `dg pipeline step|run|status` includes required `--fork`
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^dg pipeline (?:step|run|status)(?:\s|$)/.test(trimmed)) {
+        let block = trimmed;
+        let j = i;
+        while (block.endsWith("\\") && j + 1 < lines.length) {
+          j++;
+          block += " " + lines[j].trim();
+        }
+        if (!block.includes("--fork")) {
+          regressionFindings.push(`${relPath}:${i + 1}: dg pipeline step|run|status missing required --fork`);
+        }
+      }
     }
   }
   assert.deepEqual(regressionFindings, []);

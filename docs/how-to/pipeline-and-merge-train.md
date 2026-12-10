@@ -165,12 +165,13 @@ Use when the coder completed its child process successfully and produced the exp
 
 ```bash
 dg pipeline step \
+  --fork fk_replace_me \
   --event coder-ok \
   --head "$(git -C /tmp/repo-docs-a rev-parse HEAD)" \
   --context-map /path/to/repo/.herdr/context/task-map.md
 ```
 
-Useful flags include `--head`, `--reason`, `--stalled`, and `--context-map` depending on what the coder session observed.
+`--fork` and `--event` are required; useful optional flags include `--head`, `--reason`, `--stalled`, and `--context-map` depending on what the coder session observed.
 
 ### 6.2 `coder-fail`
 
@@ -178,6 +179,7 @@ Use when the coder child process failed, stalled permanently, or could not produ
 
 ```bash
 dg pipeline step \
+  --fork fk_replace_me \
   --event coder-fail \
   --reason "coder exited before verification artifacts were produced"
 ```
@@ -190,6 +192,7 @@ Use after the verifier writes the verdict JSON.
 
 ```bash
 dg pipeline step \
+  --fork fk_replace_me \
   --event verdict \
   --head "$(git -C /tmp/repo-docs-a rev-parse HEAD)" \
   --verdict-file /path/to/repo/.herdr/verify/fk_replace_me-verdict.json
@@ -203,6 +206,7 @@ Use when the final gate accepts the verified result.
 
 ```bash
 dg pipeline step \
+  --fork fk_replace_me \
   --event g3-pass \
   --head "$(git -C /tmp/repo-docs-a rev-parse HEAD)" \
   --pr 123
@@ -216,6 +220,7 @@ Use when the final gate rejects the result.
 
 ```bash
 dg pipeline step \
+  --fork fk_replace_me \
   --event g3-fail \
   --reason "post-verification integration gate failed"
 ```
@@ -240,6 +245,7 @@ Repeatedly rerunning the same failing transition without new evidence is exactly
 
 ```bash
 dg pipeline run \
+  --fork fk_replace_me \
   --repo /path/to/repo \
   --max-steps 20 \
   --dry-run
@@ -249,6 +255,7 @@ Flags:
 
 | Flag | Default | Meaning |
 |---|---:|---|
+| `--fork <fork-id>` | **required** | pipeline fork identifier to advance |
 | `--max-steps <n>` | `20` | maximum deterministic transitions to attempt |
 | `--repo <dir>` | current repo context | repository scope |
 | `--dry-run` | off | preview transitions without mutating state |
@@ -256,7 +263,7 @@ Flags:
 Run a real pass only after the dry run matches your mental model:
 
 ```bash
-dg pipeline run --repo /path/to/repo --max-steps 20
+dg pipeline run --fork fk_replace_me --repo /path/to/repo --max-steps 20
 ```
 
 ## 9. Serial PR landing with `dg merge-train`

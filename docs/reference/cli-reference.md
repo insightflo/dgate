@@ -38,7 +38,7 @@ Rules and verified quirks:
 1. Duplicate flags and missing values are usage errors (`exit 2`).
 2. `--json` or `--json=1` enables JSON. `--json=true` does **not** enable JSON; it silently falls back to human output because only the literal value `1` is accepted.
 3. Unknown flags are silently stored and ignored by most commands. `dg setup` and `dg dispatch` are stricter and reject unsupported flags.
-4. `--no-hc`, `--skip-explore`, and `--with-explore` are parsed by their commands but are missing from the shared boolean-flag table. Avoid leaving them as the final token. Prefer `--no-hc=1`, `--skip-explore=1`, or `--with-explore=1`, or place another flag after them.
+4. `--no-hc`, `--skip-explore`, and `--with-explore` are parsed by their commands but are missing from the shared boolean-flag table. Always pass `=1` (`--no-hc=1`, `--skip-explore=1`, `--with-explore=1`) — leaving them as the final bare token or placing another `--flag` immediately after them triggers a `missing value` usage error (`exit 2`).
 5. `--` terminates option parsing. It is required when passing a wrapped command to `dg wrap`.
 
 ### The `DgError::Fatal` exit-0 caveat
@@ -507,18 +507,20 @@ dg pipeline init --fork <fork-id> --brief <path> --branch <branch> [--worktree <
 #### `dg pipeline step`
 
 ```text
-dg pipeline step [--event <event>] [--head <sha>] [--verdict-file <path>] [--pr <number-or-url>] [--reason <text>] [--stalled] [--context-map <map>]
+dg pipeline step --fork <fork-id> --event <coder-ok|coder-fail|verdict|g3-pass|g3-fail> [--head <sha>] [--verdict-file <path>] [--pr <number-or-url>] [--reason <text>] [--stalled] [--context-map <map>] [--state-dir <path>]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--event` | string | none documented | Pipeline event/transition trigger. |
+| `--fork` | string | **required** | Fork identifier whose pipeline state is advanced. |
+| `--event` | string | **required** | Pipeline event/transition trigger (`coder-ok\|coder-fail\|verdict\|g3-pass\|g3-fail`). |
 | `--head` | sha | none documented | Observed HEAD SHA. |
 | `--verdict-file` | path | none documented | Verifier verdict JSON. |
 | `--pr` | string/integer | none documented | Pull request identifier. |
 | `--reason` | string | none documented | Transition or escalation reason. |
 | `--stalled` | boolean | off | Mark stalled state. |
 | `--context-map` | string/path | none documented | Additional context map input. |
+| `--state-dir` | path | `.herdr/pipelines` | Pipeline state directory override. |
 
 #### `dg pipeline status`
 
@@ -531,13 +533,15 @@ dg pipeline status --fork <fork-id> [--state-dir <path>]
 #### `dg pipeline run`
 
 ```text
-dg pipeline run [--max-steps <n>] [--repo <path>] [--dry-run]
+dg pipeline run --fork <fork-id> [--max-steps <n>] [--repo <path>] [--state-dir <path>] [--dry-run]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
+| `--fork` | string | **required** | Fork identifier whose pipeline state machine is driven. |
 | `--max-steps` | integer | `20` | Maximum automatic transitions in one run. |
 | `--repo` | path | current repository/default resolution | Repository path. |
+| `--state-dir` | path | `.herdr/pipelines` | Pipeline state directory override. |
 | `--dry-run` | boolean | off | Simulate without writing pipeline state. |
 
 Exit codes for the family: `0` success; `1` operational failure; `2` usage error; `3` fail-closed verification/escalation. Fatal errors may use the exit-0 fallback before pipeline execution.
@@ -555,7 +559,7 @@ dg pipeline init \
   --skip-explore=1
 
 dg pipeline status --fork fk_example
-dg pipeline run --repo . --max-steps 20 --dry-run
+dg pipeline run --fork fk_example --repo . --max-steps 20 --dry-run
 ```
 
 ### `dg merge-train`

@@ -116,7 +116,7 @@ Enhanced with `hc` but partially usable without it:
 - `dg dispatch --task-kind explore_read --dry-run` — safe local rehearsal.
 - `dg pipeline init|step|status` — local state operations.
 - `dg explore` — foreground local exploration can run through a coding CLI; `--bg` uses `hc run --bg`.
-- `dg settle-orphans --no-hc` — orphan settlement without terminal reconciliation.
+- `dg settle-orphans --no-hc=1` — orphan settlement without terminal reconciliation (use `=1` because `--no-hc` is not in the shared boolean table).
 - `dg serve` — read-only dashboard works standalone; Lead steering/control requires `hc`.
 - `dgate-gui` — monitoring works standalone; worker stop uses `hc kill`.
 
@@ -208,7 +208,7 @@ Reconciles finished `hc` terminals with open forks by exit code. This operation 
 ### 6.10 `settle-orphans`
 
 ```bash
-dg settle-orphans [--no-hc]
+dg settle-orphans [--no-hc=1]
 ```
 
 Reconciles and then settles TTL-expired orphan forks. Parser caveat: because `--no-hc` is not currently registered as a boolean flag, prefer `--no-hc=1` when using it.
@@ -357,10 +357,10 @@ Decides ephemeral versus warm-reuse session lifecycle with 0 LLM calls. `--files
 ### 6.27 `pipeline`
 
 ```bash
-dg pipeline init --fork <fork_id> --brief <path> --branch <branch> [--worktree <dir>] [--scope <paths>] [--max-reworks <n>] [--coder-model <model>] [--verifier-model <model>] [--explore-model <model>] [--skip-explore] [--with-explore] [--state-dir <dir>]
-dg pipeline step [--event <event>] [--head <sha>] [--verdict-file <path>] [--pr <n>] [--reason <text>] [--stalled] [--context-map <path>]
-dg pipeline status --fork <fork_id>
-dg pipeline run [--max-steps <n>] [--repo <dir>] [--dry-run]
+dg pipeline init --fork <fork_id> --brief <path> --branch <branch> [--worktree <dir>] [--scope <paths>] [--max-reworks <n>] [--coder-model <model>] [--verifier-model <model>] [--explore-model <model>] [--skip-explore=1] [--with-explore=1] [--state-dir <dir>]
+dg pipeline step --fork <fork_id> --event <coder-ok|coder-fail|verdict|g3-pass|g3-fail> [--head <sha>] [--verdict-file <path>] [--pr <n>] [--reason <text>] [--stalled] [--context-map <path>] [--state-dir <dir>]
+dg pipeline status --fork <fork_id> [--state-dir <dir>]
+dg pipeline run --fork <fork_id> [--max-steps <n>] [--repo <dir>] [--state-dir <dir>] [--dry-run]
 ```
 
 Runs the deterministic 0-token sublead state machine stored under `.herdr/pipelines/<fork_id>.json`. It advances `explore → coder → verifier → rework/g3 → READY_PR`. Exit `3` indicates escalation for budget exhaustion, `verdict=human`, or protocol violations. `pipeline run` drives live workers through `hc`; `--dry-run` is the safe rehearsal.

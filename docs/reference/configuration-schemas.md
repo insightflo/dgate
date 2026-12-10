@@ -216,10 +216,10 @@ For a rework decision, `findings` carries machine-actionable evidence:
 | `findings[].severity` | per finding | string | Finding severity. | Must be one of `P0`, `P1`, `P2`, or `info`. |
 | `findings[].title` | per finding | string | Short finding label. | Should be actionable. |
 | `findings[].evidence` | per finding | string | Reproducible evidence or impact summary. | Do not include secrets. |
-| `merge_danger` | yes | object | Merge-risk classification carried from the verified brief. | Required object. |
-| `merge_danger.door` | yes | string | Change reversibility class. | Must be `one-way` or `two-way`. |
-| `merge_danger.blast_radius` | yes | string | Concise blast-radius description. | Keep factual and scope-specific. |
-| `producer_model` | yes | string | Model that produced the implementation. | Used for independent-verification validation. |
+| `merge_danger` | conditional (required in `strict` mode) | object | Merge-risk classification carried from the verified brief. | Optional in non-strict validation (`Option` in `verdict.rs`), required in `strict` dispatch mode (matches `docs/decision-gate-references.md`). |
+| `merge_danger.door` | when `merge_danger` present | string | Change reversibility class. | Must be `one-way` or `two-way`. |
+| `merge_danger.blast_radius` | when `merge_danger` present | string | Concise blast-radius description. | Keep factual and scope-specific. |
+| `producer_model` | conditional (required for sublead backprop; recommended otherwise) | string | Model that produced the implementation. | Optional in standalone `verdict.rs`, enforced for sublead cross-model backprop to verify model-family separation. |
 | `target_head` | yes | string | Full 40-character git commit SHA reviewed by the verifier. | Must match `--expected-head`; drift invalidates the verdict for protected automation. |
 
 Do not add legacy outcome, summary, reviewed-head, issue-list, or check-list keys as substitutes for this contract. Evidence belongs in `reason` and `findings[].evidence`; large logs should remain outside the verdict and be referenced in operator-facing artifacts. A `pass` verdict is not fully closed until `dg backprop` records it; otherwise ownership can remain open. See [Troubleshooting](./troubleshooting.md#verification--backprop-exit-3).
@@ -288,34 +288,34 @@ dg todo-location --repo /path/to/repo -- clear
 
 ### Annotated shape
 
+Matches `PipelineState` serialized by `crates/dgate-core/src/pipeline.rs` and [Sublead Pipeline Design](../sublead-pipeline-design.md). Wall-clock timestamps are intentionally omitted (`시각 미포함`) to keep state transitions deterministic, and models are flat top-level fields (no nested `models` or `explore` objects):
+
 ```jsonc
 {
-  "version": 1,
-  "fork_id": "fork-placeholder",
-  "brief": "relative/brief/path.md",
-  "branch": "feature/branch-placeholder",
-  "worktree": "optional-worktree-placeholder",
-  "scope": "optional-scope-placeholder",
-  "phase": "engine-owned-phase",
+  "schema_version": 1,
+  "run_id": "fk_pipe1",
+  "fork_id": "fk_pipe1",
+  "brief_path": ".herdr/briefs/p1.md",
+  "worktree_path": "/abs/wt",
+  "branch": "feat/p1",
+  "scope_glob": "docs/*",
+  "phase": "verifier_running",
+  "attempt": 0,
   "max_reworks": 2,
-  "models": {
-    "coder": "coder-model-placeholder",
-    "verifier": "verifier-model-placeholder",
-    "explore": "explore-model-placeholder"
-  },
-  "explore": {
-    "skip": false,
-    "with": true
-  },
-  "head": "0123456789abcdef0123456789abcdef01234567",
-  "pr": null,
-  "reworks": 0,
-  "transitions": [
+  "coder_model": "swe-2-1-max",
+  "verifier_model": "deepseek-v4.1-flash",
+  "explore_model": "deepseek-v4.1-flash",
+  "context_map_path": ".herdr/context/fk_pipe1-map.md",
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "last_verdict_path": ".herdr/verify/fk_pipe1-verdict.json",
+  "pr_number": null,
+  "history": [
     {
-      "event": "engine-event-placeholder",
-      "at": "timestamp-placeholder",
-      "reason": "optional-reason",
-      "context_map": "optional-context-map"
+      "from": "init",
+      "event": "init",
+      "to": "coder_running",
+      "action": "spawn_coder",
+      "note": null
     }
   ]
 }
@@ -326,35 +326,37 @@ dg todo-location --repo /path/to/repo -- clear
 At operator level, the lifecycle is:
 
 ```text
-initialized
-  → optional exploration
-  → implementation/coding
-  → independent verification
-  → pass-to-merge handoff
-    or rework
-    or escalation after repeated/blocked failure
+init
+  → optional explore_running
+  → coder_running
+  → verifier_running
+  → ready_pr (via g3-pass)
+    or rework_pending
+    or escalated after repeated/blocked failure
 ```
 
-`dg pipeline step` records transition inputs such as `--event`, `--head`, `--verdict-file`, `--pr`, `--reason`, `--stalled`, and `--context-map`. `dg pipeline run` advances the state machine up to `--max-steps` (default 20). Verification escalation is fail-closed and can exit 3.
+`dg pipeline step --fork <fork-id> --event <event>` records transition inputs (`--head`, `--verdict-file`, `--pr`, `--reason`, `--stalled`, `--context-map`). `dg pipeline run --fork <fork-id>` advances the state machine up to `--max-steps` (default 20). Verification escalation is fail-closed and exits `3`.
 
 ### Field table
 
 | Field | Owner | Type | Meaning |
 |---|---|---|---|
-| `version` | engine | integer | State format version. |
+| `schema_version` | engine | integer | Must be `1`; loader rejects any other version. |
+| `run_id` | engine | string | Run identifier (defaults to `fork_id` when unset). |
 | `fork_id` | engine | string | Owning fork identifier; comes from required `pipeline init --fork`. |
-| `brief` | engine | string | Brief path supplied at initialization. |
-| `branch` | engine | string | Branch supplied at initialization. |
-| `worktree` | engine | string/null | Optional isolated worktree path. |
-| `scope` | engine | string/null | Optional scope constraint. |
-| `phase` | engine | string | Current engine-owned phase. Do not hand-edit. |
-| `max_reworks` | engine | integer | Rework budget supplied at initialization. |
-| `models` | engine | object | Model selections for coder/verifier/explore. |
-| `explore.skip` / `explore.with` | engine | boolean | Whether exploration was skipped or explicitly enabled. The CLI flags have the trailing-boolean parser quirk documented in troubleshooting. |
-| `head` | engine | string/null | Current head associated with verification/transition state. |
-| `pr` | engine | string/integer/null | Pull-request identity after merge handoff exists. |
-| `reworks` | engine | integer | Count of rework cycles consumed. |
-| `transitions` | engine | array | Append-only audit trail of accepted step events. |
+| `brief_path` | engine | string | Brief path supplied at initialization (`--brief`). |
+| `worktree_path` | engine | string/null | Optional isolated worktree path (`--worktree`). |
+| `branch` | engine | string | Branch supplied at initialization (`--branch`). |
+| `scope_glob` | engine | string/null | Optional scope glob constraint (`--scope`). |
+| `phase` | engine | string | Current engine-owned phase (`init`, `explore_running`, `coder_running`, `verifier_running`, `rework_pending`, `gate3_pending`, `ready_pr`, `escalated`). Do not hand-edit. |
+| `attempt` | engine | integer | Rework/attempt counter consumed by the state machine. |
+| `max_reworks` | engine | integer | Rework limit supplied at initialization (default `2`). |
+| `coder_model` / `verifier_model` / `explore_model` | engine | string/null | Flat optional model identifiers for coder, verifier, and explore stages. |
+| `context_map_path` | engine | string/null | Path to the exploration context map produced during `explore_running`. |
+| `head_sha` | engine | string/null | Latest commit SHA observed from coder completion. |
+| `last_verdict_path` | engine | string/null | Path to the latest verifier verdict JSON passed via `--verdict-file`. |
+| `pr_number` | engine | integer/null | Pull request number recorded on `g3-pass --pr`. |
+| `history` | engine | array | Append-only deterministic transition entries (`from`, `event`, `to`, `action`, optional `note`; no timestamps). |
 
 **Safety rule:** do not repair a pipeline by editing this JSON unless a maintainer has explicitly chosen state surgery as the recovery plan. Prefer `status`, valid `step` events, `run --dry-run`, or recreating the fork state.
 

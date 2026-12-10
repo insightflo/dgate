@@ -160,7 +160,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
 
 ### 운영 정리·직렬 착륙 명령 (shipped v2)
 
-- **고아·종료 정산**: `dg reconcile`은 종료된 `hc` 터미널의 exit 코드를 열린 fork에 반영하고, `dg settle-orphans`는 reconcile 후 TTL 만료 고아를 정산한다(`--no-hc`로 hc 없이 DB만 정리). 끝난 터미널 일괄 정리는 `dg reap --minutes 30`(dry-run 지원)이다.
+- **고아·종료 정산**: `dg reconcile`은 종료된 `hc` 터미널의 exit 코드를 열린 fork에 반영하고, `dg settle-orphans`는 reconcile 후 TTL 만료 고아를 정산한다(`--no-hc=1`로 hc 없이 DB만 정리). 끝난 터미널 일괄 정리는 `dg reap --minutes 30`(dry-run 지원)이다.
 - **확인된 메시지 전달**: 워커/리드 간 완료 보고는 `dg send <addr> <message>`를 쓴다. 전달 확인과 재전송이 내장돼 있고 미확인이면 `exit 1`이다.
 - **직렬 PR 착륙**: `dg merge-train --pr <번호> --repo <레포>`는 CI 라벨 재검증을 거쳐 PR을 한 번에 하나씩 직렬 착륙시킨다. `HERDR_ROLE=sublead` 세션의 머지 시도는 기본 차단되며 `exit 2`로 반환된다. 상세 운영은 [`docs/how-to/pipeline-and-merge-train.md`](../../docs/how-to/pipeline-and-merge-train.md)를 따른다.
 
@@ -179,7 +179,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
   - 리버스 프록시 공개 시에는 `--public-origin` + Cloudflare Access RS256 JWT 가드(`--cf-access-team/--cf-access-aud/--cf-access-email`, env `DGATE_CF_ACCESS_TEAM/_AUD/_EMAIL`)를 함께 설정한다.
   - TODO 패널은 저장소별 상태 필터와 정렬 툴바를 제공하고 `TODO.md`·`.sdd/`·`.todo-flow/`·등록된 커스텀 위치를 읽는다.
 - **TODO 위치·파일시스템 감사**:
-  - `dg todo-location show --repo <dir>` / `dg todo-location clear --repo <dir>` / `dg todo-location <spec> --repo <dir>`로 커스텀 TODO 위치를 조회·해제·등록한다.
+  - `dg todo-location --repo <dir>` (또는 `dg todo-location --repo <dir> -- show`) / `dg todo-location --repo <dir> -- clear` / `dg todo-location --repo <dir> -- "<spec>"`로 커스텀 TODO 위치를 조회·해제·등록한다(`--` 뒤 인자로 전달해야 `args.rest`로 파싱된다).
   - `dg footprint scan`은 워커 범위 밖 파일 변경과 디스크/DB 증가를 수집하고, `dg footprint show`는 최근 스냅샷을 조회한다.
 - **비용·타이밍 통계 (읽기전용)**:
   ```bash

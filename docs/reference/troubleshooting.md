@@ -367,7 +367,7 @@ Compare `target_head` in the verdict with the current expected head. Do not expo
 
 **Symptom** — `dg backprop --verdict-file` rejects the file or automation cannot parse it.
 
-**Root cause** — Required fields are missing or malformed: `schema_version`, `fork_id`, `decision`, `reason`, `findings`, `merge_danger`, `producer_model`, or `target_head`.
+**Root cause** — Required fields are missing or malformed: `schema_version`, `fork_id`, `decision`, `reason`, `findings`, or `target_head` (plus `merge_danger` when `strict` dispatch mode is active, and `producer_model` for sublead cross-model backprop).
 
 **Verify** — Compare the file with [Configuration Schemas](./configuration-schemas.md#4-verdict-json) and validate that it is strict JSON.
 
