@@ -1,0 +1,91 @@
+name: Anneal Formal Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'proofs/**'
+      - 'crates/dgate-core/src/suggest_sublead.rs'
+      - 'crates/dgate-core/src/session_policy.rs'
+      - '.github/workflows/anneal.yml'
+  pull_request:
+    paths:
+      - 'proofs/**'
+      - 'crates/dgate-core/src/suggest_sublead.rs'
+      - 'crates/dgate-core/src/session_policy.rs'
+      - '.github/workflows/anneal.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANNEAL_VERSION: 0.2.0-alpha.17
+
+jobs:
+  verify:
+    name: Verify dgate-invariants (Receipt v3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests on dgate-invariants kernel
+        run: cargo test --manifest-path proofs/dgate-invariants/Cargo.toml
+
+      - name: Cache cargo-anneal binary
+        id: cache-cargo-anneal
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-anneal
+          key: cargo-anneal-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}
+
+      - name: Install cargo-anneal
+        if: steps.cache-cargo-anneal.outputs.cache-hit != 'true'
+        run: cargo install cargo-anneal --version "${ANNEAL_VERSION}" --locked
+
+      - name: Cache Anneal omnibus toolchain and olean cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/anneal
+            ~/.cache/anneal-olean
+          key: anneal-toolchain-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}-${{ hashFiles('proofs/dgate-invariants/request.json', 'proofs/dgate-invariants/Spec.lean') }}
+          restore-keys: |
+            anneal-toolchain-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}-
+
+      - name: Provision Anneal toolchain
+        run: cargo anneal setup </dev/null
+
+      - name: Run cargo anneal verify (untainted Receipt v3)
+        run: |
+          export ANNEAL_OLEAN_CACHE_DIR="$HOME/.cache/anneal-olean"
+          mkdir -p "$ANNEAL_OLEAN_CACHE_DIR"
+          cargo anneal verify \
+            --request proofs/dgate-invariants/request.json \
+            --receipt-out /tmp/dgate-invariants-receipt.json
+
+      - name: Inspect and assert untainted Receipt v3
+        run: |
+          cargo anneal inspect \
+            --require-untainted \
+            --require-crate-scope \
+            --require-containment \
+            --require-kernel-replay 1 \
+            --allowed-axioms propext \
+            --allow-anneal-unstable=capture_alpha,mir_ast,mir_semantics \
+            /tmp/dgate-invariants-receipt.json
+
+      - name: Upload Receipt v3 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dgate-invariants-receipt-v3
+          path: /tmp/dgate-invariants-receipt.json
+          retention-days: 14
+          if-no-files-found: warn
