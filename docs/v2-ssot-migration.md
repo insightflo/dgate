@@ -1,5 +1,7 @@
 # v2 단일 SSOT 전환 계획 — Node v1 동결 및 Rust v2 이관 로드맵
 
+> **Status: Migration Complete** — Rust v2 is the sole runtime; Node v1 has been retired.
+
 > **상태 (2026-11-24, `v1-cleanup` 브리프 완료)**: S1·S2·S3·S5·S6·S7·S8 전부 **완료**. Rust v2(`crates/dgate-core`·`dgate-cli`·`dgate-tui`·`dgate-gui`)가 유일한 구현체다.
 >
 > | 단계 | 상태 | 비고 |
@@ -59,5 +61,5 @@ v1이라도 아직 v2 대체가 없거나 과도기 안전망으로 필요한 �
 ### 진행 원칙
 
 - 각 단계는 기존 테스트 회귀 0 — `npm test`와 `cargo test --workspace` 전수 통과를 유지한다.
-- 과도기에는 two-way만 사용한다: 네이티브 바이너리 우선 + Node 폴백 유지. one-way 제거는 해당 축의 v2 대체가 검증된 뒤에만 수행한다.
+- 과도기에는 two-way만 사용했다. 현재는 Rust v2 단일 SSOT 전환이 완료돼 Node v1 폴백 없이 Rust 네이티브 바이너리만 유지한다.
 - 단계별 변경은 `.herdr/briefs/` 브리프에 Standards/Spec/Merge Danger를 명시하고 이종 Verifier 검증 후 커밋한다.

@@ -1,5 +1,9 @@
 # 하네스 진화 참조 — RRSI·Harness² 흡수 (2026-11-22)
 
+> [Docs Hub](./README.md)
+>
+> **Status: Reference — Current**
+
 출처 스냅샷 검토: github.com/google-research/rrsi (paper 2609.24972) ·
 github.com/google-research/harness2 (paper 2610.14224) — 둘 다 "모델 고정, 하네스(프롬프트·도구·기억·오케스트레이션) 진화" 연구.
 

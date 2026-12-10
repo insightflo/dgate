@@ -1,5 +1,7 @@
 # `Tencent/LoopForge` 실측 분석 — 우리 `decision-orchestrator` 도입 후보
 
+> **Status: Historical Analysis (Pre-v2)** — `decision-orchestrator` and `src/decision/*.ts` references reflect the retired Node v1 architecture now superseded by `dgate` (`crates/dgate-core`, `crates/dgate-cli`). Start at the [Docs Hub](./README.md).
+
 - 작성: `w-pi-ds-loopforge` (지시서 `.verify/brief-loopforge.md`)
 - 조사 시각: 2026-11-19 (KST)
 - 조사 방법: 원격 저장소 `git clone --depth 1` 후 정적 코드·문서 읽기(실행·빌드·도커 기동은 하지 않음)
