@@ -23,12 +23,36 @@ const DG_BIN = process.env["DG_COLLECT_BIN"] ?? "dg";
 const lastWasError = new Map<string, boolean>();
 const RETRY_MAP_MAX = 1024;
 
-interface ToolResultEvent {
+export interface ToolResultEvent {
   toolName?: string;
   toolCallId?: string;
+  parentToolCallId?: string;
   input?: unknown;
   content?: unknown;
+  details?: unknown;
   isError?: boolean;
+}
+
+export interface EdgCertTelemetry {
+  graphHash: string;
+  totalNodes: number;
+  executedNodes: number;
+  omittedTurns: number;
+  completed: boolean;
+}
+
+export interface CollectPayload {
+  toolCall: {
+    id: string;
+    name: string;
+    args: unknown;
+  };
+  cwd: string;
+  error?: string;
+  isRetry: boolean;
+  parentToolCallId?: string;
+  isNested?: boolean;
+  edgCert?: EdgCertTelemetry;
 }
 
 interface PiApi {
@@ -52,6 +76,50 @@ function errorSnippet(event: ToolResultEvent): string | undefined {
   return text.slice(0, 200);
 }
 
+function extractEdgCertTelemetry(event: ToolResultEvent): EdgCertTelemetry | undefined {
+  if (event.toolName !== "dg_edg_run") return undefined;
+  if (!event.details || typeof event.details !== "object") return undefined;
+  const cert = (event.details as { cert?: unknown }).cert;
+  if (!cert || typeof cert !== "object") return undefined;
+  const rec = cert as Record<string, unknown>;
+  if (typeof rec.omittedTurns !== "number" || !Number.isFinite(rec.omittedTurns)) {
+    return undefined;
+  }
+  return {
+    graphHash: typeof rec.graphHash === "string" ? rec.graphHash : "",
+    totalNodes: typeof rec.totalNodes === "number" ? rec.totalNodes : 0,
+    executedNodes: typeof rec.executedNodes === "number" ? rec.executedNodes : 0,
+    omittedTurns: rec.omittedTurns,
+    completed: Boolean(rec.completed),
+  };
+}
+
+export function buildCollectPayload(
+  event: ToolResultEvent,
+  cwd: string,
+  isRetry: boolean,
+): CollectPayload {
+  const err = errorSnippet(event);
+  const hasParent =
+    typeof event.parentToolCallId === "string" && event.parentToolCallId.length > 0;
+  const edgCert = extractEdgCertTelemetry(event);
+
+  return {
+    toolCall: {
+      id: event.toolCallId ?? "",
+      name: event.toolName ?? "",
+      args: event.input ?? {},
+    },
+    cwd,
+    ...(err !== undefined ? { error: err } : {}),
+    isRetry,
+    ...(hasParent
+      ? { parentToolCallId: event.parentToolCallId, isNested: true }
+      : {}),
+    ...(edgCert !== undefined ? { edgCert } : {}),
+  };
+}
+
 export default function (pi: PiApi): void {
   pi.on("tool_result", (event) => {
     try {
@@ -60,12 +128,7 @@ export default function (pi: PiApi): void {
       const isRetry = lastWasError.get(sig) === true;
       if (lastWasError.size > RETRY_MAP_MAX) lastWasError.clear();
       lastWasError.set(sig, event.isError === true);
-      const payload = JSON.stringify({
-        toolCall: { id: event.toolCallId, name: event.toolName, args: event.input ?? {} },
-        cwd: process.cwd(),
-        error: errorSnippet(event),
-        isRetry,
-      });
+      const payload = JSON.stringify(buildCollectPayload(event, process.cwd(), isRetry));
       const child = spawn(DG_BIN, ["hook", "--collect"], {
         env: { ...process.env, HERDR_DB_WRITE: "1" },
         stdio: ["pipe", "ignore", "ignore"],
