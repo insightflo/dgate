@@ -488,9 +488,14 @@ fn collect_agy(win: &UsageWindow<'_>, root: &Path) -> Option<UsageTotals> {
 
 // ---------- claude ----------
 
+fn claude_project_slug_from_str(s: &str) -> String {
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(s);
+    trimmed.replace(['/', '\\', '.', ':'], "-")
+}
+
 fn claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    resolved.to_string_lossy().replace(['/', '\\', '.'], "-")
+    claude_project_slug_from_str(&resolved.to_string_lossy())
 }
 
 fn file_mtime_ms(path: &Path) -> Option<i64> {
@@ -504,7 +509,7 @@ fn collect_claude(win: &UsageWindow<'_>, projects_root: &Path) -> Option<UsageTo
     let slug = claude_project_slug(win.cwd);
     let mut dir = projects_root.join(&slug);
     if !dir.is_dir() {
-        let raw_slug = win.cwd.to_string_lossy().replace(['/', '\\', '.'], "-");
+        let raw_slug = claude_project_slug_from_str(&win.cwd.to_string_lossy());
         dir = projects_root.join(raw_slug);
         if !dir.is_dir() {
             return None;
@@ -1195,6 +1200,18 @@ mod tests {
         assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "echo hi"])), None);
         assert_eq!(UsageCli::detect_command(&s(&["claude", "-p", "hi"])), Some(UsageCli::Claude));
         assert_eq!(UsageCli::detect_command(&s(&["sh", "-c", "codex exec -s read-only hi"])), Some(UsageCli::Codex));
+    }
+
+    #[test]
+    fn claude_project_slug_strips_windows_verbatim_and_replaces_colon() {
+        assert_eq!(
+            claude_project_slug_from_str(r"\\?\C:\Users\runner\AppData\Local\Temp\repo.a"),
+            "C--Users-runner-AppData-Local-Temp-repo-a"
+        );
+        assert_eq!(
+            claude_project_slug_from_str("/Users/dev/project.x"),
+            "-Users-dev-project-x"
+        );
     }
 
     #[test]

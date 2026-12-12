@@ -67,10 +67,11 @@ fn worker_owner_address(w: &LiveWorkerInfo) -> Option<&str> {
     w.owner_address.as_deref().filter(|o| !o.is_empty())
 }
 
-/// `/tmp`, `/private/tmp`, `/var/folders` 등 임시 클론·워크트리 전용 경로인지 판별한다.
+/// `/tmp`, `/private/tmp`, `/var/folders`, Windows `%TEMP%` 등 임시 클론·워크트리 전용 경로인지 판별한다.
 fn is_temp_workspace_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    norm == "/tmp"
+    let norm = path.strip_prefix(r"\\?\").unwrap_or(path).replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if norm == "/tmp"
         || norm.starts_with("/tmp/")
         || norm == "/private/tmp"
         || norm.starts_with("/private/tmp/")
@@ -78,6 +79,27 @@ fn is_temp_workspace_path(path: &str) -> bool {
         || norm.starts_with("/var/tmp/")
         || norm.starts_with("/var/folders/")
         || norm.starts_with("/private/var/folders/")
+        || lower.contains("/appdata/local/temp/")
+        || lower.ends_with("/appdata/local/temp")
+    {
+        return true;
+    }
+    for base in [
+        std::env::temp_dir(),
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()),
+    ] {
+        let b = base.to_string_lossy();
+        let b_norm = b
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&b)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !b_norm.is_empty() && (lower == b_norm || lower.starts_with(&format!("{b_norm}/"))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 임시 디렉터리(`/tmp/...`)에 복제한 클론·워크트리에서 도는 하위 워커의 `repo_tag`를
@@ -3415,6 +3437,10 @@ mod tests {
         assert_eq!(workers[2].repo_tag, "main-ops");
         // 임시 경로가 아닌 실제 저장소 워커의 repo_tag는 유지한다.
         assert_eq!(workers[3].repo_tag, "real-other");
+        // Windows AppData\Local\Temp 및 verbatim \\?\ 경로도 임시 작업경로로 인식한다.
+        assert!(is_temp_workspace_path(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpABC\verify-fresh"));
+        assert!(is_temp_workspace_path(r"C:\Users\dev\AppData\Local\Temp\clone-1"));
+        assert!(!is_temp_workspace_path(r"C:\Users\dev\Projects\dgate"));
     }
 
     #[test]

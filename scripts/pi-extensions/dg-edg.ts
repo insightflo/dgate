@@ -937,10 +937,11 @@ export default function (pi: PiExtensionApiLike): void {
     description:
       "Execute a declarative 1..6 node DAG of literal-argument tool calls (read/edit/write/bash/grep/find/ls) with optional predecessor guards in a single turn, halting fail-closed on any guard miss or tool error and returning a compact CCS omission certificate.",
     promptSnippet:
-      "Batch 2-6 deterministic literal-argument tool calls (e.g. edit -> test -> lint) with fail-closed guards in one turn.",
+      "Prefer dg_edg_run to batch 2-6 known-argument tool calls (e.g. read+read+test, or edit -> test -> verify) into ONE turn with fail-closed guards.",
     promptGuidelines: [
-      "Use dg_edg_run only when all node arguments are known upfront (no cross-node output interpolation).",
-      "Chain edit/write with verification bash commands using `after` and `guard` (e.g. `{ exitCode: 0 }`) to save LLM round-trips.",
+      "Prefer dg_edg_run over separate turns whenever 2-6 tool calls have literal arguments known upfront (e.g. reading known files + running the failing test, or applying an edit/write followed by test and smoke-check bash commands).",
+      "Chain dependent steps via `after: [\"prevId\"]` and `guard: { requireOk: true, exitCode: 0 }` so execution halts fail-closed on the first error and returns all receipts in one turn.",
+      "Do not use cross-node output placeholders in `args`; fall back to a normal turn whenever a later argument depends on unseen output.",
     ],
     parameters: EDG_TOOL_PARAMETERS,
     defaultActive: false,
