@@ -7,12 +7,16 @@ import path from "node:path";
 import test from "node:test";
 
 import registerEdgExtension, {
+  DEFAULT_MAX_HALTS_PER_TASK,
+  DEFAULT_MAX_RUNS_PER_TASK,
   MAX_SNIPPET_CHARS,
   computeGraphHash,
+  createEdgTaskBudget,
   evaluateGuard,
   executeEdgGraph,
   extractReceipt,
   reachesTools,
+  resolveTaskBudgetOptionsFromEnv,
   validateEdgGraph,
   type EdgCertificate,
   type EdgExecutionContext,
@@ -656,4 +660,167 @@ test("11. maxWallMs clamps into [1000, 120000], rejects non-finite, and throwing
   );
   assert.equal(res.isError, false);
   assert.equal(res.details.cert.completed, true);
+});
+
+test("12. taskBudget enforces maxRunsPerTask, emits proactive budgetNotice on final allowed batch, and rejects excess calls fail-closed", async () => {
+  const budget = createEdgTaskBudget({ maxRunsPerTask: 2, maxHaltsPerTask: 2 });
+  let toolExecs = 0;
+  const okExec = async () => {
+    toolExecs += 1;
+    return { isError: false, result: { content: [{ type: "text", text: "ok" }] } };
+  };
+
+  const g1: EdgGraphInput = {
+    nodes: [
+      { id: "r1", tool: "read", args: { path: "a.ts" } },
+      { id: "r2", tool: "read", args: { path: "b.ts" } },
+    ],
+  };
+  const r1 = await executeEdgGraph(g1, { executeTool: okExec, taskBudget: budget });
+  assert.equal(r1.isError, false);
+  assert.equal(budget.runs, 1);
+  assert.equal(budget.halts, 0);
+  assert.equal(r1.content[0].text.includes("budgetNotice:"), false);
+
+  const g2: EdgGraphInput = {
+    nodes: [
+      { id: "e1", tool: "edit", args: { path: "a.ts", oldText: "x", newText: "y" } },
+      { id: "t1", tool: "bash", args: { command: "node --test" }, after: ["e1"] },
+    ],
+  };
+  const r2 = await executeEdgGraph(g2, { executeTool: okExec, taskBudget: budget });
+  assert.equal(r2.isError, false);
+  assert.equal(budget.runs, 2);
+  assert.match(r2.content[0].text, /budgetNotice:.*batch cap reached \(2\/2\)/);
+
+  const execsBeforeCap = toolExecs;
+  const r3 = await executeEdgGraph(g2, { executeTool: okExec, taskBudget: budget });
+  assert.equal(r3.isError, true);
+  assert.equal(toolExecs, execsBeforeCap, "refused call must not execute any underlying tool");
+  assert.equal(r3.details.cert.haltedAt, "__budget__");
+  assert.equal(r3.details.cert.executedNodes, 0);
+  assert.equal(r3.details.cert.omittedTurns, 0);
+  assert.match(r3.details.cert.haltReason ?? "", /task_batch_cap_exceeded/);
+});
+
+test("13. taskBudget blocks duplicate halted DAG retry and enforces maxHaltsPerTask", async () => {
+  const budget = createEdgTaskBudget({ maxRunsPerTask: 5, maxHaltsPerTask: 2 });
+  let toolExecs = 0;
+  const failExec = async () => {
+    toolExecs += 1;
+    return {
+      isError: true,
+      result: {
+        content: [{ type: "text", text: "test failed" }],
+        structuredContent: { exit_code: 1, output: "test failed" },
+      },
+    };
+  };
+
+  const g1: EdgGraphInput = {
+    nodes: [{ id: "t1", tool: "bash", args: { command: "node --test" } }],
+  };
+  const firstFail = await executeEdgGraph(g1, { executeTool: failExec, taskBudget: budget });
+  assert.equal(firstFail.isError, true);
+  assert.equal(budget.halts, 1);
+
+  // Retrying the exact same halted graph must be blocked immediately.
+  const execsAfterFirst = toolExecs;
+  const dupRetry = await executeEdgGraph(g1, { executeTool: failExec, taskBudget: budget });
+  assert.equal(dupRetry.isError, true);
+  assert.equal(toolExecs, execsAfterFirst);
+  assert.equal(dupRetry.details.cert.haltedAt, "__budget__");
+  assert.match(dupRetry.details.cert.haltReason ?? "", /duplicate_halted_graph/);
+
+  // A distinct second failing graph triggers maxHaltsPerTask (2/2) with proactive notice.
+  const g2: EdgGraphInput = {
+    nodes: [{ id: "t2", tool: "bash", args: { command: "node scripts/smoke.ts" } }],
+  };
+  const secondFail = await executeEdgGraph(g2, { executeTool: failExec, taskBudget: budget });
+  assert.equal(secondFail.isError, true);
+  assert.equal(budget.halts, 2);
+  assert.match(secondFail.content[0].text, /budgetNotice:.*halt cap reached \(2\/2\)/);
+
+  // Any 3rd graph (even distinct) is rejected due to halt cap.
+  const execsAfterSecond = toolExecs;
+  const g3: EdgGraphInput = {
+    nodes: [{ id: "r1", tool: "ls", args: {} }],
+  };
+  const thirdBlocked = await executeEdgGraph(g3, { executeTool: failExec, taskBudget: budget });
+  assert.equal(thirdBlocked.isError, true);
+  assert.equal(toolExecs, execsAfterSecond);
+  assert.equal(thirdBlocked.details.cert.haltedAt, "__budget__");
+  assert.match(thirdBlocked.details.cert.haltReason ?? "", /task_halt_cap_exceeded/);
+});
+
+test("14. registerEdgExtension wires per-task budget reset on before_agent_start and resolves env overrides", async () => {
+  assert.deepEqual(resolveTaskBudgetOptionsFromEnv({}), {
+    maxRunsPerTask: DEFAULT_MAX_RUNS_PER_TASK,
+    maxHaltsPerTask: DEFAULT_MAX_HALTS_PER_TASK,
+  });
+  assert.deepEqual(
+    resolveTaskBudgetOptionsFromEnv({
+      DG_EDG_MAX_RUNS_PER_TASK: "5",
+      DG_EDG_MAX_HALTS_PER_TASK: "0",
+    }),
+    { maxRunsPerTask: 5, maxHaltsPerTask: 0 },
+  );
+  assert.deepEqual(
+    resolveTaskBudgetOptionsFromEnv({
+      DG_EDG_MAX_RUNS_PER_TASK: "-1",
+      DG_EDG_MAX_HALTS_PER_TASK: "nope",
+    }),
+    { maxRunsPerTask: DEFAULT_MAX_RUNS_PER_TASK, maxHaltsPerTask: DEFAULT_MAX_HALTS_PER_TASK },
+  );
+
+  const handlers = new Map<string, Array<() => void>>();
+  let registeredTool: Record<string, unknown> | undefined;
+  registerEdgExtension({
+    registerTool: (tool) => {
+      registeredTool = tool as unknown as Record<string, unknown>;
+    },
+    on: (event, handler) => {
+      const list = handlers.get(event) ?? [];
+      list.push(handler as () => void);
+      handlers.set(event, list);
+    },
+  });
+
+  assert.ok(registeredTool);
+  const guidelines = registeredTool.promptGuidelines as string[];
+  assert.ok(
+    guidelines.some((g) => /small single-file/i.test(g)),
+    "promptGuidelines should instruct skipping tiny single-file fixes",
+  );
+  assert.ok(
+    guidelines.some((g) => /2-3 batches/i.test(g)),
+    "promptGuidelines should document the 2-3 batch task cap",
+  );
+
+  const execFn = registeredTool.execute as (
+    id: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: { cwd?: string; executeTool: (n: string, a: unknown) => Promise<unknown> },
+  ) => Promise<{ isError: boolean; details: { cert: EdgCertificate } }>;
+
+  const okCtx = {
+    cwd: process.cwd(),
+    executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "ok" }] } }),
+  };
+
+  for (let i = 0; i < DEFAULT_MAX_RUNS_PER_TASK; i++) {
+    const res = await execFn(`tc_${i}`, { nodes: [{ id: `n${i}`, tool: "ls", args: {} }] }, undefined, undefined, okCtx);
+    assert.equal(res.isError, false);
+  }
+  const capped = await execFn("tc_cap", { nodes: [{ id: "ncap", tool: "ls", args: {} }] }, undefined, undefined, okCtx);
+  assert.equal(capped.isError, true);
+  assert.equal(capped.details.cert.haltedAt, "__budget__");
+
+  // Firing before_agent_start resets budget for the next task.
+  for (const h of handlers.get("before_agent_start") ?? []) h();
+  const fresh = await execFn("tc_fresh", { nodes: [{ id: "nfresh", tool: "ls", args: {} }] }, undefined, undefined, okCtx);
+  assert.equal(fresh.isError, false);
+  assert.equal(fresh.details.cert.completed, true);
 });

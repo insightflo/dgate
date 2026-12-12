@@ -41,6 +41,8 @@ export const MIN_WALL_MS = 1_000;
 export const MAX_WALL_MS = 120_000;
 export const DEFAULT_WALL_MS = 60_000;
 export const MAX_SNIPPET_CHARS = 1_500;
+export const DEFAULT_MAX_RUNS_PER_TASK = 3;
+export const DEFAULT_MAX_HALTS_PER_TASK = 2;
 const MAX_ARGS_DEPTH = 32;
 
 const ALLOWED_GUARD_KEYS: ReadonlySet<string> = new Set([
@@ -139,6 +141,30 @@ export interface GuardEvaluationResult {
   reason?: string;
 }
 
+export type EdgBudgetRejectionCode =
+  | "task_batch_cap_exceeded"
+  | "task_halt_cap_exceeded"
+  | "duplicate_halted_graph";
+
+export interface EdgTaskBudgetOptions {
+  /** Max `dg_edg_run` invocations allowed per task (0 = unlimited). Default: 3. */
+  maxRunsPerTask?: number;
+  /** Max halted/failed `dg_edg_run` runs allowed per task before forcing fallback (0 = unlimited). Default: 2. */
+  maxHaltsPerTask?: number;
+}
+
+export interface EdgTaskBudget {
+  readonly maxRunsPerTask: number;
+  readonly maxHaltsPerTask: number;
+  readonly runs: number;
+  readonly halts: number;
+  checkBeforeRun(
+    graphHash: string,
+  ): { allowed: true } | { allowed: false; code: EdgBudgetRejectionCode; reason: string };
+  recordOutcome(cert: EdgCertificate): string | undefined;
+  reset(): void;
+}
+
 export interface EdgExecutionContext {
   cwd?: string;
   signal?: AbortSignal;
@@ -148,6 +174,7 @@ export interface EdgExecutionContext {
     options?: { signal?: AbortSignal },
   ) => Promise<unknown>;
   appendEntry?: (customType: string, data?: unknown) => void;
+  taskBudget?: EdgTaskBudget;
 }
 
 export interface EdgToolResult {
@@ -250,6 +277,116 @@ interface PiExtensionApiLike {
     ) => Promise<EdgToolResult>;
   }): void;
   appendEntry?: (customType: string, data?: unknown) => void;
+  on?: (event: string, handler: (...args: unknown[]) => void) => void;
+}
+
+function parseNonNegIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0) return fallback;
+  return n;
+}
+
+export function resolveTaskBudgetOptionsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): EdgTaskBudgetOptions {
+  return {
+    maxRunsPerTask: parseNonNegIntEnv(
+      env.DG_EDG_MAX_RUNS_PER_TASK,
+      DEFAULT_MAX_RUNS_PER_TASK,
+    ),
+    maxHaltsPerTask: parseNonNegIntEnv(
+      env.DG_EDG_MAX_HALTS_PER_TASK,
+      DEFAULT_MAX_HALTS_PER_TASK,
+    ),
+  };
+}
+
+/**
+ * Per-task execution guard that prevents over-batching and DAG retry loops on
+ * small or failing tasks. When a cap is reached, further `dg_edg_run` calls fail
+ * immediately with guidance to finish remaining steps using standard tools.
+ */
+export function createEdgTaskBudget(
+  opts: EdgTaskBudgetOptions = {},
+): EdgTaskBudget {
+  const maxRunsPerTask =
+    opts.maxRunsPerTask !== undefined &&
+    Number.isInteger(opts.maxRunsPerTask) &&
+    opts.maxRunsPerTask >= 0
+      ? opts.maxRunsPerTask
+      : DEFAULT_MAX_RUNS_PER_TASK;
+  const maxHaltsPerTask =
+    opts.maxHaltsPerTask !== undefined &&
+    Number.isInteger(opts.maxHaltsPerTask) &&
+    opts.maxHaltsPerTask >= 0
+      ? opts.maxHaltsPerTask
+      : DEFAULT_MAX_HALTS_PER_TASK;
+
+  let runs = 0;
+  let halts = 0;
+  const haltedHashes = new Set<string>();
+
+  return {
+    get maxRunsPerTask() {
+      return maxRunsPerTask;
+    },
+    get maxHaltsPerTask() {
+      return maxHaltsPerTask;
+    },
+    get runs() {
+      return runs;
+    },
+    get halts() {
+      return halts;
+    },
+    checkBeforeRun(graphHash: string) {
+      if (graphHash.length > 0 && haltedHashes.has(graphHash)) {
+        return {
+          allowed: false,
+          code: "duplicate_halted_graph",
+          reason:
+            "duplicate_halted_graph: identical DAG already halted in this task; finish directly with standard tools (read/edit/bash) instead of retrying.",
+        };
+      }
+      if (maxHaltsPerTask > 0 && halts >= maxHaltsPerTask) {
+        return {
+          allowed: false,
+          code: "task_halt_cap_exceeded",
+          reason: `task_halt_cap_exceeded: ${halts}/${maxHaltsPerTask} dg_edg_run halts reached in this task; finish remaining steps directly with standard tools (read/edit/bash).`,
+        };
+      }
+      if (maxRunsPerTask > 0 && runs >= maxRunsPerTask) {
+        return {
+          allowed: false,
+          code: "task_batch_cap_exceeded",
+          reason: `task_batch_cap_exceeded: ${runs}/${maxRunsPerTask} dg_edg_run batches used in this task; finish remaining steps directly with standard tools (read/edit/bash).`,
+        };
+      }
+      return { allowed: true };
+    },
+    recordOutcome(cert: EdgCertificate): string | undefined {
+      runs += 1;
+      if (!cert.completed) {
+        halts += 1;
+        if (cert.graphHash) {
+          haltedHashes.add(cert.graphHash);
+        }
+      }
+      if (maxHaltsPerTask > 0 && halts >= maxHaltsPerTask) {
+        return `dg_edg_run halt cap reached (${halts}/${maxHaltsPerTask}); use standard tools (read/edit/bash) for any remaining steps.`;
+      }
+      if (maxRunsPerTask > 0 && runs >= maxRunsPerTask) {
+        return `dg_edg_run task batch cap reached (${runs}/${maxRunsPerTask}); use standard tools (read/edit/bash) for any remaining steps.`;
+      }
+      return undefined;
+    },
+    reset() {
+      runs = 0;
+      halts = 0;
+      haltedHashes.clear();
+    },
+  };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -753,13 +890,16 @@ function safeAppendCert(
   }
 }
 
-function formatCertSummary(cert: EdgCertificate): string {
+function formatCertSummary(cert: EdgCertificate, budgetNotice?: string): string {
   const status = cert.completed ? "COMPLETED" : `HALTED at ${cert.haltedAt ?? "unknown"}`;
   const lines: string[] = [
     `EDG ${status} (${cert.executedNodes}/${cert.totalNodes} nodes, omittedTurns=${cert.omittedTurns}, hash=${cert.graphHash}, ${cert.durationMs}ms)`,
   ];
   if (cert.haltReason) {
     lines.push(`haltReason: ${cert.haltReason}`);
+  }
+  if (budgetNotice) {
+    lines.push(`budgetNotice: ${budgetNotice}`);
   }
   for (const r of cert.receipts) {
     const exitPart = r.exitCode !== undefined ? ` exit=${r.exitCode}` : "";
@@ -782,6 +922,31 @@ export async function executeEdgGraph(
     isPlainObject(input) && Array.isArray(input.nodes) ? input.nodes : [];
   const graphHash = computeGraphHash(rawNodes);
 
+  if (ctx.taskBudget) {
+    const budgetCheck = ctx.taskBudget.checkBeforeRun(graphHash);
+    if (!budgetCheck.allowed) {
+      const cert: EdgCertificate = {
+        schemaVersion: 1,
+        graphHash,
+        totalNodes: rawNodes.length,
+        executedNodes: 0,
+        omittedTurns: 0,
+        completed: false,
+        haltedAt: "__budget__",
+        haltReason: budgetCheck.reason,
+        durationMs: Date.now() - startedAt,
+        receipts: [],
+      };
+      safeAppendCert(ctx.appendEntry, cert);
+      return {
+        content: [{ type: "text", text: formatCertSummary(cert) }],
+        structuredContent: cert,
+        details: { cert },
+        isError: true,
+      };
+    }
+  }
+
   const validation = validateEdgGraph(input);
   if (!validation.ok) {
     const cert: EdgCertificate = {
@@ -796,9 +961,10 @@ export async function executeEdgGraph(
       durationMs: Date.now() - startedAt,
       receipts: [],
     };
+    const budgetNotice = ctx.taskBudget?.recordOutcome(cert);
     safeAppendCert(ctx.appendEntry, cert);
     return {
-      content: [{ type: "text", text: formatCertSummary(cert) }],
+      content: [{ type: "text", text: formatCertSummary(cert, budgetNotice) }],
       structuredContent: cert,
       details: { cert },
       isError: true,
@@ -920,10 +1086,11 @@ export async function executeEdgGraph(
     receipts,
   };
 
+  const budgetNotice = ctx.taskBudget?.recordOutcome(cert);
   safeAppendCert(ctx.appendEntry, cert);
 
   return {
-    content: [{ type: "text", text: formatCertSummary(cert) }],
+    content: [{ type: "text", text: formatCertSummary(cert, budgetNotice) }],
     structuredContent: cert,
     details: { cert },
     isError: Boolean(cert.haltedAt),
@@ -931,16 +1098,25 @@ export async function executeEdgGraph(
 }
 
 export default function (pi: PiExtensionApiLike): void {
+  const taskBudget = createEdgTaskBudget(resolveTaskBudgetOptionsFromEnv());
+  pi.on?.("before_agent_start", () => {
+    taskBudget.reset();
+  });
+  pi.on?.("session_start", () => {
+    taskBudget.reset();
+  });
+
   pi.registerTool({
     name: "dg_edg_run",
     label: "dgate EDG",
     description:
       "Execute a declarative 1..6 node DAG of literal-argument tool calls (read/edit/write/bash/grep/find/ls) with optional predecessor guards in a single turn, halting fail-closed on any guard miss or tool error and returning a compact CCS omission certificate.",
     promptSnippet:
-      "Prefer dg_edg_run to batch 2-6 known-argument tool calls (e.g. read+read+test, or edit -> test -> verify) into ONE turn with fail-closed guards.",
+      "Batch 2-6 known-argument tool calls into ONE turn (multi-file reads + test, or edit -> test -> verify). Skip on tiny single-file fixes; max 3 batches/task.",
     promptGuidelines: [
-      "Prefer dg_edg_run over separate turns whenever 2-6 tool calls have literal arguments known upfront (e.g. reading known files + running the failing test, or applying an edit/write followed by test and smoke-check bash commands).",
-      "Chain dependent steps via `after: [\"prevId\"]` and `guard: { requireOk: true, exitCode: 0 }` so execution halts fail-closed on the first error and returns all receipts in one turn.",
+      "Use dg_edg_run when batching 2-6 literal-argument calls eliminates real turns (e.g. reading 2+ source/test files + running the initial failing test in one batch, or chaining edit -> test -> smoke-check with `after` and `guard: { requireOk: true, exitCode: 0 }`).",
+      "Skip dg_edg_run on small single-file 1-2 edit tasks or single-tool calls — direct read/edit/bash avoids DAG construction overhead and reasoning-token bloat.",
+      "Limit dg_edg_run to at most 2-3 batches per task (intake batch, then fix+verify batch); if a batch halts on an edit or test error, finish directly with standard tools instead of retrying DAGs, and return a brief final summary as soon as tests pass.",
       "Do not use cross-node output placeholders in `args`; fall back to a normal turn whenever a later argument depends on unseen output.",
     ],
     parameters: EDG_TOOL_PARAMETERS,
@@ -952,6 +1128,7 @@ export default function (pi: PiExtensionApiLike): void {
         signal: signal ?? ctx.signal,
         executeTool: (name, args, opts) => ctx.executeTool(name, args, opts),
         appendEntry: (customType, data) => pi.appendEntry?.(customType, data),
+        taskBudget,
       }),
   });
 }

@@ -3,7 +3,7 @@
 // (`baseline` vs `codemode` vs `dg_edg`) under HarnessMinusMinus Substitution
 // Paradox accounting and strict C-1 cost honesty.
 // Node.js built-ins only — zero external dependencies.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +23,9 @@ export const DEFAULT_EDG_EXT_PATH = path.resolve(
   "dg-edg.ts",
 );
 export const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_REPEATS = 1;
+export const DEFAULT_CONCURRENCY = 1;
+export const MAX_CONCURRENCY = 16;
 export const PARADOX_BREAK_EVEN_BAND_PCT = 5.0;
 
 export interface BenchTask {
@@ -59,9 +62,19 @@ export interface PiStreamMetrics {
   malformedLines: number;
 }
 
+export interface MetricStats {
+  n: number;
+  mean: number;
+  sd: number | null;
+  ci95Low: number | null;
+  ci95High: number | null;
+  halfWidth95: number | null;
+}
+
 export interface BenchRunRecord {
   taskId: string;
   arm: BenchArm;
+  repeatIndex?: number;
   passed: boolean;
   exitCode: number | null;
   timedOut: boolean;
@@ -81,35 +94,60 @@ export type ParadoxVerdict =
 export interface ArmSummary {
   arm: BenchArm;
   taskCount: number;
+  uniqueTaskCount: number;
+  repeatsPerTask: number;
   successCount: number;
   successRate: number;
   totalAllTokens: number;
   meanAllTokens: number;
+  allTokensStats: MetricStats;
   totalUncachedTokens: number;
+  uncachedTokensStats: MetricStats;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheReadTokens: number;
   totalCacheWriteTokens: number;
   totalPaidCalls: number;
+  paidCallsStats: MetricStats;
   totalToolCalls: number;
   totalNestedToolCalls: number;
   totalEdgOmittedTurns: number;
   totalBypassedTurns: number;
   totalCostUsd: number | null;
   totalDurationMs: number;
+  durationMsStats: MetricStats;
+}
+
+export interface PerTaskContrast {
+  taskId: string;
+  pairedRepeats: number;
+  baselineSuccessCount: number;
+  armSuccessCount: number;
+  baselineAllTokens: MetricStats;
+  armAllTokens: MetricStats;
+  tokenSavingPct: number | null;
+  pairedTokenSavingPctStats: MetricStats;
+  uncachedTokenSavingPct: number | null;
+  meanPaidCallDelta: number;
+  meanBypassedTurns: number;
 }
 
 export interface ArmContrast {
   arm: BenchArm;
   baselineArm: "baseline";
   pairedTaskCount: number;
+  uniqueTaskCount: number;
   deltaSuccessPp: number;
   tokenSavingPct: number | null;
+  pairedTokenSavingPctStats: MetricStats;
+  suiteTokenSavingPctStats: MetricStats;
+  statisticallySignificantSaving: boolean | null;
   uncachedTokenSavingPct: number | null;
   paidCallDelta: number;
   costDeltaUsd: number | null;
   paradoxVerdict: ParadoxVerdict;
   reason: string;
+  perTask: PerTaskContrast[];
 }
 
 export interface AbComparisonSummary {
@@ -119,6 +157,7 @@ export interface AbComparisonSummary {
 
 export interface PlannedRun {
   index: number;
+  repeatIndex: number;
   taskId: string;
   taskTitle: string;
   arm: BenchArm;
@@ -132,6 +171,8 @@ export interface ExecutionPlan {
   mode: "dry-run";
   arms: BenchArm[];
   taskCount: number;
+  repeats: number;
+  concurrency: number;
   plannedRunCount: number;
   model: string | null;
   piBin: string;
@@ -161,6 +202,8 @@ export interface CliOptions {
   edgExtPath: string;
   viaDgWrap: boolean;
   timeoutMs: number;
+  repeats: number;
+  concurrency: number;
   outPath: string | null;
   dryRun: boolean;
   json: boolean;
@@ -931,8 +974,72 @@ export function parsePiJsonStream(ndjson: string): PiStreamMetrics {
 // HarnessMinusMinus Substitution Paradox A/B/C summary & paired contrasts
 // ---------------------------------------------------------------------------
 
+/** Two-sided 95% Student's t critical values t_{0.975, df} for df = 1..30. */
+const T_CRIT_95: readonly number[] = [
+  Number.NaN,
+  12.7062, 4.3027, 3.1824, 2.7764, 2.5706,
+  2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
+  2.2010, 2.1788, 2.1604, 2.1448, 2.1314,
+  2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
+  2.0796, 2.0739, 2.0687, 2.0639, 2.0595,
+  2.0555, 2.0518, 2.0484, 2.0452, 2.0423,
+];
+
+function tCritical95(df: number): number {
+  if (df <= 0) return Number.NaN;
+  if (df < T_CRIT_95.length) return T_CRIT_95[df];
+  // Cornish-Fisher approximation for df > 30 (accurate to < 1e-4)
+  return 1.959964 + 2.37227 / df + 2.8225 / (df * df);
+}
+
+/**
+ * Computes sample mean, unbiased standard deviation (ddof=1), and two-sided
+ * 95% Student's t confidence interval for an array of finite numeric samples.
+ */
+export function computeMetricStats(values: readonly number[]): MetricStats {
+  const finite = values.filter((v) => typeof v === "number" && Number.isFinite(v));
+  const n = finite.length;
+  if (n === 0) {
+    return { n: 0, mean: 0, sd: null, ci95Low: null, ci95High: null, halfWidth95: null };
+  }
+  const mean = finite.reduce((acc, v) => acc + v, 0) / n;
+  if (n === 1) {
+    return {
+      n: 1,
+      mean: round2(mean),
+      sd: null,
+      ci95Low: null,
+      ci95High: null,
+      halfWidth95: null,
+    };
+  }
+  const sqSum = finite.reduce((acc, v) => acc + (v - mean) * (v - mean), 0);
+  const sd = Math.sqrt(sqSum / (n - 1));
+  const halfWidth = tCritical95(n - 1) * (sd / Math.sqrt(n));
+  return {
+    n,
+    mean: round2(mean),
+    sd: round2(sd),
+    ci95Low: round2(mean - halfWidth),
+    ci95High: round2(mean + halfWidth),
+    halfWidth95: round2(halfWidth),
+  };
+}
+
+function recordBypassedTurns(r: BenchRunRecord): number {
+  return r.metrics.edgOmittedTurns > 0
+    ? r.metrics.edgOmittedTurns
+    : r.arm === "codemode"
+      ? r.metrics.nestedToolCalls
+      : 0;
+}
+
 function aggregateArm(arm: BenchArm, armRecords: BenchRunRecord[]): ArmSummary {
   const taskCount = armRecords.length;
+  const uniqueTasks = new Set<string>();
+  const repeatSlots = new Set<number>();
+  const perTaskCounts = new Map<string, number>();
+
   let successCount = 0;
   let totalAllTokens = 0;
   let totalUncachedTokens = 0;
@@ -949,7 +1056,17 @@ function aggregateArm(arm: BenchArm, armRecords: BenchRunRecord[]): ArmSummary {
   let costSum = 0;
   let anyCostMissing = taskCount === 0;
 
+  const allTokensVals: number[] = [];
+  const uncachedVals: number[] = [];
+  const paidCallsVals: number[] = [];
+  const durationVals: number[] = [];
+
   for (const r of armRecords) {
+    uniqueTasks.add(r.taskId);
+    const seen = perTaskCounts.get(r.taskId) ?? 0;
+    perTaskCounts.set(r.taskId, seen + 1);
+    repeatSlots.add(r.repeatIndex ?? seen);
+
     if (r.passed) successCount += 1;
     totalAllTokens += r.metrics.allTokens;
     totalUncachedTokens += r.metrics.uncachedTokens;
@@ -961,13 +1078,13 @@ function aggregateArm(arm: BenchArm, armRecords: BenchRunRecord[]): ArmSummary {
     totalToolCalls += r.metrics.toolCallsTotal;
     totalNestedToolCalls += r.metrics.nestedToolCalls;
     totalEdgOmittedTurns += r.metrics.edgOmittedTurns;
-    totalBypassedTurns +=
-      r.metrics.edgOmittedTurns > 0
-        ? r.metrics.edgOmittedTurns
-        : r.arm === "codemode"
-          ? r.metrics.nestedToolCalls
-          : 0;
+    totalBypassedTurns += recordBypassedTurns(r);
     totalDurationMs += r.durationMs;
+
+    allTokensVals.push(r.metrics.allTokens);
+    uncachedVals.push(r.metrics.uncachedTokens);
+    paidCallsVals.push(r.metrics.paidCalls);
+    durationVals.push(r.durationMs);
 
     if (r.metrics.costUsd === null || !Number.isFinite(r.metrics.costUsd)) {
       anyCostMissing = true;
@@ -976,26 +1093,51 @@ function aggregateArm(arm: BenchArm, armRecords: BenchRunRecord[]): ArmSummary {
     }
   }
 
+  const uniqueTaskCount = uniqueTasks.size;
+  const repeatsPerTask =
+    uniqueTaskCount > 0 ? Math.max(repeatSlots.size, Math.round(taskCount / uniqueTaskCount)) : 0;
+
   return {
     arm,
     taskCount,
+    uniqueTaskCount,
+    repeatsPerTask,
     successCount,
     successRate: taskCount > 0 ? round2((successCount / taskCount) * 100) / 100 : 0,
     totalAllTokens,
     meanAllTokens: taskCount > 0 ? round2(totalAllTokens / taskCount) : 0,
+    allTokensStats: computeMetricStats(allTokensVals),
     totalUncachedTokens,
+    uncachedTokensStats: computeMetricStats(uncachedVals),
     totalInputTokens,
     totalOutputTokens,
     totalCacheReadTokens,
     totalCacheWriteTokens,
     totalPaidCalls,
+    paidCallsStats: computeMetricStats(paidCallsVals),
     totalToolCalls,
     totalNestedToolCalls,
     totalEdgOmittedTurns,
     totalBypassedTurns,
     totalCostUsd: anyCostMissing ? null : roundUsd(costSum),
     totalDurationMs,
+    durationMsStats: computeMetricStats(durationVals),
   };
+}
+
+function indexRecordsByTaskRepeat(
+  records: readonly BenchRunRecord[],
+): Map<string, { taskId: string; repeatSlot: number; record: BenchRunRecord }> {
+  const byKey = new Map<string, { taskId: string; repeatSlot: number; record: BenchRunRecord }>();
+  const seqByTask = new Map<string, number>();
+  for (const r of records) {
+    const seq = seqByTask.get(r.taskId) ?? 0;
+    seqByTask.set(r.taskId, seq + 1);
+    const repeatSlot = r.repeatIndex !== undefined ? r.repeatIndex : seq;
+    const key = `${r.taskId}#${repeatSlot}`;
+    byKey.set(key, { taskId: r.taskId, repeatSlot, record: r });
+  }
+  return byKey;
 }
 
 function classifyParadoxVerdict(
@@ -1056,28 +1198,29 @@ export function summarizeAbComparison(records: readonly BenchRunRecord[]): AbCom
   }
 
   const baselineRecords = grouped.get("baseline") ?? [];
-  const baselineByTask = new Map<string, BenchRunRecord>();
-  for (const r of baselineRecords) {
-    baselineByTask.set(r.taskId, r);
-  }
+  const baselineByKey = indexRecordsByTaskRepeat(baselineRecords);
 
   const contrasts: Record<string, ArmContrast> = {};
   for (const arm of orderedArms) {
     if (arm === "baseline") continue;
     const armRecords = grouped.get(arm) ?? [];
-    const armByTask = new Map<string, BenchRunRecord>();
-    for (const r of armRecords) {
-      armByTask.set(r.taskId, r);
-    }
+    const armByKey = indexRecordsByTaskRepeat(armRecords);
 
-    const pairedIds: string[] = [];
-    for (const taskId of armByTask.keys()) {
-      if (baselineByTask.has(taskId)) {
-        pairedIds.push(taskId);
+    const pairedKeys: string[] = [];
+    const pairedTaskOrder: string[] = [];
+    const seenTaskIds = new Set<string>();
+    for (const [key, entry] of armByKey.entries()) {
+      if (baselineByKey.has(key)) {
+        pairedKeys.push(key);
+        if (!seenTaskIds.has(entry.taskId)) {
+          seenTaskIds.add(entry.taskId);
+          pairedTaskOrder.push(entry.taskId);
+        }
       }
     }
 
-    const pairedTaskCount = pairedIds.length;
+    const pairedTaskCount = pairedKeys.length;
+    const uniqueTaskCount = pairedTaskOrder.length;
     let baseSuccess = 0;
     let armSuccess = 0;
     let baseAllTokens = 0;
@@ -1090,9 +1233,22 @@ export function summarizeAbComparison(records: readonly BenchRunRecord[]): AbCom
     let armCostSum = 0;
     let anyCostMissing = pairedTaskCount === 0;
 
-    for (const taskId of pairedIds) {
-      const b = baselineByTask.get(taskId)!;
-      const a = armByTask.get(taskId)!;
+    const pairedSavingsPct: number[] = [];
+    const suiteByRepeat = new Map<
+      number,
+      { count: number; baseTok: number; armTok: number }
+    >();
+    const pairsByTask = new Map<
+      string,
+      Array<{ b: BenchRunRecord; a: BenchRunRecord }>
+    >();
+
+    for (const key of pairedKeys) {
+      const bEntry = baselineByKey.get(key)!;
+      const aEntry = armByKey.get(key)!;
+      const b = bEntry.record;
+      const a = aEntry.record;
+
       if (b.passed) baseSuccess += 1;
       if (a.passed) armSuccess += 1;
       baseAllTokens += b.metrics.allTokens;
@@ -1102,12 +1258,77 @@ export function summarizeAbComparison(records: readonly BenchRunRecord[]): AbCom
       basePaidCalls += b.metrics.paidCalls;
       armPaidCalls += a.metrics.paidCalls;
 
+      if (b.metrics.allTokens > 0) {
+        pairedSavingsPct.push(
+          ((b.metrics.allTokens - a.metrics.allTokens) / b.metrics.allTokens) * 100,
+        );
+      }
+
+      const repeatAgg = suiteByRepeat.get(aEntry.repeatSlot) ?? {
+        count: 0,
+        baseTok: 0,
+        armTok: 0,
+      };
+      repeatAgg.count += 1;
+      repeatAgg.baseTok += b.metrics.allTokens;
+      repeatAgg.armTok += a.metrics.allTokens;
+      suiteByRepeat.set(aEntry.repeatSlot, repeatAgg);
+
+      const taskList = pairsByTask.get(aEntry.taskId) ?? [];
+      taskList.push({ b, a });
+      pairsByTask.set(aEntry.taskId, taskList);
+
       if (b.metrics.costUsd === null || a.metrics.costUsd === null) {
         anyCostMissing = true;
       } else {
         baseCostSum += b.metrics.costUsd;
         armCostSum += a.metrics.costUsd;
       }
+    }
+
+    const suiteSavingsPct: number[] = [];
+    for (const agg of suiteByRepeat.values()) {
+      if (uniqueTaskCount > 0 && agg.count === uniqueTaskCount && agg.baseTok > 0) {
+        suiteSavingsPct.push(((agg.baseTok - agg.armTok) / agg.baseTok) * 100);
+      }
+    }
+
+    const perTask: PerTaskContrast[] = [];
+    for (const taskId of pairedTaskOrder) {
+      const pairs = pairsByTask.get(taskId) ?? [];
+      const bToks = pairs.map((p) => p.b.metrics.allTokens);
+      const aToks = pairs.map((p) => p.a.metrics.allTokens);
+      const bTokSum = bToks.reduce((s, v) => s + v, 0);
+      const aTokSum = aToks.reduce((s, v) => s + v, 0);
+      const bUncSum = pairs.reduce((s, p) => s + p.b.metrics.uncachedTokens, 0);
+      const aUncSum = pairs.reduce((s, p) => s + p.a.metrics.uncachedTokens, 0);
+      const taskPairSavings = pairs
+        .filter((p) => p.b.metrics.allTokens > 0)
+        .map(
+          (p) =>
+            ((p.b.metrics.allTokens - p.a.metrics.allTokens) / p.b.metrics.allTokens) *
+            100,
+        );
+      const callDeltaSum = pairs.reduce(
+        (s, p) => s + (p.a.metrics.paidCalls - p.b.metrics.paidCalls),
+        0,
+      );
+      const bypassedSum = pairs.reduce((s, p) => s + recordBypassedTurns(p.a), 0);
+
+      perTask.push({
+        taskId,
+        pairedRepeats: pairs.length,
+        baselineSuccessCount: pairs.filter((p) => p.b.passed).length,
+        armSuccessCount: pairs.filter((p) => p.a.passed).length,
+        baselineAllTokens: computeMetricStats(bToks),
+        armAllTokens: computeMetricStats(aToks),
+        tokenSavingPct: bTokSum > 0 ? round2(((bTokSum - aTokSum) / bTokSum) * 100) : null,
+        pairedTokenSavingPctStats: computeMetricStats(taskPairSavings),
+        uncachedTokenSavingPct:
+          bUncSum > 0 ? round2(((bUncSum - aUncSum) / bUncSum) * 100) : null,
+        meanPaidCallDelta: pairs.length > 0 ? round2(callDeltaSum / pairs.length) : 0,
+        meanBypassedTurns: pairs.length > 0 ? round2(bypassedSum / pairs.length) : 0,
+      });
     }
 
     const deltaSuccessPp =
@@ -1123,6 +1344,13 @@ export function summarizeAbComparison(records: readonly BenchRunRecord[]): AbCom
     const paidCallDelta = armPaidCalls - basePaidCalls;
     const costDeltaUsd = anyCostMissing ? null : roundUsd(armCostSum - baseCostSum);
 
+    const pairedTokenSavingPctStats = computeMetricStats(pairedSavingsPct);
+    const suiteTokenSavingPctStats = computeMetricStats(suiteSavingsPct);
+    const statisticallySignificantSaving =
+      pairedTokenSavingPctStats.ci95Low === null
+        ? null
+        : pairedTokenSavingPctStats.ci95Low > 0;
+
     const { paradoxVerdict, reason } = classifyParadoxVerdict(
       pairedTaskCount,
       baseAllTokens,
@@ -1134,13 +1362,18 @@ export function summarizeAbComparison(records: readonly BenchRunRecord[]): AbCom
       arm,
       baselineArm: "baseline",
       pairedTaskCount,
+      uniqueTaskCount,
       deltaSuccessPp,
       tokenSavingPct,
+      pairedTokenSavingPctStats,
+      suiteTokenSavingPctStats,
+      statisticallySignificantSaving,
       uncachedTokenSavingPct,
       paidCallDelta,
       costDeltaUsd,
       paradoxVerdict,
       reason,
+      perTask,
     };
   }
 
@@ -1281,33 +1514,47 @@ export function buildExecutionPlan(
   opts: Pick<
     CliOptions,
     "arms" | "model" | "piBin" | "dgBin" | "edgExtPath" | "viaDgWrap" | "timeoutMs"
-  >,
+  > & { repeats?: number; concurrency?: number },
 ): ExecutionPlan {
   const resolvedExt = path.resolve(opts.edgExtPath);
+  const repeats =
+    opts.repeats !== undefined && Number.isInteger(opts.repeats) && opts.repeats >= 1
+      ? opts.repeats
+      : DEFAULT_REPEATS;
+  const concurrency =
+    opts.concurrency !== undefined &&
+    Number.isInteger(opts.concurrency) &&
+    opts.concurrency >= 1
+      ? Math.min(opts.concurrency, MAX_CONCURRENCY)
+      : DEFAULT_CONCURRENCY;
+
   const runs: PlannedRun[] = [];
   let index = 0;
 
-  for (const task of tasks) {
-    for (const arm of opts.arms) {
-      runs.push({
-        index: index++,
-        taskId: task.id,
-        taskTitle: task.title,
-        arm,
-        argv: buildArmArgv({
-          arm,
-          prompt: task.prompt,
+  for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex++) {
+    for (const task of tasks) {
+      for (const arm of opts.arms) {
+        runs.push({
+          index: index++,
+          repeatIndex,
           taskId: task.id,
-          model: opts.model ?? undefined,
-          piBin: opts.piBin,
-          dgBin: opts.dgBin,
-          edgExtPath: resolvedExt,
-          viaDgWrap: opts.viaDgWrap,
-        }),
-        verifyCmd: task.verifyCmd,
-        setupFilePaths: Object.keys(task.setupFiles).sort(),
-        timeoutMs: opts.timeoutMs,
-      });
+          taskTitle: task.title,
+          arm,
+          argv: buildArmArgv({
+            arm,
+            prompt: task.prompt,
+            taskId: repeats > 1 ? `${task.id}-r${repeatIndex + 1}` : task.id,
+            model: opts.model ?? undefined,
+            piBin: opts.piBin,
+            dgBin: opts.dgBin,
+            edgExtPath: resolvedExt,
+            viaDgWrap: opts.viaDgWrap,
+          }),
+          verifyCmd: task.verifyCmd,
+          setupFilePaths: Object.keys(task.setupFiles).sort(),
+          timeoutMs: opts.timeoutMs,
+        });
+      }
     }
   }
 
@@ -1315,6 +1562,8 @@ export function buildExecutionPlan(
     mode: "dry-run",
     arms: [...opts.arms],
     taskCount: tasks.length,
+    repeats,
+    concurrency,
     plannedRunCount: runs.length,
     model: opts.model,
     piBin: opts.piBin,
@@ -1331,42 +1580,135 @@ export function buildExecutionPlan(
 // Live benchmark runner & human-readable formatter
 // ---------------------------------------------------------------------------
 
-function runSinglePlannedCase(task: BenchTask, planned: PlannedRun): BenchRunRecord {
-  const workDir = materializeTaskWorkspace(task);
-  try {
-    const started = Date.now();
-    const res = spawnSync(planned.argv[0], planned.argv.slice(1), {
-      cwd: workDir,
-      encoding: "utf8",
-      timeout: planned.timeoutMs,
-      maxBuffer: 64 * 1024 * 1024,
-      env: envWithCurrentNode(),
-    });
-    const durationMs = Date.now() - started;
-    const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
-    const timedOut = errCode === "ETIMEDOUT";
-    const metrics = parsePiJsonStream(res.stdout ?? "");
+const MAX_CHILD_BUFFER_BYTES = 64 * 1024 * 1024;
 
-    const verify = runVerifyCommand(task.verifyCmd, workDir, Math.min(planned.timeoutMs, 30_000));
-    const record: BenchRunRecord = {
-      taskId: task.id,
-      arm: planned.arm,
-      passed: verify.passed && !timedOut && !res.error,
-      exitCode: res.status,
-      timedOut,
-      durationMs,
-      verifyExitCode: verify.exitCode,
-      metrics,
+function runSinglePlannedCaseAsync(
+  task: BenchTask,
+  planned: PlannedRun,
+): Promise<BenchRunRecord> {
+  return new Promise((resolve) => {
+    const workDir = materializeTaskWorkspace(task);
+    const started = Date.now();
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let spawnErr: Error | null = null;
+    let settled = false;
+
+    const child = spawn(planned.argv[0], planned.argv.slice(1), {
+      cwd: workDir,
+      env: envWithCurrentNode(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let killGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      killGraceTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, 2_000);
+    }, planned.timeoutMs);
+
+    const finish = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+
+      const durationMs = Date.now() - started;
+      try {
+        const metrics = parsePiJsonStream(stdout);
+        const verify = runVerifyCommand(
+          task.verifyCmd,
+          workDir,
+          Math.min(planned.timeoutMs, 30_000),
+        );
+        const record: BenchRunRecord = {
+          taskId: task.id,
+          arm: planned.arm,
+          repeatIndex: planned.repeatIndex,
+          passed: verify.passed && !timedOut && !spawnErr,
+          exitCode: timedOut ? (exitCode ?? 143) : exitCode,
+          timedOut,
+          durationMs,
+          verifyExitCode: verify.exitCode,
+          metrics,
+        };
+        if (timedOut) {
+          record.error = `spawn ${planned.argv[0]} ETIMEDOUT`;
+        } else if (spawnErr) {
+          record.error = spawnErr.message;
+        } else if (exitCode !== 0 && stderr) {
+          record.error = stderr.trim().slice(0, 300);
+        }
+        resolve(record);
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
     };
-    if (res.error) {
-      record.error = res.error.message;
-    } else if (res.status !== 0 && res.stderr) {
-      record.error = res.stderr.trim().slice(0, 300);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBytes < MAX_CHILD_BUFFER_BYTES) {
+        const remaining = MAX_CHILD_BUFFER_BYTES - stdoutBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        stdout += slice.toString("utf8");
+        stdoutBytes += slice.length;
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes < MAX_CHILD_BUFFER_BYTES) {
+        const remaining = MAX_CHILD_BUFFER_BYTES - stderrBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        stderr += slice.toString("utf8");
+        stderrBytes += slice.length;
+      }
+    });
+
+    child.on("error", (err) => {
+      spawnErr = err;
+      finish(null);
+    });
+
+    child.on("close", (code, signal) => {
+      const normalizedCode =
+        code !== null ? code : signal === "SIGTERM" ? 143 : signal === "SIGKILL" ? 137 : null;
+      finish(normalizedCode);
+    });
+  });
+}
+
+async function runPlannedCasesConcurrently(
+  plan: ExecutionPlan,
+  taskById: ReadonlyMap<string, BenchTask>,
+): Promise<BenchRunRecord[]> {
+  const results: BenchRunRecord[] = new Array(plan.runs.length);
+  const workerCount = Math.max(1, Math.min(plan.concurrency, plan.runs.length));
+  let nextCursor = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const idx = nextCursor++;
+      if (idx >= plan.runs.length) break;
+      const planned = plan.runs[idx];
+      const task = taskById.get(planned.taskId)!;
+      results[idx] = await runSinglePlannedCaseAsync(task, planned);
     }
-    return record;
-  } finally {
-    fs.rmSync(workDir, { recursive: true, force: true });
-  }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }
 
 function shellQuote(arg: string): string {
@@ -1383,16 +1725,22 @@ function formatPct(val: number | null): string {
   return `${val >= 0 ? "+" : ""}${val.toFixed(2)}%`;
 }
 
+function formatCiPct(stats: MetricStats): string {
+  if (stats.ci95Low === null || stats.ci95High === null) return "n/a (n<2)";
+  return `[${formatPct(stats.ci95Low)}, ${formatPct(stats.ci95High)}]`;
+}
+
 export function formatDryRunText(plan: ExecutionPlan): string {
   const lines: string[] = [
     `dgate pi/EDG A/B/C benchmark — DRY RUN (0 LLM calls executed)`,
-    `Arms: ${plan.arms.join(", ")} | Tasks: ${plan.taskCount} | Planned runs: ${plan.plannedRunCount}`,
+    `Arms: ${plan.arms.join(", ")} | Tasks: ${plan.taskCount} | Repeats: ${plan.repeats} | Concurrency: ${plan.concurrency} | Planned runs: ${plan.plannedRunCount}`,
     `Model: ${plan.model ?? "(pi default)"} | via-dg-wrap: ${plan.viaDgWrap} | timeout: ${plan.timeoutMs}ms`,
     `EDG extension: ${plan.edgExtPath} (${plan.edgExtExists ? "found" : "not found"})`,
     "",
   ];
   for (const r of plan.runs) {
-    lines.push(`[${r.index + 1}/${plan.plannedRunCount}] task=${r.taskId} arm=${r.arm}`);
+    const repLabel = plan.repeats > 1 ? ` repeat=${r.repeatIndex + 1}/${plan.repeats}` : "";
+    lines.push(`[${r.index + 1}/${plan.plannedRunCount}] task=${r.taskId} arm=${r.arm}${repLabel}`);
     lines.push(`  cmd:    ${r.argv.map(shellQuote).join(" ")}`);
     lines.push(`  verify: ${r.verifyCmd}`);
   }
@@ -1426,10 +1774,10 @@ export function formatComparisonTable(summary: AbComparisonSummary): string {
     lines.push("");
     lines.push("=== Paired Contrasts vs baseline (HarnessMinusMinus Substitution Paradox) ===");
     lines.push(
-      "Arm        | Paired | ΔSuccess | Tok Saving | Uncached Δ | Call Δ | Verdict",
+      "Arm        | Paired | ΔSuccess | Tok Saving | Pair 95% CI            | Uncached Δ | Call Δ | Verdict",
     );
     lines.push(
-      "-----------|--------|----------|------------|------------|--------|------------------",
+      "-----------|--------|----------|------------|------------------------|------------|--------|------------------",
     );
     for (const c of contrastValues) {
       const pp = `${c.deltaSuccessPp >= 0 ? "+" : ""}${c.deltaSuccessPp.toFixed(2)}pp`;
@@ -1440,11 +1788,41 @@ export function formatComparisonTable(summary: AbComparisonSummary): string {
           String(c.pairedTaskCount).padStart(6),
           pp.padStart(8),
           formatPct(c.tokenSavingPct).padStart(10),
+          formatCiPct(c.pairedTokenSavingPctStats).padEnd(22),
           formatPct(c.uncachedTokenSavingPct).padStart(10),
           cd.padStart(6),
           c.paradoxVerdict,
         ].join(" | "),
       );
+    }
+
+    const hasPerTask = contrastValues.some((c) => c.perTask.length > 0);
+    if (hasPerTask) {
+      lines.push("");
+      lines.push("=== Per-Task Breakdown (vs baseline) ===");
+      lines.push(
+        "Arm        | Task                | Pass (arm/base) | Mean Tok (arm / base)     | Saving     | 95% CI                 | Bypassed",
+      );
+      lines.push(
+        "-----------|---------------------|-----------------|---------------------------|------------|------------------------|---------",
+      );
+      for (const c of contrastValues) {
+        for (const t of c.perTask) {
+          const passPair = `${t.armSuccessCount}/${t.pairedRepeats} vs ${t.baselineSuccessCount}/${t.pairedRepeats}`;
+          const tokPair = `${Math.round(t.armAllTokens.mean)} / ${Math.round(t.baselineAllTokens.mean)}`;
+          lines.push(
+            [
+              c.arm.padEnd(10),
+              t.taskId.padEnd(19),
+              passPair.padEnd(15),
+              tokPair.padStart(25),
+              formatPct(t.tokenSavingPct).padStart(10),
+              formatCiPct(t.pairedTokenSavingPctStats).padEnd(22),
+              String(t.meanBypassedTurns).padStart(8),
+            ].join(" | "),
+          );
+        }
+      }
     }
   }
   return lines.join("\n");
@@ -1468,6 +1846,8 @@ Options:
   --edg-ext <path>      dg-edg extension path (default: <repo>/scripts/pi-extensions/dg-edg.ts)
   --via-dg-wrap         Wrap pi execution via \`dg wrap --role coder --label bench-<arm>-<taskId> -- ...\`
   --timeout-ms <n>      Per-run timeout in ms (default: 120000)
+  --repeats <n>         Independent repetitions per (task, arm) pair for SD/95% CI (default: 1)
+  --concurrency <n>     Max parallel benchmark workers (default: 1, max: 16)
   --out <path>          Write JSON report (or dry-run plan) to file
   --dry-run             Validate suite and print exact execution plan without running pi
   --json                Emit machine-readable JSON to stdout
@@ -1508,6 +1888,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     edgExtPath: DEFAULT_EDG_EXT_PATH,
     viaDgWrap: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    repeats: DEFAULT_REPEATS,
+    concurrency: DEFAULT_CONCURRENCY,
     outPath: null,
     dryRun: false,
     json: false,
@@ -1578,6 +1960,24 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         throw new Error(`Invalid --timeout-ms "${r.val}" (expected positive integer)`);
       }
       opts.timeoutMs = n;
+    } else if (flag === "--repeats") {
+      const r = readVal(flag, inline, i);
+      i = r.nextIdx;
+      const n = Number(r.val);
+      if (!Number.isInteger(n) || n <= 0) {
+        throw new Error(`Invalid --repeats "${r.val}" (expected positive integer)`);
+      }
+      opts.repeats = n;
+    } else if (flag === "--concurrency") {
+      const r = readVal(flag, inline, i);
+      i = r.nextIdx;
+      const n = Number(r.val);
+      if (!Number.isInteger(n) || n <= 0 || n > MAX_CONCURRENCY) {
+        throw new Error(
+          `Invalid --concurrency "${r.val}" (expected integer in 1..${MAX_CONCURRENCY})`,
+        );
+      }
+      opts.concurrency = n;
     } else if (flag === "--out") {
       const r = readVal(flag, inline, i);
       i = r.nextIdx;
@@ -1596,7 +1996,7 @@ function writeOutFile(outPath: string, payload: unknown): void {
   fs.writeFileSync(abs, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
 
-function main(argv: readonly string[]): number {
+async function main(argv: readonly string[]): Promise<number> {
   let opts: CliOptions;
   try {
     opts = parseCliArgs(argv);
@@ -1640,17 +2040,15 @@ function main(argv: readonly string[]): number {
   }
 
   const taskById = new Map<string, BenchTask>(tasks.map((t) => [t.id, t]));
-  const records: BenchRunRecord[] = [];
-  for (const planned of plan.runs) {
-    const task = taskById.get(planned.taskId)!;
-    records.push(runSinglePlannedCase(task, planned));
-  }
+  const records = await runPlannedCasesConcurrently(plan, taskById);
 
   const summary = summarizeAbComparison(records);
   const report = {
     mode: "live" as const,
     generatedAt: new Date().toISOString(),
     arms: opts.arms,
+    repeats: opts.repeats,
+    concurrency: opts.concurrency,
     model: opts.model,
     viaDgWrap: opts.viaDgWrap,
     timeoutMs: opts.timeoutMs,
@@ -1680,5 +2078,13 @@ function isDirectEntrypoint(): boolean {
 }
 
 if (isDirectEntrypoint()) {
-  process.exitCode = main(process.argv.slice(2));
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+      process.exitCode = 1;
+    },
+  );
 }

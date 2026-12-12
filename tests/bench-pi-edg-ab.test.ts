@@ -16,7 +16,10 @@ import {
   DEFAULT_BENCH_SUITE,
   DEFAULT_EDG_EXT_PATH,
   buildArmArgv,
+  computeMetricStats,
+  formatComparisonTable,
   materializeTaskWorkspace,
+  parseCliArgs,
   parsePiJsonStream,
   runVerifyCommand,
   summarizeAbComparison,
@@ -603,6 +606,179 @@ test("live runner executes mock pi binary, scores via verifyCmd, aggregates summ
     assert.ok(fs.existsSync(outFile), "expected --out report file to be created");
     const written = JSON.parse(fs.readFileSync(outFile, "utf8"));
     assert.equal(written.summary.contrasts.codemode.paradoxVerdict, "net_positive");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Multi-repeat (--repeats N), concurrency, and 95% t-CI statistics
+// ---------------------------------------------------------------------------
+
+test("computeMetricStats computes exact mean, sample SD, and 95% Student-t CI", () => {
+  const empty = computeMetricStats([]);
+  assert.deepEqual(empty, {
+    n: 0,
+    mean: 0,
+    sd: null,
+    ci95Low: null,
+    ci95High: null,
+    halfWidth95: null,
+  });
+
+  const single = computeMetricStats([42.5]);
+  assert.deepEqual(single, {
+    n: 1,
+    mean: 42.5,
+    sd: null,
+    ci95Low: null,
+    ci95High: null,
+    halfWidth95: null,
+  });
+
+  // [10, 20, 30] -> mean=20, sd=10, df=2 t_0.975=4.3027, hw=4.3027*(10/sqrt(3))≈24.84
+  const three = computeMetricStats([10, 20, 30]);
+  assert.equal(three.n, 3);
+  assert.equal(three.mean, 20);
+  assert.equal(three.sd, 10);
+  assert.equal(three.halfWidth95, 24.84);
+  assert.equal(three.ci95Low, -4.84);
+  assert.equal(three.ci95High, 44.84);
+});
+
+test("summarizeAbComparison pairs multi-repeat records by (taskId, repeatIndex) and computes 95% CI + per-task breakdown", () => {
+  const records: BenchRunRecord[] = [
+    // Repeat 0
+    { ...makeRecord("t1", "baseline", true, { allTokens: 1000, paidCalls: 8 }), repeatIndex: 0 },
+    { ...makeRecord("t1", "dg_edg", true, { allTokens: 700, paidCalls: 5, edgOmittedTurns: 3 }), repeatIndex: 0 },
+    { ...makeRecord("t2", "baseline", true, { allTokens: 2000, paidCalls: 10 }), repeatIndex: 0 },
+    { ...makeRecord("t2", "dg_edg", true, { allTokens: 1500, paidCalls: 7, edgOmittedTurns: 4 }), repeatIndex: 0 },
+    // Repeat 1
+    { ...makeRecord("t1", "baseline", true, { allTokens: 1000, paidCalls: 8 }), repeatIndex: 1 },
+    { ...makeRecord("t1", "dg_edg", true, { allTokens: 750, paidCalls: 6, edgOmittedTurns: 2 }), repeatIndex: 1 },
+    { ...makeRecord("t2", "baseline", true, { allTokens: 2000, paidCalls: 10 }), repeatIndex: 1 },
+    { ...makeRecord("t2", "dg_edg", true, { allTokens: 1400, paidCalls: 6, edgOmittedTurns: 5 }), repeatIndex: 1 },
+    // Repeat 2
+    { ...makeRecord("t1", "baseline", true, { allTokens: 1000, paidCalls: 8 }), repeatIndex: 2 },
+    { ...makeRecord("t1", "dg_edg", true, { allTokens: 650, paidCalls: 5, edgOmittedTurns: 3 }), repeatIndex: 2 },
+    { ...makeRecord("t2", "baseline", true, { allTokens: 2000, paidCalls: 10 }), repeatIndex: 2 },
+    { ...makeRecord("t2", "dg_edg", true, { allTokens: 1450, paidCalls: 6, edgOmittedTurns: 4 }), repeatIndex: 2 },
+  ];
+
+  const summary = summarizeAbComparison(records);
+  assert.equal(summary.arms.baseline.taskCount, 6);
+  assert.equal(summary.arms.baseline.uniqueTaskCount, 2);
+  assert.equal(summary.arms.baseline.repeatsPerTask, 3);
+
+  const contrast = summary.contrasts.dg_edg;
+  assert.equal(contrast.pairedTaskCount, 6);
+  assert.equal(contrast.uniqueTaskCount, 2);
+  assert.equal(contrast.deltaSuccessPp, 0);
+  assert.equal(contrast.paradoxVerdict, "net_positive");
+  assert.equal(contrast.pairedTokenSavingPctStats.n, 6);
+  assert.ok((contrast.pairedTokenSavingPctStats.ci95Low ?? 0) > 20);
+  assert.equal(contrast.statisticallySignificantSaving, true);
+  assert.equal(contrast.suiteTokenSavingPctStats.n, 3);
+  assert.equal(contrast.perTask.length, 2);
+  assert.equal(contrast.perTask[0].taskId, "t1");
+  assert.equal(contrast.perTask[0].pairedRepeats, 3);
+  assert.equal(contrast.perTask[0].tokenSavingPct, 30);
+
+  const table = formatComparisonTable(summary);
+  assert.match(table, /Pair 95% CI/);
+  assert.match(table, /Per-Task Breakdown/);
+  assert.match(table, /t1/);
+});
+
+test("CLI --repeats 3 --concurrency 2 plans interleaved runs and executes concurrently in deterministic order", () => {
+  const opts = parseCliArgs(["--arms", "baseline,dg_edg", "--repeats", "3", "--concurrency", "2"]);
+  assert.equal(opts.repeats, 3);
+  assert.equal(opts.concurrency, 2);
+  assert.throws(() => parseCliArgs(["--repeats", "0"]), /Invalid --repeats/);
+  assert.throws(() => parseCliArgs(["--concurrency", "99"]), /Invalid --concurrency/);
+
+  const dryOut = execFileSync(
+    process.execPath,
+    [HARNESS, "--dry-run", "--json", "--arms", "baseline,dg_edg", "--repeats", "3", "--concurrency", "2"],
+    { cwd: REPO_ROOT, encoding: "utf8" },
+  );
+  const plan = JSON.parse(dryOut);
+  assert.equal(plan.repeats, 3);
+  assert.equal(plan.concurrency, 2);
+  assert.equal(plan.plannedRunCount, 18);
+  assert.equal(plan.runs[0].repeatIndex, 0);
+  assert.equal(plan.runs[6].repeatIndex, 1);
+  assert.equal(plan.runs[12].repeatIndex, 2);
+
+  // Live concurrent mock-pi execution with --repeats 3 --concurrency 2
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dgate-bench-rep-test-"));
+  try {
+    const mockPi = path.join(tmpRoot, "mock-pi-rep.mjs");
+    const suiteFile = path.join(tmpRoot, "suite.json");
+    fs.writeFileSync(
+      mockPi,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'const toolsArgIdx = process.argv.indexOf("--tools");',
+        'const toolsVal = toolsArgIdx >= 0 ? process.argv[toolsArgIdx + 1] : "";',
+        'const isEdg = toolsVal.includes("dg_edg_run");',
+        'fs.writeFileSync("answer.txt", "42\\n", "utf8");',
+        "const usage = isEdg",
+        "  ? { input: 600, output: 100, cacheRead: 200, cacheWrite: 0 }",
+        "  : { input: 1000, output: 200, cacheRead: 400, cacheWrite: 0 };",
+        'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", usage } }));',
+        "if (isEdg) {",
+        '  console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "e1", toolName: "dg_edg_run", result: { details: { cert: { omittedTurns: 2 } } }, isError: false }));',
+        "}",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      suiteFile,
+      JSON.stringify([
+        {
+          id: "mock-fix",
+          title: "Write 42 to answer.txt",
+          setupFiles: { "answer.txt": "0\n" },
+          prompt: "Update answer.txt to 42",
+          verifyCmd: `node -e "import('node:fs').then(fs => process.exit(fs.readFileSync('answer.txt','utf8').trim() === '42' ? 0 : 1))"`,
+        },
+      ]),
+      "utf8",
+    );
+
+    const liveOut = execFileSync(
+      process.execPath,
+      [
+        HARNESS,
+        "--arms",
+        "baseline,dg_edg",
+        "--suite",
+        suiteFile,
+        "--pi-bin",
+        mockPi,
+        "--repeats",
+        "3",
+        "--concurrency",
+        "2",
+        "--json",
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    const report = JSON.parse(liveOut);
+    assert.equal(report.repeats, 3);
+    assert.equal(report.concurrency, 2);
+    assert.equal(report.records.length, 6);
+    assert.deepEqual(
+      report.records.map((r: BenchRunRecord) => `${r.arm}#${r.repeatIndex}`),
+      ["baseline#0", "dg_edg#0", "baseline#1", "dg_edg#1", "baseline#2", "dg_edg#2"],
+    );
+    assert.equal(report.summary.contrasts.dg_edg.pairedTaskCount, 3);
+    assert.equal(report.summary.contrasts.dg_edg.pairedTokenSavingPctStats.n, 3);
+    assert.equal(report.summary.contrasts.dg_edg.tokenSavingPct, 43.75);
+    assert.equal(report.summary.contrasts.dg_edg.statisticallySignificantSaving, true);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
