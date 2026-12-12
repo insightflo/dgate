@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// 값 없이 단독으로 쓰는 불리언 플래그 — dg.ts `BOOL_FLAGS` + v2 신규
 /// `hook`/`setup`/`dispatch` 전용 플래그(TS dg.ts에는 없는 명령들).
-pub const BOOL_FLAGS: [&str; 23] = [
+pub const BOOL_FLAGS: [&str; 26] = [
     "json",
     "is-retry",
     "require-stdout-nonempty",
@@ -17,6 +17,7 @@ pub const BOOL_FLAGS: [&str; 23] = [
     "bump-gen",
     "cost",
     "timing",
+    "savings",
     "force",
     "api-eval",
     "guard",
@@ -32,6 +33,8 @@ pub const BOOL_FLAGS: [&str; 23] = [
     "no-workers",
     "auto-wake",
     "bg",
+    "with-explore",
+    "skip-explore",
 ];
 
 /// 사용법 오류 — main에서 exit 2로 변환한다.

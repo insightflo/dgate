@@ -580,44 +580,57 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         }
     }
 
+    // 브리프 코드 앵커 사전 판정 — issue_fork 전에 평가해 metadata_json에 귀속한다(Phase 1).
+    let brief_path: Option<&str> = input
+        .brief_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut anchors_present: Option<bool> = None;
+    let mut explore_decision: Option<&'static str> = None;
+    let mut suggest_explore_first = false;
+    if spec.requires_write {
+        if let Some(bp) = brief_path {
+            if let Ok(text) = std::fs::read_to_string(bp) {
+                let has_anchors = dgate_core::pipeline::brief_has_code_anchors(&text);
+                anchors_present = Some(has_anchors);
+                if has_anchors {
+                    explore_decision = Some("skipped_anchors");
+                } else {
+                    suggest_explore_first = true;
+                    explore_decision = Some("suggested_explore");
+                }
+            }
+        }
+    }
+
     let mut fork_id: Option<String> = None;
     // after_fork deferred는 fork 미발행(ready-frontier) — 의존 fork가 닫힌 뒤 재디스패치된다
     if !input.dry_run && !after_active {
         if let Some(db) = conn.as_ref() {
             // 리스는 실제 디스패치 때만 기록 — deferred fork는 스코프를 홀드하지 않는다
-            let metadata: Option<Map<String, Value>> = if deferred && plan.decision_api.is_none() {
-                None
-            } else {
-                let mut m = Map::new();
-                if !deferred {
-                    m.insert("repo_scope".into(), json!(input.repo_dir.display().to_string()));
-                    m.insert("lease_owner".into(), json!(expected_session));
-                    m.insert("lease_until_ms".into(), json!(now_ms() + engine::TTL_EXPLORE_MS));
-                }
-                if let Some(a) = &plan.decision_api {
-                    m.insert("decision_api".into(), a.clone());
-                }
-                Some(m)
-            };
-            // 집행 장치 근거 — dispatch 발급 표식(strict 모드에서 wrap이 검증)
-            let metadata = match metadata {
-                Some(mut m) => {
-                    m.insert("dispatch".into(), json!(true));
-                    Some(m)
-                }
-                None => {
-                    let mut m = Map::new();
-                    m.insert("dispatch".into(), json!(true));
-                    Some(m)
-                }
-            };
-            // 종속 fork(종결 상태)를 metadata에 기록 — additive 키(parse_fork_metadata가 그대로 노출)
-            let metadata = metadata.map(|mut m| {
-                if let Some(af) = after_fork_id {
-                    m.insert("after_fork".into(), json!(af));
-                }
-                m
-            });
+            let mut m = Map::new();
+            if !deferred {
+                m.insert("repo_scope".into(), json!(input.repo_dir.display().to_string()));
+                m.insert("lease_owner".into(), json!(expected_session));
+                m.insert("lease_until_ms".into(), json!(now_ms() + engine::TTL_EXPLORE_MS));
+            }
+            if let Some(a) = &plan.decision_api {
+                m.insert("decision_api".into(), a.clone());
+            }
+            // 집행 장치 근거 + Phase 1 귀속(task_kind·anchors_present·explore_decision)
+            m.insert("dispatch".into(), json!(true));
+            m.insert("task_kind".into(), json!(spec.task_kind.as_str()));
+            if let Some(ap) = anchors_present {
+                m.insert("anchors_present".into(), json!(ap));
+            }
+            if let Some(ed) = explore_decision {
+                m.insert("explore_decision".into(), json!(ed));
+            }
+            if let Some(af) = after_fork_id {
+                m.insert("after_fork".into(), json!(af));
+            }
+            let metadata = Some(m);
             let env_conversation_id = std::env::var("HERDR_CONVERSATION")
                 .ok()
                 .filter(|s| !s.is_empty());
@@ -652,11 +665,6 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     let orch_root = orchestrator_root();
     // Change ① — 브리프가 주어지면 `{brief}`(= role_brief_path 치환) 문장을 프롬프트 끝에 붙인다.
     // TS scripts/dispatch.ts와 문장·치환 방식을 바이트 단위로 맞춘다.
-    let brief_path: Option<&str> = input
-        .brief_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     // 모든 세션(워커·리드, CLI·저장소 무관)에 공통으로 주입하는 규칙 — 브리프 문장 앞에 둔다(브리프가 끝에 와야 하는 테스트 유지).
     const SESSION_COMMON_NOTES: &str = " 공통 규칙: 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 dg todo-location <위치규칙> --repo <프로젝트 루트> 로 등록하라(웹 대시보드가 바로 읽는다). 이미 등록된 저장소는 그 위치에 만든다.";
     let brief_note = if brief_path.is_some() {
@@ -693,6 +701,8 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
             spec.route.as_str().to_string(),
             "--tool-class".to_string(),
             spec.tool_class.to_string(),
+            "--role".to_string(),
+            "explore".to_string(),
             "--fork".to_string(),
             fork_id.clone(),
             "--require-stdout-nonempty".to_string(),
@@ -774,13 +784,7 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         plan.role_summary.insert(slot.as_str().to_string(), json!(label));
     }
     plan.sharp_threshold = sharp_threshold;
-    if spec.requires_write {
-        if let Some(bp) = brief_path {
-            if let Ok(text) = std::fs::read_to_string(bp) {
-                plan.suggest_explore_first = !dgate_core::pipeline::brief_has_code_anchors(&text);
-            }
-        }
-    }
+    plan.suggest_explore_first = suggest_explore_first;
     if let Some(sn) = &plan.session_name {
         if !session_name_ok(sn) {
             plan.ok = false;
@@ -1445,6 +1449,38 @@ blast_radius: 테스트 경로 전반
         let meta: serde_json::Value = serde_json::from_str(meta.as_deref().unwrap()).unwrap();
         assert_eq!(meta["after_fork"].as_str(), Some(fk.as_str()));
         assert_eq!(meta["dispatch"].as_bool(), Some(true));
+        assert_eq!(meta["task_kind"].as_str(), Some("single_edit"));
+        drop(conn);
+
+        // Phase 1 귀속: 브리프 앵커 판정 결과가 forks.metadata_json에 기록된다
+        let anchored_brief = db_path.parent().unwrap().join("anchored-brief.md");
+        std::fs::write(
+            &anchored_brief,
+            "## Standards\nok\n## Spec\n`src/lib.rs:10-20` 수정\n## Merge Danger\ndoor: two-way\nblast_radius: core\n",
+        )
+        .unwrap();
+        let mut inp2 = plan_input(&dbs, None);
+        inp2.brief_file = Some(anchored_brief.display().to_string());
+        inp2.repo_dir = db_path.parent().unwrap().to_path_buf();
+        let plan2 = plan_dispatch_inner(&inp2, None);
+        assert!(plan2.ok && !plan2.deferred);
+        let conn2 = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let meta2: String = conn2
+            .query_row(
+                "SELECT metadata_json FROM forks WHERE fork_id = ?1",
+                [&plan2.fork_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta2: serde_json::Value = serde_json::from_str(&meta2).unwrap();
+        assert_eq!(meta2["task_kind"], json!("single_edit"));
+        assert_eq!(meta2["anchors_present"], json!(true));
+        assert_eq!(meta2["explore_decision"], json!("skipped_anchors"));
+        drop(conn2);
         std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
     }
 

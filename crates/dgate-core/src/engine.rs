@@ -2472,6 +2472,8 @@ pub struct CommitWrapInput<'a> {
     pub cache_write_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
     pub cost_status: Option<CostStatus>,
+    /// forks.metadata_json에 병합할 추가 귀속 필드(role·label·parent_fork_id·cli·model 등 — 기존 키 보존).
+    pub metadata: Option<&'a Map<String, Value>>,
     pub now_ms: Option<i64>,
 }
 
@@ -2483,6 +2485,53 @@ pub struct CommitWrapResult {
     pub outcome: String,
     pub reason: Option<&'static str>,
     pub p_after: f64,
+}
+
+/// fork의 `metadata_json`에 패치 키를 기존 키 보존 상태로 원자 병합한다(Phase 1 귀속·파이프라인 요약 미러링).
+/// 대상 fork가 없으면 `Ok(false)`, 갱신 시 `Ok(true)`.
+pub fn merge_fork_metadata(
+    db: &Connection,
+    fork_id: &str,
+    patch: &Map<String, Value>,
+) -> Result<bool, String> {
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    db.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let work = || -> Result<bool, String> {
+        let cur: Option<Option<String>> = db
+            .query_row(
+                "SELECT metadata_json FROM forks WHERE fork_id = ?1",
+                [fork_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(raw_meta) = cur else {
+            return Ok(false);
+        };
+        let mut merged = parse_fork_metadata(raw_meta.as_deref());
+        for (k, v) in patch {
+            merged.insert(k.clone(), v.clone());
+        }
+        let changes = db
+            .execute(
+                "UPDATE forks SET metadata_json = ?1 WHERE fork_id = ?2",
+                rusqlite::params![Value::Object(merged).to_string(), fork_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes == 1)
+    };
+    match work() {
+        Ok(v) => {
+            db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// `dg wrap` 종료 원자 커밋(§2.3-3): fork 상태·gen/attempt 펜스·UPDATE
@@ -2549,6 +2598,11 @@ pub fn commit_wrap_outcome(db: &Connection, input: &CommitWrapInput) -> Result<C
         }
 
         let mut merged = parse_fork_metadata(cur.metadata_json.as_deref());
+        if let Some(extra) = input.metadata {
+            for (k, v) in extra {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
         merged.insert("cause".into(), Value::String(input.cause.as_str().into()));
         merged.insert("exit_code".into(), input.exit_code.map(Value::from).unwrap_or(Value::Null));
         if let Some(snippet) = input.error_snippet {

@@ -1159,3 +1159,116 @@ fn test_11_suggest_sublead_proactive_scopes() {
     assert_eq!(v["recommended"], false, "빈 DB → 추천 없음");
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn test_12_stats_savings_and_phase1_attribution_e2e() {
+    let base = temp_base("stats-savings");
+    let repo = init_repo(&base);
+    let repo_s = repo.display().to_string();
+    let db = base.join("s.db");
+    let dbs = db.display().to_string();
+    let xstate = base.join("xstate").display().to_string();
+    let envs = [("DGATE_DB_PATH", dbs.as_str()), ("XDG_STATE_HOME", xstate.as_str())];
+
+    // 1) dg route stamps task_kind into forks.metadata_json
+    let routed = dg_json(
+        &["route", "--task-kind", "single_edit", "--project", &repo_s],
+        &envs,
+    );
+    let root_fork = routed["fork_id"].as_str().unwrap().to_string();
+
+    // 2) dg pipeline init (anchored brief) + step mirrors summary into root fork metadata_json.pipeline
+    let brief = base.join("anchored.md");
+    std::fs::write(&brief, "# brief\n\n## Spec\n- `src/main.rs:10-20` 수정\n").unwrap();
+    let state_dir = base.join("pipes");
+    let sd = state_dir.display().to_string();
+    let p_init = dg_json(
+        &[
+            "pipeline", "init", "--fork", &root_fork, "--brief", &brief.display().to_string(),
+            "--branch", "feat/sav", "--coder-model", "codex-gpt5", "--verifier-model", "glm-5.3",
+            "--state-dir", &sd, "--db", &dbs,
+        ],
+        &envs,
+    );
+    assert_eq!(p_init["phase"], "coder_running");
+    let _p_step = dg_json(
+        &[
+            "pipeline", "step", "--fork", &root_fork, "--event", "coder-ok",
+            "--head", "abc1234", "--state-dir", &sd, "--db", &dbs,
+        ],
+        &envs,
+    );
+
+    // 3) dg wrap accepts --role / --label / --parent-fork and stamps metadata_json
+    let wrap_args = vec![
+        "wrap", "--route", "file_select", "--tool-class", "file_read",
+        "--role", "verifier", "--label", "ver-a0", "--parent-fork", &root_fork,
+        "--project", &repo_s, "--usage-source", "none", "--json", "--",
+    ];
+    let mut full_wrap: Vec<String> = wrap_args.into_iter().map(String::from).collect();
+    full_wrap.extend(shell_command("echo ok"));
+    let full_wrap_ref: Vec<&str> = full_wrap.iter().map(String::as_str).collect();
+    let w_out = dg(&full_wrap_ref, &envs);
+    assert_eq!(w_out.status, 0, "wrap exit 0: stderr={}", w_out.stderr);
+    let w_json: Value = serde_json::from_str(w_out.stdout.trim().lines().last().unwrap()).unwrap();
+    let child_fork = w_json["fork_id"].as_str().unwrap().to_string();
+
+    // Verify DB metadata_json attribution (root fork has task_kind + pipeline mirror; child fork has role/label/parent_fork_id)
+    {
+        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let root_meta_s: String = conn
+            .query_row("SELECT metadata_json FROM forks WHERE fork_id = ?1", [&root_fork], |r| r.get(0))
+            .unwrap();
+        let root_meta: Value = serde_json::from_str(&root_meta_s).unwrap();
+        assert_eq!(root_meta["task_kind"], "single_edit");
+        assert_eq!(root_meta["pipeline"]["zero_token_transitions"], 2);
+        assert_eq!(root_meta["pipeline"]["explore_skip_reason"], "anchors_present");
+        assert_eq!(root_meta["pipeline"]["phase"], "verifier_running");
+
+        let child_meta_s: String = conn
+            .query_row("SELECT metadata_json FROM forks WHERE fork_id = ?1", [&child_fork], |r| r.get(0))
+            .unwrap();
+        let child_meta: Value = serde_json::from_str(&child_meta_s).unwrap();
+        assert_eq!(child_meta["role"], "verifier");
+        assert_eq!(child_meta["label"], "ver-a0");
+        assert_eq!(child_meta["parent_fork_id"], root_fork);
+    }
+
+    // 4) Default `dg stats --json` stays unchanged (no savings key)
+    let hash_before = sha256_file(&db);
+    let def_stats = dg_json(&["stats", "--project", &repo_s], &envs);
+    assert!(def_stats["cost"].is_object());
+    assert!(def_stats["timing"].is_object());
+    assert!(def_stats.get("savings").is_none(), "기본 stats 출력에는 savings 키 미포함");
+
+    // 5) `dg stats --savings --json` is read-only and returns savings payload
+    let sav = dg_json(&["stats", "--savings", "--project", &repo_s], &envs);
+    assert_eq!(sav["cmd"], "stats");
+    assert!(sav["cost"].is_null());
+    assert!(sav["timing"].is_null());
+    assert!(sav["savings"].is_object());
+    assert_eq!(sav["savings"]["verdict"], "insufficient_data");
+    let levers = sav["savings"]["levers"].as_array().unwrap();
+    let pipe_lever = levers.iter().find(|l| l["lever"] == "pipeline_zero_token").unwrap();
+    assert_eq!(pipe_lever["event_count"], 2);
+    assert_eq!(pipe_lever["baseline"]["basis"], "insufficient_data");
+
+    // 6) `--sublead-wake-tokens 10000` uses UserOverride
+    let sav_ov = dg_json(
+        &["stats", "--savings", "--sublead-wake-tokens", "10000", "--project", &repo_s],
+        &envs,
+    );
+    let levers_ov = sav_ov["savings"]["levers"].as_array().unwrap();
+    let pipe_ov = levers_ov.iter().find(|l| l["lever"] == "pipeline_zero_token").unwrap();
+    assert_eq!(pipe_ov["baseline"]["basis"], "user_override");
+    assert_eq!(pipe_ov["estimated_all_tokens"], 20_000);
+    assert_eq!(sha256_file(&db), hash_before, "stats --savings 실행 후 DB sha256 불변");
+
+    // 7) Invalid `--sublead-wake-tokens -1` → exit 2
+    let bad = dg(&["stats", "--savings", "--sublead-wake-tokens", "-1", "--json"], &envs);
+    assert_eq!(bad.status, 2, "음수 --sublead-wake-tokens → exit 2");
+    let bad2 = dg(&["stats", "--savings", "--sublead-wake-tokens", "abc", "--json"], &envs);
+    assert_eq!(bad2.status, 2, "비정수 --sublead-wake-tokens → exit 2");
+
+    std::fs::remove_dir_all(&base).unwrap();
+}

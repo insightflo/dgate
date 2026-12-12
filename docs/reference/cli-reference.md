@@ -353,7 +353,7 @@ dg explore "Map the documentation surface without editing files" \
 Run a command under dgate's watchdog, telemetry, and ownership wrapper.
 
 ```text
-dg wrap --route <route-id> --tool-class <class> [--fork <fork-id>] [--source <source>] [--project <name>] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms <ms>] [--stall-action <action>] [--max-ms <ms>] [--heartbeat-ms <ms>] [--kill-grace-ms <ms>] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env <name>] [--usage-source <source>] [--retry <n>] [--retry-causes <list>] [--json] -- <command> [args…]
+dg wrap --route <route-id> --tool-class <class> [--fork <fork-id>] [--parent-fork <fork-id>] [--role <role>] [--label <label>] [--source <source>] [--project <name>] [--require-artifact <path>] [--require-nonempty] [--require-stdout-nonempty] [--stall-ms <ms>] [--stall-action <action>] [--max-ms <ms>] [--heartbeat-ms <ms>] [--kill-grace-ms <ms>] [--expected-gen <n>] [--expected-attempt <n>] [--sanitize-env] [--allow-env <name>] [--usage-source <source>] [--retry <n>] [--retry-causes <list>] [--json] -- <command> [args…]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
@@ -379,11 +379,12 @@ dg wrap --route <route-id> --tool-class <class> [--fork <fork-id>] [--source <so
 | `--retry` | integer | `DGATE_WRAP_RETRY` if set; otherwise binary default | Retry count. |
 | `--retry-causes` | list/string | `DGATE_WRAP_RETRY_CAUSES` if set; otherwise binary default | Retryable causes. |
 | `--json` | boolean | off | Emit machine-readable JSON. |
-| `--role` | string | **not parsed by `wrap`** | Preserved in process argv for dashboard slotting only; do not rely on it for validation. |
-| `--label` | string | **not parsed by `wrap`** | Preserved in process argv for dashboard slotting only. |
+| `--role` | string | none | Worker role (`lead`, `sublead`, `explore`, `coder`, `verifier`, `advisor`); persisted in `forks.metadata_json` for dashboard slotting and `dg stats --savings` attribution. |
+| `--label` | string | none | Worker/step label; persisted in `forks.metadata_json` for dashboard slotting and retry/rework attribution. |
+| `--parent-fork` | string | none | Root/parent fork ID linking child pipeline or step forks back to their parent fork in `forks.metadata_json`. |
 | `--` | separator | required before child command | Ends wrapper flags and starts the child command. |
 
-Important nuance: canonical worker roles are `lead`, `sublead`, `explore`, `coder`, `verifier`, and `advisor`, but the current `wrap` implementation does not validate `--role`; a typo can be silently ignored and misfiled in the dashboard. Treat role metadata as display/ownership metadata, not a safety gate.
+Important nuance: canonical worker roles are `lead`, `sublead`, `explore`, `coder`, `verifier`, and `advisor`; `wrap` persists `--role`, `--label`, and `--parent-fork` into `forks.metadata_json` as attribution and display metadata without rejecting unknown values. Treat role metadata as ownership/accounting metadata, not a safety gate.
 
 Exit codes: missing child command exits `2`; otherwise the child process exit code is propagated. `DgError::Fatal` inside `wrap` exits `1`, unlike other commands where fatal errors may fall back to exit `0`.
 
@@ -803,27 +804,31 @@ dg compact --max-events 50000 --days 30
 
 ### `dg stats`
 
-Inspect cost, timing, and outcome statistics.
+Inspect cost, timing, outcome, and Substitution Paradox net-savings statistics.
 
 ```text
-dg stats [--cost] [--timing] [--project <name>] [--fork <fork-id>] [--days <n>] [--db <path>]
+dg stats [--cost] [--timing] [--savings] [--sublead-wake-tokens <n>] [--project <name>] [--fork <fork-id>] [--days <n>] [--db <path>] [--json]
 ```
 
 | Flag | Type | Default / requirement | Meaning |
 |---|---:|---|---|
-| `--cost` | boolean | off | Include cost statistics. |
-| `--timing` | boolean | off | Include timing statistics. |
-| `--project` | string | none documented | Project filter. |
+| `--cost` | boolean | on when no section flag is given | Include cost statistics (enforces invariant C-1: unknown or unpriced token events suppress `total_usd_display`). |
+| `--timing` | boolean | on when no section flag is given | Include interval-union timing statistics. |
+| `--savings` | boolean | off (opt-in) | Include Substitution Paradox net-token accounting: factual `C_introduced` overhead (`decision_api`, `explore_workers`, `verification_gates`, `rework_and_retry`, `failed_or_rerouted_waste`, `unattributed_wrap`) versus cohort-gated `C_removed` levers (`sharp_fast_path`, `pipeline_zero_token`, `explore_anchor_skip`, and informational `pi_edg_ccs` nested-call count). |
+| `--sublead-wake-tokens` | integer | none (opt-in calibration, `>= 0`) | Explicit per-wake token baseline for `pipeline_zero_token` when fewer than 5 measured `role=sublead` runs exist. |
+| `--project` | string | none documented | Project filter (also enables scanning `.herdr/pipelines/*.json` under the project directory when `--savings` is set). |
 | `--fork` | string | none documented | Fork filter. |
 | `--days` | integer | `14` | Lookback window. |
 | `--db` | path | database precedence chain | Database override. |
+| `--json` | boolean | off | Emit machine-readable JSON. |
 
-Exit codes: `0` success; fatal errors may use the exit-0 fallback. The command uses a read-only database connection where possible.
+Exit codes: `0` success; `2` invalid integer or negative `--sublead-wake-tokens`; fatal errors may use the exit-0 fallback. The command always uses a read-only database connection (`PRAGMA query_only = ON`) and never mutates state.
 
 Example:
 
 ```sh
 dg stats --days 7 --cost --timing --project dgate
+dg stats --days 14 --savings --project . --json
 ```
 
 ### `dg report`

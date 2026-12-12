@@ -79,7 +79,7 @@ pub fn cmd_route(args: &ParsedArgs, json: bool) -> CmdResult {
             audit = api.audit;
         }
 
-        // metadata: decision_api audit 병합 + dispatch 발급 표식(strict 모드 wrap 검증용)
+        // metadata: decision_api audit 병합 + dispatch 발급 표식 + task_kind 귀속
         let mut metadata_value = audit.as_ref().map(|a| {
             let mut m = Map::new();
             m.insert("decision_api".into(), audit_to_value(a));
@@ -88,10 +88,12 @@ pub fn cmd_route(args: &ParsedArgs, json: bool) -> CmdResult {
         match &mut metadata_value {
             Some(m) => {
                 m.insert("dispatch".into(), serde_json::json!(true));
+                m.insert("task_kind".into(), serde_json::json!(spec.task_kind.as_str()));
             }
             None => {
                 let mut m = Map::new();
                 m.insert("dispatch".into(), serde_json::json!(true));
+                m.insert("task_kind".into(), serde_json::json!(spec.task_kind.as_str()));
                 metadata_value = Some(m);
             }
         }

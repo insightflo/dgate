@@ -139,7 +139,15 @@ impl PipelinePhase {
     }
 }
 
-/// 단일 전이 이력 — 감사·`dg pipeline status` 출력용 결정적 로그(시각 미포함).
+/// 현재 시각(epoch ms) — 전이 이력 `ts_ms` 기록용.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 단일 전이 이력 — 감사·`dg pipeline status`·`dg stats --savings` 창 필터용.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineTransition {
     pub from: PipelinePhase,
@@ -151,6 +159,9 @@ pub struct PipelineTransition {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 전이 시각(epoch ms) — 레거시 파일 역직렬화 호환을 위해 Option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<i64>,
 }
 
 /// 영속 상태 문서 — `.herdr/pipelines/<run_id>.json`으로 저장된다.
@@ -173,6 +184,9 @@ pub struct PipelineState {
     pub verifier_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explore_model: Option<String>,
+    /// 사전 탐색을 생략한 사유(`anchors_present` | `explicit_skip` | `brief_unreadable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explore_skip_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_map_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +218,26 @@ pub struct PipelineInit {
     pub with_explore: bool,
     /// 경량 탐색 워커 모델(미지정 시 로스터 `explore` 슬롯 기본값 사용).
     pub explore_model: Option<String>,
+    /// 사전 탐색을 생략한 사유(`anchors_present` | `explicit_skip` | `brief_unreadable`).
+    pub explore_skip_reason: Option<String>,
+}
+
+impl PipelineState {
+    /// 비에스컬레이션 결정적(0토큰) 핸드오프 전이 수.
+    /// `since_ms`가 지정되면 `ts_ms >= since_ms`인 전이만 센다(레거시 `ts_ms: None`은 `fallback_ts_ms`로 판정).
+    pub fn zero_token_transitions(&self, since_ms: Option<i64>, fallback_ts_ms: Option<i64>) -> i64 {
+        self.history
+            .iter()
+            .filter(|t| {
+                t.action != "wake_sublead_escalation"
+                    && t.action != "none"
+                    && match since_ms {
+                        None => true,
+                        Some(since) => t.ts_ms.or(fallback_ts_ms).is_some_and(|ts| ts >= since),
+                    }
+            })
+            .count() as i64
+    }
 }
 
 /// 상태머신 입력 이벤트 — 외부 실행기(hc/러너)의 관측 결과만 받는다.
@@ -319,6 +353,7 @@ fn escalate(state: &mut PipelineState, from: PipelinePhase, event: &PipelineEven
         to: PipelinePhase::Escalated,
         action: "wake_sublead_escalation".to_string(),
         note: Some(reason.clone()),
+        ts_ms: Some(now_ms()),
     });
     PipelineAction::WakeSubleadEscalation { reason }
 }
@@ -340,6 +375,11 @@ pub fn init_pipeline(init: &PipelineInit) -> (PipelineState, PipelineAction) {
         coder_model: init.coder_model.clone(),
         verifier_model: init.verifier_model.clone(),
         explore_model: init.explore_model.clone(),
+        explore_skip_reason: if init.with_explore {
+            None
+        } else {
+            init.explore_skip_reason.clone()
+        },
         context_map_path: None,
         head_sha: None,
         last_verdict_path: None,
@@ -372,6 +412,7 @@ pub fn init_pipeline(init: &PipelineInit) -> (PipelineState, PipelineAction) {
         to: next_phase,
         action: action.label().to_string(),
         note: None,
+        ts_ms: Some(now_ms()),
     });
     state.phase = next_phase;
     (state, action)
@@ -396,6 +437,7 @@ fn rework_or_escalate(
             to: PipelinePhase::ReworkPending,
             action: action.label().to_string(),
             note: None,
+            ts_ms: Some(now_ms()),
         });
         action
     } else {
@@ -433,6 +475,7 @@ pub fn advance_pipeline(
                 "terminal phase {} — event ignored",
                 from.as_str()
             )),
+            ts_ms: Some(now_ms()),
         });
         return (state, PipelineAction::None);
     }
@@ -470,6 +513,7 @@ pub fn advance_pipeline(
                 to: PipelinePhase::CoderRunning,
                 action: action.label().to_string(),
                 note,
+                ts_ms: Some(now_ms()),
             });
             action
         }
@@ -508,6 +552,7 @@ pub fn advance_pipeline(
                     to: PipelinePhase::VerifierRunning,
                     action: action.label().to_string(),
                     note: None,
+                    ts_ms: Some(now_ms()),
                 });
                 action
             }
@@ -567,6 +612,7 @@ pub fn advance_pipeline(
                         to: PipelinePhase::AdvisorG3Running,
                         action: action.label().to_string(),
                         note: None,
+                        ts_ms: Some(now_ms()),
                     });
                     action
                 }
@@ -622,6 +668,7 @@ pub fn advance_pipeline(
                     to: PipelinePhase::ReadyPr,
                     action: action.label().to_string(),
                     note: None,
+                    ts_ms: Some(now_ms()),
                 });
                 action
             }
@@ -797,6 +844,7 @@ mod tests {
             verifier_model: "glm-5.3".to_string(),
             with_explore: false,
             explore_model: None,
+            explore_skip_reason: None,
         }
     }
 
@@ -1138,5 +1186,55 @@ mod tests {
         // `.herdr/` 메타 파일 경로는 코드 앵커로 치지 않는다
         let herdr_only = "## Spec\n브리프 `.herdr/briefs/a.md`와 `.herdr/verify/a.json` 참고\n";
         assert!(!brief_has_code_anchors(herdr_only));
+    }
+
+    // 9) Phase 1 전이 타임스탬프·explore_skip_reason·0토큰 전이 집계 + 레거시 호환
+    #[test]
+    fn transitions_stamp_ts_ms_and_count_zero_token_handoffs() {
+        let mut cfg = init();
+        cfg.explore_skip_reason = Some("anchors_present".to_string());
+        let (mut state, _) = init_pipeline(&cfg);
+        assert_eq!(state.explore_skip_reason.as_deref(), Some("anchors_present"));
+        assert!(state.history[0].ts_ms.is_some());
+
+        state = advance_pipeline(state, coder_ok("abc")).0;
+        state = advance_pipeline(state, verdict(VerdictDecision::Pass)).0;
+        state = advance_pipeline(
+            state,
+            PipelineEvent::AdvisorG3Result {
+                passed: true,
+                pr_number: Some(9),
+                reason: None,
+            },
+        )
+        .0;
+        // 종결 후 무시 이벤트(action="none")는 0토큰 핸드오프 카운트에서 제외
+        state = advance_pipeline(state, coder_ok("ignored")).0;
+        assert!(state.history.iter().all(|t| t.ts_ms.is_some()));
+        assert_eq!(state.zero_token_transitions(None, None), 4);
+        assert_eq!(state.zero_token_transitions(Some(i64::MAX), None), 0);
+
+        // 레거시 JSON(ts_ms·explore_skip_reason 미포함)도 무오류 역직렬화
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "run_id": "fk_old",
+            "fork_id": "fk_old",
+            "brief_path": "b.md",
+            "branch": "feat/old",
+            "phase": "verifier_running",
+            "attempt": 0,
+            "max_reworks": 2,
+            "coder_model": "c",
+            "verifier_model": "v",
+            "history": [
+                {"from": "init", "event": "init", "to": "coder_running", "action": "spawn_coder"},
+                {"from": "coder_running", "event": "coder_exited", "to": "verifier_running", "action": "spawn_verifier"}
+            ]
+        });
+        let parsed: PipelineState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.explore_skip_reason, None);
+        assert_eq!(parsed.history[0].ts_ms, None);
+        assert_eq!(parsed.zero_token_transitions(Some(1_000), Some(2_000)), 2);
+        assert_eq!(parsed.zero_token_transitions(Some(3_000), Some(2_000)), 0);
     }
 }

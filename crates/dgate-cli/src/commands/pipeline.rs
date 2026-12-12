@@ -43,6 +43,52 @@ fn state_dir(args: &ParsedArgs) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(pipeline::DEFAULT_STATE_DIR))
 }
 
+/// 파이프라인 요약 카운터를 루트 fork의 `forks.metadata_json.pipeline`에 fail-open 미러링한다.
+/// DB 파일이 아직 없거나 잠겨 있으면 조용히 건너뛴다(신규 빈 DB 파일을 생성하지 않고, 파이프라인 실패 금지).
+fn mirror_pipeline_state_to_db(db_path: Option<&str>, state: &PipelineState) {
+    let resolved = dgate_core::db::resolve_db_path(db_path);
+    if !resolved.exists() {
+        return;
+    }
+    let Some(db) = dgate_core::db::open_db_safe(
+        db_path,
+        dgate_core::db::OpenDbOptions {
+            read_only: false,
+            busy_timeout_ms: Some(250),
+        },
+    ) else {
+        return;
+    };
+    let mut pipe_obj = serde_json::Map::new();
+    pipe_obj.insert("run_id".into(), json!(state.run_id));
+    pipe_obj.insert("phase".into(), json!(state.phase.as_str()));
+    pipe_obj.insert("attempt".into(), json!(state.attempt));
+    pipe_obj.insert(
+        "zero_token_transitions".into(),
+        json!(state.zero_token_transitions(None, None)),
+    );
+    pipe_obj.insert(
+        "escalated".into(),
+        json!(state.phase == PipelinePhase::Escalated),
+    );
+    if let Some(ref reason) = state.explore_skip_reason {
+        pipe_obj.insert("explore_skip_reason".into(), json!(reason));
+    }
+    let ts_list: Vec<i64> = state
+        .history
+        .iter()
+        .filter(|t| t.action != "wake_sublead_escalation" && t.action != "none")
+        .filter_map(|t| t.ts_ms)
+        .collect();
+    if !ts_list.is_empty() {
+        pipe_obj.insert("transition_ts_ms".into(), json!(ts_list));
+    }
+    pipe_obj.insert("updated_at_ms".into(), json!(now_ms()));
+    let mut patch = serde_json::Map::new();
+    patch.insert("pipeline".into(), Value::Object(pipe_obj));
+    let _ = dgate_core::engine::merge_fork_metadata(&db, &state.fork_id, &patch);
+}
+
 fn cmd_init(args: &ParsedArgs, json: bool) -> CmdResult {
     let fork_id = require_flag(args, "fork")?;
     let brief = require_flag(args, "brief")?;
@@ -71,14 +117,21 @@ fn cmd_init(args: &ParsedArgs, json: bool) -> CmdResult {
     // 없을 때만 자동 활성화해 중량 코더가 전체 레포 탐색에 시간을 태우는 사고를 예방한다.
     let skip_explore = bool_flag(args, "skip-explore");
     let force_explore = bool_flag(args, "with-explore");
-    let auto_explore = if skip_explore {
-        false
+    let (auto_explore, explore_skip_reason) = if skip_explore {
+        (false, Some("explicit_skip".to_string()))
     } else if force_explore {
-        true
+        (true, None)
     } else {
-        std::fs::read_to_string(&brief)
-            .map(|text| !pipeline::brief_has_code_anchors(&text))
-            .unwrap_or(false)
+        match std::fs::read_to_string(&brief) {
+            Ok(text) => {
+                if pipeline::brief_has_code_anchors(&text) {
+                    (false, Some("anchors_present".to_string()))
+                } else {
+                    (true, None)
+                }
+            }
+            Err(_) => (false, Some("brief_unreadable".to_string())),
+        }
     };
     if auto_explore && !force_explore {
         crate::util::eprint_line(
@@ -98,6 +151,7 @@ fn cmd_init(args: &ParsedArgs, json: bool) -> CmdResult {
         verifier_model,
         with_explore: auto_explore,
         explore_model,
+        explore_skip_reason,
     });
 
     let dir = state_dir(args);
@@ -117,6 +171,7 @@ fn cmd_init(args: &ParsedArgs, json: bool) -> CmdResult {
             return Ok(1);
         }
     };
+    mirror_pipeline_state_to_db(db_flag(args).as_deref(), &state);
 
     // 스코프 가드 — 브리프/워크트리 등 선언된 대상 경로가 도메인 밖이면 경고(비치명적).
     let mut targets = vec![brief.as_str()];
@@ -242,6 +297,7 @@ fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
             return Ok(1);
         }
     };
+    mirror_pipeline_state_to_db(db_flag(args).as_deref(), &next_state);
 
     // READY_PR 신호 — EmitReadyPr 액션일 때만 `READY_PR=<num> HEAD=<sha> G3=PASS`.
     let ready_pr_signal = match &action {
@@ -737,13 +793,15 @@ fn wrap_inner_command(is_windows: bool, role: &str, inner: &[String]) -> Vec<Str
 }
 
 /// `dg wrap … -- <OS별 워커 스폰 argv>` — 관측된 코더 스폰 계약(`hc get t30f`)과 같은 형태.
-/// `--role`/`--label`은 현재 wrap 파서에서 미사용 필드지만 spec이 요구하는 명시 계약이다.
+/// 자식 스텝 워커(explore·rework coder·verifier·advisor)는 `--parent-fork <root>`로 루트 fork에 결속한다.
+#[allow(clippy::too_many_arguments)]
 fn wrap_spawn_argv(
     cfg: &ExecConfig,
     sess: &str,
     role: &str,
     tool_class: &str,
     fork_id: Option<&str>,
+    parent_fork_id: Option<&str>,
     require_artifact: Option<&Path>,
     inner: &[String],
 ) -> Vec<String> {
@@ -762,6 +820,10 @@ fn wrap_spawn_argv(
     if let Some(fk) = fork_id {
         argv.push("--fork".to_string());
         argv.push(fk.to_string());
+    }
+    if let Some(pf) = parent_fork_id {
+        argv.push("--parent-fork".to_string());
+        argv.push(pf.to_string());
     }
     argv.extend([
         "--project".to_string(),
@@ -807,9 +869,10 @@ fn coder_commands(
     let cwd = worker_cwd(cfg, state);
     let inner = coder_inner_argv(state, attempt, feedback, verdict_path);
     // attempt 0만 파이프라인 루트 fork에 결속하고, rework(attempt>0)는 이미 닫힌 루트 fork
-    // 재사용 오류(`fork not open`)를 막기 위해 `dg wrap`이 새 스텝 fork를 자동 발급하게 둔다.
+    // 재사용 오류(`fork not open`)를 막기 위해 새 스텝 fork를 자동 발급하되 `--parent-fork`로 연결한다.
     let step_fork = (attempt == 0).then_some(state.fork_id.as_str());
-    let spawn = wrap_spawn_argv(cfg, &sess, "coder", "file_edit", step_fork, None, &inner);
+    let parent_fork = (attempt > 0).then_some(state.fork_id.as_str());
+    let spawn = wrap_spawn_argv(cfg, &sess, "coder", "file_edit", step_fork, parent_fork, None, &inner);
     vec![
         hc_run_argv(cfg, &sess, &cwd, &spawn),
         vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
@@ -831,7 +894,16 @@ fn plan_commands(
         PipelineAction::SpawnExplore { fork_id, .. } => {
             let sess = session_name("explore", fork_id, None);
             let inner = explore_inner_argv(cfg, state);
-            let mut spawn = wrap_spawn_argv(cfg, &sess, "explore", "file_read", None, None, &inner);
+            let mut spawn = wrap_spawn_argv(
+                cfg,
+                &sess,
+                "explore",
+                "file_read",
+                None,
+                Some(state.fork_id.as_str()),
+                None,
+                &inner,
+            );
             for i in 0..spawn.len().saturating_sub(1) {
                 if spawn[i] == "--stall-ms" {
                     spawn[i + 1] = EXPLORE_STALL_MS.to_string();
@@ -887,8 +959,17 @@ fn plan_commands(
             let vp = verdict::resolve_verdict_path(&cfg.repo_dir, fork_id);
             let inner = verifier_inner_argv(cfg, state, &vp);
             // coder(a0)가 종료되며 루트 fork를 닫으므로 verifier는 --fork 없이 자체 스텝 fork를 연다.
-            // verdict JSON 내부 fork_id는 여전히 state.fork_id에 결속된다.
-            let spawn = wrap_spawn_argv(cfg, &sess, "verifier", "file_read", None, Some(&vp), &inner);
+            // verdict JSON 내부 fork_id와 --parent-fork 모두 state.fork_id에 결속된다.
+            let spawn = wrap_spawn_argv(
+                cfg,
+                &sess,
+                "verifier",
+                "file_read",
+                None,
+                Some(state.fork_id.as_str()),
+                Some(&vp),
+                &inner,
+            );
             vec![
                 hc_run_argv(cfg, &sess, &cwd, &spawn),
                 vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
@@ -899,7 +980,16 @@ fn plan_commands(
         PipelineAction::SpawnAdvisorG3 { fork_id, .. } => {
             let sess = session_name("advisor-g3", fork_id, None);
             let inner = advisor_inner_argv(cfg, state);
-            let spawn = wrap_spawn_argv(cfg, &sess, "advisor", "file_read", None, None, &inner);
+            let spawn = wrap_spawn_argv(
+                cfg,
+                &sess,
+                "advisor",
+                "file_read",
+                None,
+                Some(state.fork_id.as_str()),
+                None,
+                &inner,
+            );
             vec![
                 hc_run_argv(cfg, &sess, &cwd, &spawn),
                 vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
@@ -1136,7 +1226,16 @@ impl RealPipelineExecutor {
         let sess = session_name("explore", &state.fork_id, None);
         let cwd = worker_cwd(&self.cfg, state);
         let inner = explore_inner_argv(&self.cfg, state);
-        let mut argv = wrap_spawn_argv(&self.cfg, &sess, "explore", "file_read", None, None, &inner);
+        let mut argv = wrap_spawn_argv(
+            &self.cfg,
+            &sess,
+            "explore",
+            "file_read",
+            None,
+            Some(state.fork_id.as_str()),
+            None,
+            &inner,
+        );
         for i in 0..argv.len().saturating_sub(1) {
             if argv[i] == "--stall-ms" {
                 argv[i + 1] = EXPLORE_STALL_MS.to_string();
@@ -1205,7 +1304,17 @@ impl RealPipelineExecutor {
         let cwd = worker_cwd(&self.cfg, state);
         let inner = coder_inner_argv(state, attempt, feedback, verdict_path);
         let step_fork = (attempt == 0).then_some(state.fork_id.as_str());
-        let argv = wrap_spawn_argv(&self.cfg, &sess, "coder", "file_edit", step_fork, None, &inner);
+        let parent_fork = (attempt > 0).then_some(state.fork_id.as_str());
+        let argv = wrap_spawn_argv(
+            &self.cfg,
+            &sess,
+            "coder",
+            "file_edit",
+            step_fork,
+            parent_fork,
+            None,
+            &inner,
+        );
         let info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         let mut event = coder_event_from_session(&self.cfg.hc_bin, &sess, &info);
         if let PipelineEvent::CoderExited {
@@ -1233,7 +1342,16 @@ impl RealPipelineExecutor {
             let _ = std::fs::create_dir_all(dir);
         }
         let inner = verifier_inner_argv(&self.cfg, state, &vp);
-        let argv = wrap_spawn_argv(&self.cfg, &sess, "verifier", "file_read", None, Some(&vp), &inner);
+        let argv = wrap_spawn_argv(
+            &self.cfg,
+            &sess,
+            "verifier",
+            "file_read",
+            None,
+            Some(state.fork_id.as_str()),
+            Some(&vp),
+            &inner,
+        );
         let _info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         hc_rm(&self.cfg.hc_bin, &sess);
         let v = verdict::validate_verdict_file(
@@ -1275,7 +1393,16 @@ impl RealPipelineExecutor {
         let sess = session_name("advisor-g3", &state.fork_id, None);
         let cwd = worker_cwd(&self.cfg, state);
         let inner = advisor_inner_argv(&self.cfg, state);
-        let argv = wrap_spawn_argv(&self.cfg, &sess, "advisor", "file_read", None, None, &inner);
+        let argv = wrap_spawn_argv(
+            &self.cfg,
+            &sess,
+            "advisor",
+            "file_read",
+            None,
+            Some(state.fork_id.as_str()),
+            None,
+            &inner,
+        );
         let _info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         let screen = hc_read(&self.cfg.hc_bin, &sess, ADVISOR_READ_LINES);
         hc_rm(&self.cfg.hc_bin, &sess);
@@ -1531,8 +1658,12 @@ fn cmd_run(args: &ParsedArgs, json: bool) -> CmdResult {
     }
 
     let mut executor = RealPipelineExecutor::new(cfg);
+    let db_opt = db_flag(args);
     match run_pipeline(state, &dir, &mut executor, max_steps as u32) {
         Ok(outcome) => {
+            if let Ok(final_state) = pipeline::load_state(&dir, &fork_id) {
+                mirror_pipeline_state_to_db(db_opt.as_deref(), &final_state);
+            }
             let mut human = format!(
                 "[pipeline run] {fork_id} → {} steps={}",
                 outcome.final_phase.as_str(),
@@ -1632,6 +1763,7 @@ mod run_tests {
             verifier_model: "glm-5.3".to_string(),
             with_explore: false,
             explore_model: None,
+            explore_skip_reason: None,
         })
         .0
     }
@@ -1762,6 +1894,7 @@ mod run_tests {
             to: PipelinePhase::VerifierRunning,
             action: "spawn_verifier".to_string(),
             note: None,
+            ts_ms: None,
         });
         let action = action_for_phase(&s2).unwrap();
         let cmds = plan_commands(&action, &s2, &cfg);
@@ -1769,6 +1902,7 @@ mod run_tests {
         assert!(joined.contains("--role verifier"));
         assert!(joined.contains("--tool-class file_read"));
         assert!(!joined.contains("--fork fk_r"));
+        assert!(joined.contains("--parent-fork fk_r"));
         assert!(joined.contains("glm-5.3"));
         assert!(joined.contains("--no-session"));
         assert!(joined.contains("--no-skills"));
@@ -1786,6 +1920,7 @@ mod run_tests {
         assert!(joined.contains("--role advisor"));
         assert!(joined.contains("--tool-class file_read"));
         assert!(!joined.contains("--fork fk_r"));
+        assert!(joined.contains("--parent-fork fk_r"));
         assert!(cmds.iter().any(|c| c[0] == "gh" && c.join(" ").contains("pr create")));
 
         // backprop 경유 rework_pending — dg backprop --verdict-file 선행, rework 코더는 닫힌 루트 --fork 미재사용
@@ -1799,6 +1934,7 @@ mod run_tests {
             to: PipelinePhase::ReworkPending,
             action: "backprop_and_respawn_coder".to_string(),
             note: None,
+            ts_ms: None,
         });
         let action = action_for_phase(&s4).unwrap();
         assert!(matches!(action, PipelineAction::BackpropAndRespawnCoder { attempt: 1, .. }));
@@ -1807,6 +1943,7 @@ mod run_tests {
         assert_eq!(cmds[0][1], "backprop");
         assert!(cmds[0].join(" ").contains("--verdict-file"));
         assert!(!cmds[1].join(" ").contains("--fork fk_r"));
+        assert!(cmds[1].join(" ").contains("--parent-fork fk_r"));
     }
 
     // 부록) 유틸 — 세션명 계약·마커·PR 번호 파싱
@@ -1901,6 +2038,7 @@ mod run_tests {
             verifier_model: "fast-flash".to_string(),
             with_explore: true,
             explore_model: Some("fast-flash".to_string()),
+            explore_skip_reason: None,
         });
         assert_eq!(state.phase, PipelinePhase::ExploreRunning);
         let cfg = ExecConfig {
@@ -1911,6 +2049,7 @@ mod run_tests {
         let cmds = plan_commands(&action, &state, &cfg);
         assert_eq!(cmds.len(), 4);
         let joined = cmds[0].join(" ");
+        assert!(joined.contains("--parent-fork fk_exp1"));
         assert!(joined.contains("--tools") && joined.contains("read,grep,find,ls"));
         assert!(joined.contains("--exclude-tools") && joined.contains("edit,write"));
         assert!(joined.contains("--max-ms 300000"));

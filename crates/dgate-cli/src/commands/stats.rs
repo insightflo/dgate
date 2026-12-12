@@ -2,11 +2,16 @@
 //!
 //! PB-2.5: `readOnly: true` 연결만 사용하고 `settle_orphans`를 절대 호출하지
 //! 않는다(v1 DB 파일 불변).
-use serde_json::{json, Value};
+use std::path::PathBuf;
 
-use crate::args::{optional_flag, parse_int_flag, ParsedArgs};
+use serde_json::{json, Map, Value};
+
+use crate::args::{optional_flag, parse_int_flag, ParsedArgs, UsageError};
 use crate::util::prelude::*;
-use dgate_core::stats::{compute_cost_stats, compute_timing_stats, CostStatsOptions, TimingStatsOptions};
+use dgate_core::stats::{
+    compute_cost_stats, compute_savings_stats, compute_timing_stats, CostStatsOptions,
+    SavingsStatsOptions, TimingStatsOptions,
+};
 
 fn cost_json(c: &dgate_core::stats::CostStatsResult) -> Value {
     fn bucket(b: &dgate_core::stats::CostStatusBucket) -> Value {
@@ -36,6 +41,7 @@ fn cost_json(c: &dgate_core::stats::CostStatsResult) -> Value {
         "estimated_usd": c.estimated_usd,
         "known_usd": c.known_usd,
         "unknown_events": c.unknown_events,
+        "unpriced_token_events": c.unpriced_token_events,
         "unknown_ratio": if c.total_events > 0 { Some(c.unknown_events as f64 / c.total_events as f64) } else { None },
         "wrap_events": c.wrap_events,
         "wrap_unknown_events": c.wrap_unknown_events,
@@ -70,8 +76,29 @@ fn timing_json(t: &dgate_core::stats::TimingStatsResult) -> Value {
 pub fn cmd_stats(args: &ParsedArgs, json: bool) -> CmdResult {
     let want_cost = crate::args::bool_flag(args, "cost");
     let want_timing = crate::args::bool_flag(args, "timing");
-    let include_cost = want_cost || !want_timing;
-    let include_timing = want_timing || !want_cost;
+    let want_savings = crate::args::bool_flag(args, "savings");
+    let any_section = want_cost || want_timing || want_savings;
+    let include_cost = want_cost || !any_section;
+    let include_timing = want_timing || !any_section;
+    let include_savings = want_savings;
+
+    let sublead_wake_tokens: Option<i64> = match optional_flag(args, "sublead-wake-tokens") {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.parse::<i64>().map_err(|_| {
+                DgError::Usage(UsageError(
+                    "--sublead-wake-tokens must be a non-negative integer".to_string(),
+                ))
+            })?;
+            if parsed < 0 {
+                return Err(DgError::Usage(UsageError(
+                    "--sublead-wake-tokens must be >= 0".to_string(),
+                )));
+            }
+            Some(parsed)
+        }
+    };
+
     let days = parse_int_flag(args, "days", 14)?;
     let fork_id = optional_flag(args, "fork");
     let project_dir = optional_flag(args, "project");
@@ -97,6 +124,20 @@ pub fn cmd_stats(args: &ParsedArgs, json: bool) -> CmdResult {
                 fork_id: fork_id.clone(),
                 days: Some(days),
                 now_ms: None,
+            },
+        ))
+    } else {
+        None
+    };
+    let savings = if include_savings {
+        Some(compute_savings_stats(
+            &db,
+            &SavingsStatsOptions {
+                project_id: project_id.clone(),
+                project_dir: project_dir.as_deref().map(PathBuf::from),
+                days: Some(days),
+                now_ms: None,
+                sublead_wake_tokens,
             },
         ))
     } else {
@@ -141,19 +182,44 @@ pub fn cmd_stats(args: &ParsedArgs, json: bool) -> CmdResult {
                 )
             });
         }
+        if let Some(s) = &savings {
+            let rem = s
+                .removed_all_tokens
+                .map(|v| format!("{v}tok"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let net = s
+                .net_saved_all_tokens
+                .map(|v| format!("{v:+}tok"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let ovh = s
+                .overhead_token_ratio
+                .map(|r| format!("{:.1}%", r * 100.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            let mut line = format!(
+                "savings verdict={} introduced={}tok removed={rem} net={net} overhead={ovh}",
+                s.verdict.as_str(),
+                s.introduced.total.tokens.all_tokens,
+            );
+            if !s.warnings.is_empty() {
+                line.push_str(&format!(" warnings={}", s.warnings.len()));
+            }
+            parts.push(line);
+        }
         format!("[stats] {}", parts.join(" · "))
     };
-    emit(
-        json,
-        human,
-        &json!({
-            "cmd": "stats",
-            "project_id": project_id,
-            "days": days,
-            "fork_id": fork_id,
-            "cost": cost.as_ref().map(cost_json),
-            "timing": timing.as_ref().map(timing_json),
-        }),
-    );
+    let mut payload = Map::new();
+    payload.insert("cmd".into(), json!("stats"));
+    payload.insert("project_id".into(), json!(project_id));
+    payload.insert("days".into(), json!(days));
+    payload.insert("fork_id".into(), json!(fork_id));
+    payload.insert("cost".into(), json!(cost.as_ref().map(cost_json)));
+    payload.insert("timing".into(), json!(timing.as_ref().map(timing_json)));
+    if let Some(s) = &savings {
+        payload.insert(
+            "savings".into(),
+            serde_json::to_value(s).unwrap_or(Value::Null),
+        );
+    }
+    emit(json, human, &Value::Object(payload));
     Ok(0)
 }

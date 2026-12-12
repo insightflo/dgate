@@ -631,10 +631,390 @@ pub(crate) fn fork_context_env(
     out
 }
 
+/// Phase 1 귀속 메타데이터 — `--role`/`--label`/`--parent-fork` + 수집된 `cli`/`model`.
+#[derive(Debug, Clone, Default)]
+struct WrapAttribution {
+    role: Option<String>,
+    label: Option<String>,
+    parent_fork_id: Option<String>,
+    cli: Option<String>,
+    model: Option<String>,
+}
+
+impl WrapAttribution {
+    fn to_metadata_map(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        if let Some(r) = self.role.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("role".into(), json!(r));
+        }
+        if let Some(l) = self.label.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("label".into(), json!(l));
+        }
+        if let Some(p) = self.parent_fork_id.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("parent_fork_id".into(), json!(p));
+        }
+        if let Some(c) = self.cli.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("cli".into(), json!(c));
+        }
+        if let Some(md) = self.model.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("model".into(), json!(md));
+        }
+        m
+    }
+}
+
+fn accumulate_usage(
+    usage_acc: &mut Option<dgate_core::usage::UsageRecord>,
+    delta: Option<&dgate_core::usage::UsageRecord>,
+) {
+    let Some(u) = delta else {
+        return;
+    };
+    *usage_acc = Some(match usage_acc.take() {
+        None => u.clone(),
+        Some(mut acc) => {
+            acc.input_tokens += u.input_tokens;
+            acc.output_tokens += u.output_tokens;
+            acc.cache_read_tokens += u.cache_read_tokens;
+            acc.cache_write_tokens += u.cache_write_tokens;
+            acc.calls += u.calls;
+            if u.cli.is_some() {
+                acc.cli = u.cli;
+            }
+            if u.model.is_some() {
+                acc.model = u.model.clone();
+            }
+            acc.cost_usd = match (acc.cost_usd, u.cost_usd) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => None,
+            };
+            if acc.cost_status == "reported" && u.cost_status != "reported" {
+                acc.cost_status = u.cost_status;
+            }
+            acc
+        }
+    });
+}
+
+struct WrapAttemptOutcome {
+    run: WrapRunResult,
+    cause: FailureCause,
+    outcome: &'static str,
+    ok: bool,
+    attempt_idx: i64,
+    exec_attempt: Option<i64>,
+    /// 전체 시도 합산(JSON 요약 출력용).
+    usage_acc: Option<dgate_core::usage::UsageRecord>,
+    /// 마지막 시도의 순증분(`commit_wrap_outcome` DB 커밋 전용 — 재시도 이중 집계 방지).
+    final_usage_delta: Option<dgate_core::usage::UsageRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_wrap_retry_loop<F>(
+    db_holder: &Arc<Mutex<Option<rusqlite::Connection>>>,
+    identity: &dgate_core::db::ProjectIdentity,
+    route: engine::RouteId,
+    tool_class: &str,
+    source: engine::EventSource,
+    effective_fork: &str,
+    command: &[String],
+    require_stdout: bool,
+    require_artifact: Option<&str>,
+    require_nonempty: bool,
+    retry_max: i64,
+    retry_causes: &[FailureCause],
+    initial_exec_attempt: Option<i64>,
+    mut run_once: F,
+) -> WrapAttemptOutcome
+where
+    F: FnMut(i64, Option<i64>) -> (WrapRunResult, Option<dgate_core::usage::UsageRecord>),
+{
+    let mut usage_acc: Option<dgate_core::usage::UsageRecord> = None;
+    let mut exec_attempt = initial_exec_attempt;
+    let mut attempt_idx: i64 = 0;
+    loop {
+        let (run, usage_rec) = run_once(attempt_idx, exec_attempt);
+        accumulate_usage(&mut usage_acc, usage_rec.as_ref());
+
+        // ---------- AND 게이트 출력 계약(§2.5): clean exit에서만 계약 평가 ----------
+        let clean_exit =
+            run.exit_code == Some(0) && !run.stalled && !run.timed_out && run.spawn_error.is_none();
+        let mut contract_ok = true;
+        let mut no_result = false;
+        let mut artifact_missing = false;
+        let mut rerouted = false;
+        if require_stdout && clean_exit && run.first_non_blank_line.as_deref() == Some("rerouted") {
+            rerouted = true; // 워커의 리드 승격 신호 — 표본·실패 모두 아님
+        }
+        if require_stdout && clean_exit && !rerouted && !run.stdout_non_empty {
+            contract_ok = false;
+            no_result = true;
+        }
+        if let Some(art) = require_artifact {
+            if clean_exit && !rerouted {
+                match stat_size_or_null(art) {
+                    None => {
+                        contract_ok = false;
+                        artifact_missing = true;
+                    }
+                    Some(size) if require_nonempty && size == 0 => {
+                        contract_ok = false;
+                        artifact_missing = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ok = clean_exit && contract_ok && !rerouted;
+
+        let tail_join = run.tail_lines.join("\n");
+        let mut cause = engine::classify_failure(&ClassifyFailureInput {
+            ok: Some(ok),
+            exit_code: run.exit_code,
+            signal: run.signal.and_then(signal_name),
+            stalled: run.stalled,
+            timed_out: run.timed_out,
+            artifact_missing,
+            no_result,
+            gate_fail: false,
+            error_text: run.spawn_error.as_deref().or(Some(tail_join.as_str())),
+        });
+        // 외인성 정상 중단(SIGINT/SIGTERM, 스톨 킬 제외)은 rerouted로 분리
+        let mut outcome: &'static str = if rerouted {
+            "rerouted"
+        } else if ok {
+            "ok"
+        } else {
+            "fail"
+        };
+        if !rerouted && cause == FailureCause::Interrupted {
+            outcome = "rerouted";
+        }
+        if rerouted && cause != FailureCause::Interrupted {
+            cause = FailureCause::Interrupted;
+        }
+
+        // ---------- 재시도 판정: 대상 원인이고 남은 예산이 있으면 attempt 범프 뒤 재실행 ----------
+        let retryable = outcome == "fail"
+            && run.spawn_error.is_none()
+            && retry_causes.contains(&cause)
+            && attempt_idx < retry_max;
+        if !retryable {
+            return WrapAttemptOutcome {
+                run,
+                cause,
+                outcome,
+                ok,
+                attempt_idx,
+                exec_attempt,
+                usage_acc,
+                final_usage_delta: usage_rec,
+            };
+        }
+        // bump_fork_attempt를 먼저 수행해 폴백/닫힌 fork에서 dg_wrap_retry가 중복 기록되지 않게 보장한다.
+        let bumped = {
+            let mut guard = db_holder.lock().unwrap();
+            match guard.as_mut() {
+                Some(db) => match engine::bump_fork_attempt(db, effective_fork, false, None) {
+                    Ok(b) => {
+                        let sample = engine::record_tool_outcome(
+                            db,
+                            &RecordInput {
+                                project_id: &identity.project_id,
+                                project_label: &identity.project_label,
+                                route,
+                                tool_class,
+                                tool_name: "dg_wrap_retry",
+                                ok: false,
+                                weight: Some(1.0),
+                                source: Some(source),
+                                fork_id: Some(effective_fork),
+                                command_line: Some(&command.join(" ")),
+                                cause: Some(cause),
+                                error_snippet: Some(tail_join.as_str()),
+                                step: Some(attempt_idx + 1),
+                                input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
+                                output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
+                                cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
+                                cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
+                                cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
+                                cost_status: usage_rec.as_ref().and_then(|u| {
+                                    dgate_core::roster::CostStatus::parse(u.cost_status)
+                                }),
+                                ..Default::default()
+                            },
+                        );
+                        if let Err(e) = sample {
+                            crate::util::eprint_line(&format!(
+                                "[dg wrap] retry sample not recorded: {e}"
+                            ));
+                        }
+                        Ok(b)
+                    }
+                    Err(e) => Err(e),
+                },
+                None => Err("no db".to_string()),
+            }
+        };
+        match bumped {
+            Ok((_, gen, att)) => {
+                attempt_idx += 1;
+                exec_attempt = Some(att);
+                crate::util::eprint_line(&format!(
+                    "[dg wrap] attempt {} failed ({}) → retry {} of {} (gen={gen} attempt={att})",
+                    attempt_idx,
+                    cause.as_str(),
+                    attempt_idx,
+                    retry_max
+                ));
+            }
+            Err(e) => {
+                // 폴백 fork·DB 없음·fork 비활성 — 재시도 없이 현재 시도 순증분으로 커밋한다
+                crate::util::eprint_line(&format!("[dg wrap] retry skipped: {e}"));
+                return WrapAttemptOutcome {
+                    run,
+                    cause,
+                    outcome,
+                    ok,
+                    attempt_idx,
+                    exec_attempt,
+                    usage_acc,
+                    final_usage_delta: usage_rec,
+                };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_wrap_final(
+    db_holder: &Arc<Mutex<Option<rusqlite::Connection>>>,
+    is_fallback_fork: bool,
+    effective_fork: &str,
+    identity: &dgate_core::db::ProjectIdentity,
+    route: engine::RouteId,
+    tool_class: &str,
+    source: engine::EventSource,
+    command: &[String],
+    expected_gen: Option<i64>,
+    expected_attempt: Option<i64>,
+    attempt_outcome: &WrapAttemptOutcome,
+    commit_metadata: Option<&Map<String, Value>>,
+) -> (bool, bool, bool, Option<String>) {
+    let mut committed = false;
+    let mut recorded = false;
+    let mut closed = false;
+    let mut reject_reason: Option<String> = None;
+    let tail_join = attempt_outcome.run.tail_lines.join("\n");
+    // DB 행에는 마지막 시도의 순증분만 저장(이전 시도는 dg_wrap_retry에 이미 기록됨)
+    let delta = attempt_outcome.final_usage_delta.as_ref();
+
+    let mut guard = db_holder.lock().unwrap();
+    if let Some(db) = guard.as_mut() {
+        let commit_res = (|| -> Result<dgate_core::engine::CommitWrapResult, String> {
+            if !is_fallback_fork {
+                engine::commit_wrap_outcome(
+                    db,
+                    &CommitWrapInput {
+                        fork_id: effective_fork,
+                        tool_name: Some("dg_wrap"),
+                        ok: attempt_outcome.ok,
+                        outcome: attempt_outcome.outcome,
+                        cause: attempt_outcome.cause,
+                        exit_code: attempt_outcome.run.exit_code,
+                        signal: attempt_outcome.run.signal.and_then(signal_name),
+                        error_snippet: attempt_outcome
+                            .run
+                            .spawn_error
+                            .as_deref()
+                            .or(Some(tail_join.as_str())),
+                        command_line: Some(&command.join(" ")),
+                        source: Some(source),
+                        expected_gen,
+                        expected_attempt: if attempt_outcome.attempt_idx > 0 {
+                            attempt_outcome.exec_attempt
+                        } else {
+                            expected_attempt
+                        },
+                        input_tokens: delta.map(|u| u.input_tokens),
+                        output_tokens: delta.map(|u| u.output_tokens),
+                        cache_read_tokens: delta.map(|u| u.cache_read_tokens),
+                        cache_write_tokens: delta.map(|u| u.cache_write_tokens),
+                        cost_usd: delta.and_then(|u| u.cost_usd),
+                        cost_status: delta
+                            .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
+                        metadata: commit_metadata,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                // fork 미발행 폴백 — 표본만 기록(구 동작 호환)
+                let res = engine::record_tool_outcome(
+                    db,
+                    &RecordInput {
+                        project_id: &identity.project_id,
+                        project_label: &identity.project_label,
+                        route,
+                        tool_class,
+                        tool_name: "dg_wrap",
+                        ok: attempt_outcome.ok,
+                        weight: Some(1.0),
+                        conversation_id: None,
+                        source: Some(source),
+                        fork_id: Some(effective_fork),
+                        command_line: Some(&command.join(" ")),
+                        cause: Some(attempt_outcome.cause),
+                        input_tokens: delta.map(|u| u.input_tokens),
+                        output_tokens: delta.map(|u| u.output_tokens),
+                        cache_read_tokens: delta.map(|u| u.cache_read_tokens),
+                        cache_write_tokens: delta.map(|u| u.cache_write_tokens),
+                        cost_usd: delta.and_then(|u| u.cost_usd),
+                        cost_status: delta
+                            .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
+                        ..Default::default()
+                    },
+                )
+                .map(|r| dgate_core::engine::CommitWrapResult {
+                    committed: false,
+                    closed: false,
+                    recorded: r.recorded,
+                    outcome: attempt_outcome.outcome.to_string(),
+                    reason: None,
+                    p_after: r.p_after,
+                })?;
+                Ok(res)
+            }
+        })();
+        match commit_res {
+            Ok(res) => {
+                committed = res.committed;
+                recorded = res.recorded;
+                closed = res.closed;
+                if let Some(r) = res.reason {
+                    reject_reason = Some(r.to_string());
+                }
+            }
+            Err(e) => {
+                crate::util::eprint_line(&format!("[dg wrap] record fallback: {e}"));
+            }
+        }
+    }
+    (committed, recorded, closed, reject_reason)
+}
+
 pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
     let route = parse_route(&require_flag(args, "route")?, "route")?;
     let tool_class = require_flag(args, "tool-class")?;
     let fork_opt = optional_flag(args, "fork");
+    let role_opt = optional_flag(args, "role")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let label_opt = optional_flag(args, "label")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let parent_fork_opt = optional_flag(args, "parent-fork")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let source = parse_source(&optional_flag(args, "source").unwrap_or_else(|| "wrap".into()))?;
     let identity = resolve_identity(optional_flag(args, "project").as_deref())?;
     let command = args.rest.clone();
@@ -671,6 +1051,19 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
         .collect();
     // 토큰 사용량 수집 원천 — auto는 자식 argv[0]에서 판별(pi·devin·agy), `bash -c`는 명시 필요
     let usage_source = parse_usage_source(args)?;
+    let detected_cli = match usage_source {
+        Some(Some(c)) => Some(c.as_str().to_string()),
+        Some(None) => None,
+        None => UsageCli::detect_command(&command).map(|c| c.as_str().to_string()),
+    };
+    let mut attribution = WrapAttribution {
+        role: role_opt,
+        label: label_opt,
+        parent_fork_id: parent_fork_opt,
+        cli: detected_cli,
+        model: None,
+    };
+    let initial_meta = attribution.to_metadata_map();
 
     // ---------- fork 확보(DB 오류 → 폴백 fork) ----------
     let mut fork_id: Option<String> = None;
@@ -725,7 +1118,7 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
                                 conversation_id: None,
                                 ttl_ms: Some(engine::TTL_EXPLORE_MS),
                                 title: Some(&title),
-                                metadata: None,
+                                metadata: (!initial_meta.is_empty()).then_some(&initial_meta),
                                 now_ms: None,
                             },
                         )
@@ -805,293 +1198,103 @@ pub fn cmd_wrap(args: &ParsedArgs, json: bool) -> CmdResult {
         None
     };
 
-    // ---------- 시도 루프: 실패 원인이 재시도 대상이면 `dg attempt` 범프 뒤 1회 재실행 ----------
+    // ---------- 시도 루프: 실패 원인이 재시도 대상이면 `dg attempt` 범프 뒤 재실행 ----------
     let retry_max = parse_retry_flag(args)?;
     let retry_causes = parse_retry_causes(args)?;
-    // 시도별 사용량은 합산해 마지막 커밋 한 건에 싣는다(fork 1건 = 비용 1건)
-    let mut usage_acc: Option<dgate_core::usage::UsageRecord> = None;
-    let mut exec_attempt = fork_exec_attempt;
-    let mut attempt_idx: i64 = 0;
-    let (run, cause, outcome, ok) = loop {
-        let started_epoch_ms = now_ms();
-        let run = run_wrapped_child(
-            &command,
-            child_env.clone(),
-            stall_ms,
-            stall_action,
-            max_ms,
-            heartbeat_ms,
-            kill_grace_ms,
-            Some(Arc::clone(&db_holder)),
-            Some(effective_fork.clone()),
-            started_epoch_ms,
-            exec_attempt,
-        )
-        .unwrap_or_else(|err| {
-            // 스폰 실패 — run 결과와 동일 형태로 정리(원인은 stderr에 노출)
-            crate::util::eprint_line(&format!("[dg wrap] spawn failed: {err}"));
-            WrapRunResult {
-                exit_code: None,
-                signal: None,
-                spawn_error: Some(err.to_string()),
-                duration_ms: 0,
-                stalled: false,
-                timed_out: false,
-                stdout_non_empty: false,
-                first_non_blank_line: None,
-                tail_lines: Vec::new(),
-            }
-        });
-
-        // ---------- 토큰 사용량 수집(자식 종료 뒤, 원천별 읽기 전용 조회) ----------
-        let usage_rec: Option<dgate_core::usage::UsageRecord> = if run.spawn_error.is_some() {
-            None
-        } else {
-            match usage_source {
-                Some(explicit) => explicit,
-                None => UsageCli::detect_command(&command),
-            }
-            .and_then(|cli| collect_usage_after_exit(cli, started_epoch_ms, now_ms()))
-        };
-        if let Some(u) = usage_rec.as_ref() {
-            usage_acc = Some(match usage_acc.take() {
-                None => u.clone(),
-                Some(mut acc) => {
-                    acc.input_tokens += u.input_tokens;
-                    acc.output_tokens += u.output_tokens;
-                    acc.cache_read_tokens += u.cache_read_tokens;
-                    acc.cache_write_tokens += u.cache_write_tokens;
-                    acc.calls += u.calls;
-                    if u.model.is_some() {
-                        acc.model = u.model.clone();
-                    }
-                    acc.cost_usd = match (acc.cost_usd, u.cost_usd) {
-                        (Some(a), Some(b)) => Some(a + b),
-                        _ => None,
-                    };
-                    acc
+    let attempt_outcome = execute_wrap_retry_loop(
+        &db_holder,
+        &identity,
+        route,
+        &tool_class,
+        source,
+        &effective_fork,
+        &command,
+        require_stdout,
+        require_artifact.as_deref(),
+        require_nonempty,
+        retry_max,
+        &retry_causes,
+        fork_exec_attempt,
+        |_attempt_idx, exec_attempt| {
+            let started_epoch_ms = now_ms();
+            let run = run_wrapped_child(
+                &command,
+                child_env.clone(),
+                stall_ms,
+                stall_action,
+                max_ms,
+                heartbeat_ms,
+                kill_grace_ms,
+                Some(Arc::clone(&db_holder)),
+                Some(effective_fork.clone()),
+                started_epoch_ms,
+                exec_attempt,
+            )
+            .unwrap_or_else(|err| {
+                // 스폰 실패 — run 결과와 동일 형태로 정리(원인은 stderr에 노출)
+                crate::util::eprint_line(&format!("[dg wrap] spawn failed: {err}"));
+                WrapRunResult {
+                    exit_code: None,
+                    signal: None,
+                    spawn_error: Some(err.to_string()),
+                    duration_ms: 0,
+                    stalled: false,
+                    timed_out: false,
+                    stdout_non_empty: false,
+                    first_non_blank_line: None,
+                    tail_lines: Vec::new(),
                 }
             });
-        }
 
-        // ---------- AND 게이트 출력 계약(§2.5): clean exit에서만 계약 평가 ----------
-        let clean_exit =
-            run.exit_code == Some(0) && !run.stalled && !run.timed_out && run.spawn_error.is_none();
-        let mut contract_ok = true;
-        let mut no_result = false;
-        let mut artifact_missing = false;
-        let mut rerouted = false;
-        if require_stdout && clean_exit && run.first_non_blank_line.as_deref() == Some("rerouted") {
-            rerouted = true; // 워커의 리드 승격 신호 — 표본·실패 모두 아님
-        }
-        if require_stdout && clean_exit && !rerouted && !run.stdout_non_empty {
-            contract_ok = false;
-            no_result = true;
-        }
-        if let Some(art) = &require_artifact {
-            if clean_exit && !rerouted {
-                match stat_size_or_null(art) {
-                    None => {
-                        contract_ok = false;
-                        artifact_missing = true;
-                    }
-                    Some(size) if require_nonempty && size == 0 => {
-                        contract_ok = false;
-                        artifact_missing = true;
-                    }
-                    _ => {}
+            // ---------- 토큰 사용량 수집(자식 종료 뒤, 원천별 읽기 전용 조회) ----------
+            let usage_rec: Option<dgate_core::usage::UsageRecord> = if run.spawn_error.is_some() {
+                None
+            } else {
+                match usage_source {
+                    Some(explicit) => explicit,
+                    None => UsageCli::detect_command(&command),
                 }
-            }
-        }
-        let ok = clean_exit && contract_ok && !rerouted;
+                .and_then(|cli| collect_usage_after_exit(cli, started_epoch_ms, now_ms()))
+            };
+            (run, usage_rec)
+        },
+    );
 
-        let tail_join = run.tail_lines.join("\n");
-        let mut cause = engine::classify_failure(&ClassifyFailureInput {
-            ok: Some(ok),
-            exit_code: run.exit_code,
-            signal: run.signal.and_then(signal_name),
-            stalled: run.stalled,
-            timed_out: run.timed_out,
-            artifact_missing,
-            no_result,
-            gate_fail: false,
-            error_text: run.spawn_error.as_deref().or(Some(tail_join.as_str())),
-        });
-        // 외인성 정상 중단(SIGINT/SIGTERM, 스톨 킬 제외)은 rerouted로 분리
-        let mut outcome: &'static str = if rerouted { "rerouted" } else if ok { "ok" } else { "fail" };
-        if !rerouted && cause == FailureCause::Interrupted {
-            outcome = "rerouted";
+    if let Some(u) = attempt_outcome.usage_acc.as_ref() {
+        if let Some(cli) = u.cli.filter(|s| !s.is_empty()) {
+            attribution.cli = Some(cli.to_string());
         }
-        if rerouted && cause != FailureCause::Interrupted {
-            cause = FailureCause::Interrupted;
+        if let Some(model) = u.model.as_deref().filter(|s| !s.is_empty()) {
+            attribution.model = Some(model.to_string());
         }
+    }
+    let commit_meta = attribution.to_metadata_map();
+    let (committed, recorded, closed, reject_reason) = commit_wrap_final(
+        &db_holder,
+        is_fallback_fork,
+        &effective_fork,
+        &identity,
+        route,
+        &tool_class,
+        source,
+        &command,
+        expected_gen,
+        expected_attempt,
+        &attempt_outcome,
+        (!commit_meta.is_empty()).then_some(&commit_meta),
+    );
 
-        // ---------- 재시도 판정: 대상 원인이고 남은 예산이 있으면 attempt 범프 뒤 재실행 ----------
-        let retryable = outcome == "fail"
-            && run.spawn_error.is_none()
-            && retry_causes.contains(&cause)
-            && attempt_idx < retry_max;
-        if !retryable {
-            break (run, cause, outcome, ok);
-        }
-        let bumped = {
-            let mut guard = db_holder.lock().unwrap();
-            match guard.as_mut() {
-                Some(db) => {
-                    let sample = engine::record_tool_outcome(
-                        db,
-                        &RecordInput {
-                            project_id: &identity.project_id,
-                            project_label: &identity.project_label,
-                            route,
-                            tool_class: &tool_class,
-                            tool_name: "dg_wrap_retry",
-                            ok: false,
-                            weight: Some(1.0),
-                            source: Some(source),
-                            fork_id: Some(&effective_fork),
-                            command_line: Some(&command.join(" ")),
-                            cause: Some(cause),
-                            error_snippet: Some(tail_join.as_str()),
-                            step: Some(attempt_idx + 1),
-                            input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
-                            output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
-                            cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
-                            cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
-                            cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
-                            cost_status: usage_rec
-                                .as_ref()
-                                .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
-                            ..Default::default()
-                        },
-                    );
-                    if let Err(e) = sample {
-                        crate::util::eprint_line(&format!("[dg wrap] retry sample not recorded: {e}"));
-                    }
-                    engine::bump_fork_attempt(db, &effective_fork, false, None)
-                }
-                None => Err("no db".to_string()),
-            }
-        };
-        match bumped {
-            Ok((_, gen, att)) => {
-                attempt_idx += 1;
-                exec_attempt = Some(att);
-                crate::util::eprint_line(&format!(
-                    "[dg wrap] attempt {} failed ({}) → retry {} of {} (gen={gen} attempt={att})",
-                    attempt_idx,
-                    cause.as_str(),
-                    attempt_idx,
-                    retry_max
-                ));
-            }
-            Err(e) => {
-                // 폴백 fork·DB 없음·fork 비활성 — 재시도 없이 현재 결과로 커밋한다
-                crate::util::eprint_line(&format!("[dg wrap] retry skipped: {e}"));
-                break (run, cause, outcome, ok);
-            }
-        }
-    };
-    let usage_rec = usage_acc;
+    // JSON 요약 출력은 전체 시도 합산(usage_acc) 기준
+    let usage_rec = attempt_outcome.usage_acc;
+    let run = attempt_outcome.run;
+    let cause = attempt_outcome.cause;
+    let outcome = attempt_outcome.outcome;
+    let ok = attempt_outcome.ok;
+    let attempt_idx = attempt_outcome.attempt_idx;
     let pricing_path: Option<String> = usage_rec
         .as_ref()
         .and_then(|u| u.pricing_file.as_ref())
         .map(|p| p.display().to_string());
-    let tail_join = run.tail_lines.join("\n");
-
-    // ---------- 단일 Tx 커밋(commit_wrap_outcome) ----------
-    let mut committed = false;
-    let mut recorded = false;
-    let mut closed = false;
-    let mut reject_reason: Option<String> = None;
-    {
-        let mut guard = db_holder.lock().unwrap();
-        if let Some(db) = guard.as_mut() {
-            let commit_res = (|| -> Result<dgate_core::engine::CommitWrapResult, String> {
-                if !is_fallback_fork {
-                    engine::commit_wrap_outcome(
-                        db,
-                        &CommitWrapInput {
-                            fork_id: &effective_fork,
-                            tool_name: Some("dg_wrap"),
-                            ok,
-                            outcome,
-                            cause,
-                            exit_code: run.exit_code,
-                            signal: run.signal.and_then(signal_name),
-                            error_snippet: run
-                                .spawn_error
-                                .as_deref()
-                                .or(Some(tail_join.as_str())),
-                            command_line: Some(&command.join(" ")),
-                            source: Some(source),
-                            expected_gen,
-                            expected_attempt: if attempt_idx > 0 { exec_attempt } else { expected_attempt },
-                            input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
-                            output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
-                            cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
-                            cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
-                            cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
-                            cost_status: usage_rec
-                                .as_ref()
-                                .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
-                            ..Default::default()
-                        },
-                    )
-                } else {
-                    // fork 미발행 폴백 — 표본만 기록(구 동작 호환)
-                    let res = engine::record_tool_outcome(
-                        db,
-                        &RecordInput {
-                            project_id: &identity.project_id,
-                            project_label: &identity.project_label,
-                            route,
-                            tool_class: &tool_class,
-                            tool_name: "dg_wrap",
-                            ok,
-                            weight: Some(1.0),
-                            conversation_id: None,
-                            source: Some(source),
-                            fork_id: Some(&effective_fork),
-                            command_line: Some(&command.join(" ")),
-                            cause: Some(cause),
-                            input_tokens: usage_rec.as_ref().map(|u| u.input_tokens),
-                            output_tokens: usage_rec.as_ref().map(|u| u.output_tokens),
-                            cache_read_tokens: usage_rec.as_ref().map(|u| u.cache_read_tokens),
-                            cache_write_tokens: usage_rec.as_ref().map(|u| u.cache_write_tokens),
-                            cost_usd: usage_rec.as_ref().and_then(|u| u.cost_usd),
-                            cost_status: usage_rec
-                                .as_ref()
-                                .and_then(|u| dgate_core::roster::CostStatus::parse(u.cost_status)),
-                            ..Default::default()
-                        },
-                    )
-                    .map(|r| dgate_core::engine::CommitWrapResult {
-                        committed: false,
-                        closed: false,
-                        recorded: r.recorded,
-                        outcome: outcome.to_string(),
-                        reason: None,
-                        p_after: r.p_after,
-                    })?;
-                    Ok(res)
-                }
-            })();
-            match commit_res {
-                Ok(res) => {
-                    committed = res.committed;
-                    recorded = res.recorded;
-                    closed = res.closed;
-                    if let Some(r) = res.reason {
-                        reject_reason = Some(r.to_string());
-                    }
-                }
-                Err(e) => {
-                    crate::util::eprint_line(&format!("[dg wrap] record fallback: {e}"));
-                }
-            }
-        }
-    }
 
     let exit_code: i64 = match run.exit_code {
         Some(c) => c,
@@ -1200,5 +1403,203 @@ mod tests {
     fn resolve_command0_preserves_explicit_paths_and_unknown_bins() {
         assert_eq!(resolve_command0("/usr/local/bin/pi"), "/usr/local/bin/pi");
         assert_eq!(resolve_command0("echo"), "echo");
+    }
+
+    #[test]
+    fn retry_records_delta_only_no_double_counting_and_merges_attribution_metadata() {
+        let dir = std::env::temp_dir().join(format!("dg-wrap-retry-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("decision.db");
+        let conn = dgate_core::db::open_db(
+            Some(db_path.to_str().unwrap()),
+            dgate_core::db::OpenDbOptions::default(),
+        )
+        .unwrap();
+        let mut init_meta = Map::new();
+        init_meta.insert("dispatch".into(), json!(true));
+        init_meta.insert("task_kind".into(), json!("single_edit"));
+        let fork_id = engine::issue_fork(
+            &conn,
+            &IssueForkInput {
+                project_id: "p_retry",
+                project_label: "p_retry",
+                route: engine::RouteId::FileSelect,
+                tool_class: "file_edit",
+                decision: "split",
+                p_at_gate: 0.6,
+                basis_at_gate: engine::DecisionBasis::Prior,
+                forced_split: false,
+                conversation_id: None,
+                ttl_ms: Some(engine::TTL_EXPLORE_MS),
+                title: Some("retry delta test"),
+                metadata: Some(&init_meta),
+                now_ms: None,
+            },
+        )
+        .unwrap();
+        let db_holder = Arc::new(Mutex::new(Some(conn)));
+        let identity = dgate_core::db::ProjectIdentity {
+            project_id: "p_retry".to_string(),
+            project_label: "p_retry".to_string(),
+        };
+        let cmd = vec!["pi".to_string(), "-p".to_string(), "hi".to_string()];
+
+        // Attempt 0: transient_network 실패 (1000 in / 200 out, $0.10)
+        // Attempt 1: 성공 (400 in / 80 out, $0.04)
+        let outcome = execute_wrap_retry_loop(
+            &db_holder,
+            &identity,
+            engine::RouteId::FileSelect,
+            "file_edit",
+            engine::EventSource::Wrap,
+            &fork_id,
+            &cmd,
+            false,
+            None,
+            false,
+            1,
+            &[FailureCause::TransientNetwork],
+            Some(1),
+            |attempt_idx, _exec_att| {
+                if attempt_idx == 0 {
+                    (
+                        WrapRunResult {
+                            exit_code: Some(1),
+                            signal: None,
+                            spawn_error: None,
+                            duration_ms: 10,
+                            stalled: false,
+                            timed_out: false,
+                            stdout_non_empty: false,
+                            first_non_blank_line: None,
+                            tail_lines: vec!["503 network error".to_string()],
+                        },
+                        Some(usage::UsageRecord {
+                            input_tokens: 1_000,
+                            output_tokens: 200,
+                            cache_read_tokens: 50,
+                            cache_write_tokens: 10,
+                            cost_usd: Some(0.10),
+                            cost_status: "reported",
+                            cli: Some("pi"),
+                            model: Some("glm-5.3".to_string()),
+                            calls: 1,
+                            pricing_file: None,
+                        }),
+                    )
+                } else {
+                    (
+                        WrapRunResult {
+                            exit_code: Some(0),
+                            signal: None,
+                            spawn_error: None,
+                            duration_ms: 12,
+                            stalled: false,
+                            timed_out: false,
+                            stdout_non_empty: true,
+                            first_non_blank_line: Some("ok".to_string()),
+                            tail_lines: vec!["ok".to_string()],
+                        },
+                        Some(usage::UsageRecord {
+                            input_tokens: 400,
+                            output_tokens: 80,
+                            cache_read_tokens: 20,
+                            cache_write_tokens: 5,
+                            cost_usd: Some(0.04),
+                            cost_status: "reported",
+                            cli: Some("pi"),
+                            model: Some("glm-5.3".to_string()),
+                            calls: 1,
+                            pricing_file: None,
+                        }),
+                    )
+                }
+            },
+        );
+        assert!(outcome.ok);
+        assert_eq!(outcome.attempt_idx, 1);
+        // 요약용 누적 usage_acc = attempt0 + attempt1
+        let acc = outcome.usage_acc.as_ref().unwrap();
+        assert_eq!(acc.input_tokens, 1_400);
+        assert_eq!(acc.output_tokens, 280);
+        // 최종 커밋용 순증분 = attempt1만
+        let delta = outcome.final_usage_delta.as_ref().unwrap();
+        assert_eq!(delta.input_tokens, 400);
+        assert_eq!(delta.output_tokens, 80);
+
+        let attr = WrapAttribution {
+            role: Some("coder".to_string()),
+            label: Some("coder-fk_root-a1".to_string()),
+            parent_fork_id: Some("fk_root".to_string()),
+            cli: acc.cli.map(str::to_string),
+            model: acc.model.clone(),
+        };
+        let meta_map = attr.to_metadata_map();
+        let (committed, recorded, closed, reject_reason) = commit_wrap_final(
+            &db_holder,
+            false,
+            &fork_id,
+            &identity,
+            engine::RouteId::FileSelect,
+            "file_edit",
+            engine::EventSource::Wrap,
+            &cmd,
+            None,
+            None,
+            &outcome,
+            Some(&meta_map),
+        );
+        assert!(committed && recorded && closed && reject_reason.is_none());
+
+        let guard = db_holder.lock().unwrap();
+        let db = guard.as_ref().unwrap();
+        // 개별 행 검증: dg_wrap_retry = attempt0(1000), dg_wrap = attempt1(400)
+        let retry_in: i64 = db
+            .query_row(
+                "SELECT input_tokens FROM decision_events WHERE fork_id = ?1 AND tool_name = 'dg_wrap_retry'",
+                [&fork_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let final_in: i64 = db
+            .query_row(
+                "SELECT input_tokens FROM decision_events WHERE fork_id = ?1 AND tool_name = 'dg_wrap'",
+                [&fork_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retry_in, 1_000);
+        assert_eq!(final_in, 400);
+        // 전체 SUM이 정확히 attempt0 + attempt1(1400) — 이중 집계(2400) 차단 검증!
+        let (sum_in, sum_out, sum_usd): (i64, i64, f64) = db
+            .query_row(
+                "SELECT SUM(input_tokens), SUM(output_tokens), SUM(cost_usd) FROM decision_events WHERE fork_id = ?1",
+                [&fork_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(sum_in, 1_400);
+        assert_eq!(sum_out, 280);
+        assert!((sum_usd - 0.14).abs() < 1e-9);
+
+        // Phase 1 메타데이터 병합: 기존 dispatch/task_kind 보존 + role/label/parent_fork_id/cli/model 추가
+        let raw_meta: String = db
+            .query_row(
+                "SELECT metadata_json FROM forks WHERE fork_id = ?1",
+                [&fork_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta_val: Value = serde_json::from_str(&raw_meta).unwrap();
+        assert_eq!(meta_val["dispatch"], json!(true));
+        assert_eq!(meta_val["task_kind"], json!("single_edit"));
+        assert_eq!(meta_val["role"], json!("coder"));
+        assert_eq!(meta_val["label"], json!("coder-fk_root-a1"));
+        assert_eq!(meta_val["parent_fork_id"], json!("fk_root"));
+        assert_eq!(meta_val["cli"], json!("pi"));
+        assert_eq!(meta_val["model"], json!("glm-5.3"));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

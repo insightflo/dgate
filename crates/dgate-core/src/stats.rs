@@ -184,10 +184,12 @@ pub struct CostStatsResult {
     /// reported + estimated — 실제 알려진 금액만의 합
     pub known_usd: f64,
     pub unknown_events: i64,
+    /// 토큰(>0)은 수집됐지만 단가 부재로 `cost_usd IS NULL`인 행 수 — C-1 정직성 가드 대상.
+    pub unpriced_token_events: i64,
     /// 워커 실행(`source='wrap'`) 단위 집계 — per-tool `hook` 이벤트를 분리해 실제 비용 수집률을 판정
     pub wrap_events: i64,
     pub wrap_unknown_events: i64,
-    /// 불변식 C-1: unknown_events > 0이면 반드시 None ($0 위장 합산 금지)
+    /// 불변식 C-1: unknown_events > 0 또는 unpriced_token_events > 0이면 반드시 None ($0 위장 합산 금지)
     pub total_usd_display: Option<f64>,
     pub tokens: CostTokensSummary,
 }
@@ -203,6 +205,7 @@ impl Default for CostStatsResult {
             estimated_usd: 0.0,
             known_usd: 0.0,
             unknown_events: 0,
+            unpriced_token_events: 0,
             wrap_events: 0,
             wrap_unknown_events: 0,
             total_usd_display: None,
@@ -270,12 +273,16 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
                 COALESCE(SUM(output_tokens), 0)      AS to_,
                 COALESCE(SUM(cache_read_tokens), 0)  AS tcr,
                 COALESCE(SUM(cache_write_tokens), 0) AS tcw,
-                COALESCE(SUM(cost_usd), 0)           AS usd
+                COALESCE(SUM(cost_usd), 0)           AS usd,
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL
+                                   AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                                        + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0
+                                  THEN 1 ELSE 0 END), 0) AS unpriced
            FROM decision_events{}
           GROUP BY cost_status, source",
         where_sql
     );
-    let rows: Vec<(String, String, i64, i64, i64, i64, i64, f64)> = match db.prepare(sql.as_str()) {
+    let rows: Vec<(String, String, i64, i64, i64, i64, i64, f64, i64)> = match db.prepare(sql.as_str()) {
         Ok(mut stmt) => stmt
             .query_map(rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())), |r| {
                 Ok((
@@ -287,6 +294,7 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, f64>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })
             .map(|rows| rows.flatten().collect())
@@ -295,7 +303,7 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
     };
 
     let mut total = 0;
-    for (st, src, n, ti, to_, tcr, tcw, usd) in rows {
+    for (st, src, n, ti, to_, tcr, tcw, usd, unpriced) in rows {
         let bucket = match st.as_str() {
             "reported" => &mut base.per_status.reported,
             "estimated" => &mut base.per_status.estimated,
@@ -308,6 +316,7 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
         bucket.cache_write_tokens += tcw;
         bucket.usd += usd;
         total += n;
+        base.unpriced_token_events += unpriced;
         if src == "wrap" {
             base.wrap_events += n;
             if st != "reported" && st != "estimated" {
@@ -342,8 +351,12 @@ pub fn compute_cost_stats(db: &Connection, opts: &CostStatsOptions) -> CostStats
             + base.per_status.estimated.cache_write_tokens
             + base.per_status.unknown.cache_write_tokens,
     };
-    // 불변식 C-1: unknown이 1건이라도 있으면 총액 표시 자체를 거부한다
-    base.total_usd_display = if base.unknown_events > 0 { None } else { Some(base.known_usd) };
+    // 불변식 C-1: unknown 또는 토큰이 있는데 미가격(cost_usd IS NULL)인 행이 1건이라도 있으면 총액 표시 거부
+    base.total_usd_display = if base.unknown_events > 0 || base.unpriced_token_events > 0 {
+        None
+    } else {
+        Some(base.known_usd)
+    };
     base
 }
 
@@ -663,6 +676,1362 @@ pub fn fetch_fork_outcome_counts(conn: &Connection, project_id: Option<&str>) ->
     res.unwrap_or_default()
 }
 
+// ---------- Phase 1: Substitution Paradox 순절감 토큰 회계 (`dg stats --savings`) ----------
+
+/// 기준선(baseline) 코호트 최소 실측 표본 수 — 미만이면 추정치 꾸며내지 않고 `InsufficientData`.
+pub const MIN_BASELINE_SAMPLES: usize = 5;
+/// `source='wrap'` 이벤트 중 토큰 미수집(`unknown`) 허용 상한 비율(10%).
+pub const MAX_WRAP_UNKNOWN_RATIO: f64 = 0.10;
+/// `source='wrap'` 이벤트 중 `role` 귀속률 하한(80%).
+pub const MIN_ROLE_ATTRIBUTION_RATIO: f64 = 0.80;
+/// 손익분기(`BreakEven`) 허용 상대 오차 대역(±5%).
+pub const BREAKEVEN_BAND: f64 = 0.05;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavingsStatsOptions {
+    pub project_id: Option<String>,
+    /// 선택적 프로젝트 디렉터리 — 제공 시 `<project_dir>/.herdr/pipelines/*.json`을 읽기전용 스캔한다.
+    pub project_dir: Option<std::path::PathBuf>,
+    pub days: Option<i64>,
+    pub now_ms: Option<i64>,
+    /// `--sublead-wake-tokens <N>` 명시 오버라이드(실측 `role='sublead'` 표본 < 5일 때만 사용).
+    pub sublead_wake_tokens: Option<i64>,
+}
+
+/// 완전 토큰 회계(HarnessMinusMinus §4.4 — 캐시 토큰도 제외하지 않고 all/uncached 동시 보고).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TokenBreakdown {
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    /// `input + output + cache_read + cache_write`
+    pub all_tokens: i64,
+    /// `input + output`
+    pub uncached_tokens: i64,
+}
+
+impl TokenBreakdown {
+    fn add(&mut self, input: i64, output: i64, cache_read: i64, cache_write: i64) {
+        let i = input.max(0);
+        let o = output.max(0);
+        let cr = cache_read.max(0);
+        let cw = cache_write.max(0);
+        self.input += i;
+        self.output += o;
+        self.cache_read += cr;
+        self.cache_write += cw;
+        self.all_tokens += i + o + cr + cw;
+        self.uncached_tokens += i + o;
+    }
+
+    fn add_other(&mut self, other: &TokenBreakdown) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.all_tokens += other.all_tokens;
+        self.uncached_tokens += other.uncached_tokens;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CostBucket {
+    pub events: i64,
+    pub tokens: TokenBreakdown,
+    pub known_usd: f64,
+    /// 불변식 C-1: `unpriced_or_unknown_events == 0`일 때만 `Some(known_usd)`.
+    pub usd: Option<f64>,
+    pub unpriced_or_unknown_events: i64,
+}
+
+impl CostBucket {
+    fn add_event(
+        &mut self,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        cost_usd: Option<f64>,
+        unpriced_or_unknown: bool,
+    ) {
+        self.events += 1;
+        self.tokens.add(input, output, cache_read, cache_write);
+        if let Some(u) = cost_usd {
+            if u.is_finite() && u >= 0.0 {
+                self.known_usd += u;
+            }
+        }
+        if unpriced_or_unknown {
+            self.unpriced_or_unknown_events += 1;
+        }
+        self.refresh_usd();
+    }
+
+    fn merge(&mut self, other: &CostBucket) {
+        self.events += other.events;
+        self.tokens.add_other(&other.tokens);
+        self.known_usd += other.known_usd;
+        self.unpriced_or_unknown_events += other.unpriced_or_unknown_events;
+        self.refresh_usd();
+    }
+
+    fn refresh_usd(&mut self) {
+        self.usd = if self.unpriced_or_unknown_events > 0 {
+            None
+        } else {
+            Some((self.known_usd * 1e8).round() / 1e8)
+        };
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionApiCostSummary {
+    pub total_calls: i64,
+    pub shadow_calls: i64,
+    pub on_calls: i64,
+    pub shadow_tokens: TokenBreakdown,
+    pub on_tokens: TokenBreakdown,
+    pub total_tokens: TokenBreakdown,
+    pub shadow_usd: f64,
+    pub on_usd: f64,
+    pub total_usd: f64,
+}
+
+/// `C_introduced` — 하네스가 추가한 직접 비용(100% 실측, 상호배타 6버킷).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct IntroducedBreakdown {
+    pub decision_api: DecisionApiCostSummary,
+    pub explore_workers: CostBucket,
+    pub verification_gates: CostBucket,
+    pub rework_and_retry: CostBucket,
+    pub failed_or_rerouted_waste: CostBucket,
+    pub unattributed_wrap: CostBucket,
+    /// 위 6개 버킷의 상호배타 합계.
+    pub total: CostBucket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineBasis {
+    MeasuredLocal,
+    MeasuredGlobal,
+    UserOverride,
+    InsufficientData,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BaselineEstimate {
+    pub basis: BaselineBasis,
+    pub sample_count: usize,
+    pub median_all_tokens: Option<f64>,
+    pub iqr_all_tokens: Option<f64>,
+    pub median_uncached_tokens: Option<f64>,
+    pub median_usd: Option<f64>,
+    pub cohort_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RemovedLeverResult {
+    pub lever: String,
+    /// 사실치 이벤트 건수(기준선 부족 시에도 항상 노출).
+    pub event_count: i64,
+    pub baseline: BaselineEstimate,
+    pub estimated_all_tokens: Option<i64>,
+    pub estimated_uncached_tokens: Option<i64>,
+    pub estimated_usd: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParadoxVerdict {
+    NetPositive,
+    BreakEven,
+    NetNegative,
+    InsufficientData,
+}
+
+impl ParadoxVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ParadoxVerdict::NetPositive => "net_positive",
+            ParadoxVerdict::BreakEven => "break_even",
+            ParadoxVerdict::NetNegative => "net_negative",
+            ParadoxVerdict::InsufficientData => "insufficient_data",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavingsStatsResult {
+    pub schema_v1: bool,
+    pub introduced: IntroducedBreakdown,
+    pub productive_coder: CostBucket,
+    /// 사실적 오버헤드 비율 `C_introduced / (productive_coder + C_introduced)` (all_tokens 기준).
+    /// 코호트 부족(`InsufficientData`) 시에도 분모 > 0이면 항상 계산한다.
+    pub overhead_token_ratio: Option<f64>,
+    pub levers: Vec<RemovedLeverResult>,
+    pub removed_all_tokens: Option<i64>,
+    pub removed_uncached_tokens: Option<i64>,
+    pub removed_usd: Option<f64>,
+    pub net_saved_all_tokens: Option<i64>,
+    pub net_saved_uncached_tokens: Option<i64>,
+    pub net_saved_usd: Option<f64>,
+    pub verdict: ParadoxVerdict,
+    pub wrap_events: i64,
+    pub wrap_unknown_events: i64,
+    pub wrap_unknown_ratio: Option<f64>,
+    pub role_attributed_events: i64,
+    pub role_attribution_ratio: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
+impl Default for SavingsStatsResult {
+    fn default() -> Self {
+        SavingsStatsResult {
+            schema_v1: true,
+            introduced: IntroducedBreakdown::default(),
+            productive_coder: CostBucket::default(),
+            overhead_token_ratio: None,
+            levers: Vec::new(),
+            removed_all_tokens: None,
+            removed_uncached_tokens: None,
+            removed_usd: None,
+            net_saved_all_tokens: None,
+            net_saved_uncached_tokens: None,
+            net_saved_usd: None,
+            verdict: ParadoxVerdict::InsufficientData,
+            wrap_events: 0,
+            wrap_unknown_events: 0,
+            wrap_unknown_ratio: None,
+            role_attributed_events: 0,
+            role_attribution_ratio: None,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BaselineSample {
+    all_tokens: f64,
+    uncached_tokens: f64,
+    usd: Option<f64>,
+    forced_split: bool,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = idx - lo as f64;
+        sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    }
+}
+
+fn median_and_iqr(values: &[f64]) -> Option<(f64, f64)> {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = percentile_sorted(&sorted, 0.5);
+    let q25 = percentile_sorted(&sorted, 0.25);
+    let q75 = percentile_sorted(&sorted, 0.75);
+    Some((med, (q75 - q25).max(0.0)))
+}
+
+fn build_baseline_estimate(
+    local: &[BaselineSample],
+    global: &[BaselineSample],
+    has_project_filter: bool,
+    local_label: &str,
+    global_label: &str,
+) -> (BaselineEstimate, f64) {
+    let (chosen, basis, label) = if has_project_filter && local.len() >= MIN_BASELINE_SAMPLES {
+        (local, BaselineBasis::MeasuredLocal, local_label.to_string())
+    } else if global.len() >= MIN_BASELINE_SAMPLES {
+        (global, BaselineBasis::MeasuredGlobal, global_label.to_string())
+    } else {
+        let sample_count = if has_project_filter {
+            local.len().max(global.len())
+        } else {
+            global.len()
+        };
+        return (
+            BaselineEstimate {
+                basis: BaselineBasis::InsufficientData,
+                sample_count,
+                median_all_tokens: None,
+                iqr_all_tokens: None,
+                median_uncached_tokens: None,
+                median_usd: None,
+                cohort_label: if has_project_filter {
+                    local_label.to_string()
+                } else {
+                    global_label.to_string()
+                },
+            },
+            0.0,
+        );
+    };
+
+    let all_vals: Vec<f64> = chosen.iter().map(|s| s.all_tokens).collect();
+    let uncached_vals: Vec<f64> = chosen.iter().map(|s| s.uncached_tokens).collect();
+    let (med_all, iqr_all) = median_and_iqr(&all_vals).unwrap_or((0.0, 0.0));
+    let med_uncached = median_and_iqr(&uncached_vals).map(|(m, _)| m);
+    let all_priced = chosen.iter().all(|s| s.usd.is_some());
+    let med_usd = if all_priced {
+        let usds: Vec<f64> = chosen.iter().filter_map(|s| s.usd).collect();
+        median_and_iqr(&usds).map(|(m, _)| (m * 1e8).round() / 1e8)
+    } else {
+        None
+    };
+    let forced_ratio = chosen.iter().filter(|s| s.forced_split).count() as f64 / chosen.len() as f64;
+    (
+        BaselineEstimate {
+            basis,
+            sample_count: chosen.len(),
+            median_all_tokens: Some(med_all),
+            iqr_all_tokens: Some(iqr_all),
+            median_uncached_tokens: med_uncached,
+            median_usd: med_usd,
+            cohort_label: label,
+        },
+        forced_ratio,
+    )
+}
+
+fn parse_meta_obj(raw: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn meta_nonempty_str<'a>(
+    meta: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    meta.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 라벨 꼬리 `-a<N>`에서 파이프라인 시도 번호 파싱(예: `coder-fk_1-a1` → `Some(1)`).
+fn parse_label_attempt(label: Option<&str>) -> Option<u32> {
+    let s = label?;
+    let idx = s.rfind("-a")?;
+    let tail = &s[idx + 2..];
+    if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse::<u32>().ok()
+}
+
+fn is_pipeline_rework_fork(
+    role: Option<&str>,
+    label: Option<&str>,
+    parent_fork_id: Option<&str>,
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if meta.get("rework").and_then(serde_json::Value::as_bool) == Some(true) {
+        return true;
+    }
+    if meta
+        .get("pipeline_attempt")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|a| a >= 1)
+    {
+        return true;
+    }
+    if role == Some("coder") {
+        if parent_fork_id.is_some() {
+            return true;
+        }
+        if parse_label_attempt(label).is_some_and(|a| a >= 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_failed_or_rerouted_fork(status: Option<&str>, neon_verdict: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("fail" | "abandoned" | "rerouted" | "backprop_fail" | "interrupted")
+    ) || neon_verdict == Some("fail")
+}
+
+/// sharp 패스트패스 비교 대상 코호트 키(`explore_read` | `code_search`만 허용, 쓰기 태스크 비교 금지).
+fn sharp_cohort_key(task_kind: Option<&str>, route: &str, tool_class: &str) -> Option<&'static str> {
+    match task_kind {
+        Some("explore_read") => Some("explore_read"),
+        Some("code_search") => Some("code_search"),
+        Some(_) => None,
+        None => {
+            if route == "file_select" && tool_class == "file_read" {
+                Some("explore_read")
+            } else if route == "file_select" && tool_class == "code_search" {
+                Some("code_search")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `dg stats --savings` Substitution Paradox 순절감 토큰 회계(읽기 전용, Zero-Migration Phase 1).
+///
+/// - 사실치(`C_introduced`)와 반사실치(`C_removed`)를 엄격 분리한다.
+/// - 모든 버킷은 `all_tokens`(캐시 포함)·`uncached_tokens`·`usd`(C-1 준수)를 동시 산출한다.
+/// - 가드(`MIN_BASELINE_SAMPLES`, `MAX_WRAP_UNKNOWN_RATIO`, `MIN_ROLE_ATTRIBUTION_RATIO`) 미충족 시
+///   순절감 판정은 `InsufficientData`로 고정하고 누락 사유를 `warnings`에 명시한다.
+pub fn compute_savings_stats(db: &Connection, opts: &SavingsStatsOptions) -> SavingsStatsResult {
+    let mut out = SavingsStatsResult::default();
+    if !has_table(db, "decision_events")
+        || !has_table(db, "forks")
+        || !has_column(db, "decision_events", "cost_status")
+    {
+        out.warnings
+            .push("schema_v1: token/cost columns unavailable".to_string());
+        return out;
+    }
+    out.schema_v1 = false;
+
+    let now_ms = now_ms_of(opts.now_ms);
+    let since_ms: Option<i64> = opts.days.map(|d| now_ms - d * 86_400_000);
+    let has_project_filter = opts.project_id.is_some();
+
+    // ---------- 1. C_introduced (wrap / 토큰 보유 decision_events — 상호배타 버킷) ----------
+    let mut ev_conds: Vec<&str> = vec![
+        "(e.source = 'wrap' OR (COALESCE(e.input_tokens, 0) + COALESCE(e.output_tokens, 0) + COALESCE(e.cache_read_tokens, 0) + COALESCE(e.cache_write_tokens, 0)) > 0)",
+    ];
+    let mut ev_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    if let Some(pid) = &opts.project_id {
+        ev_conds.push("e.project_id = ?");
+        ev_params.push(Box::new(pid.clone()));
+    }
+    if let Some(since) = since_ms {
+        ev_conds.push("e.created_at_ms >= ?");
+        ev_params.push(Box::new(since));
+    }
+    let ev_sql = format!(
+        "SELECT e.source, e.tool_name, e.ok, e.is_retry,
+                e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
+                e.cost_usd, e.cost_status,
+                f.status, f.neon_verdict, f.metadata_json
+           FROM decision_events e
+           LEFT JOIN forks f ON f.fork_id = e.fork_id
+          WHERE {}",
+        ev_conds.join(" AND ")
+    );
+    type EvRow = (
+        String,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let ev_rows: Vec<EvRow> = match db.prepare(ev_sql.as_str()) {
+        Ok(mut stmt) => stmt
+            .query_map(
+                rusqlite::params_from_iter(ev_params.iter().map(|p| p.as_ref())),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                },
+            )
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    for (
+        source,
+        tool_name,
+        ok,
+        is_retry,
+        in_tok,
+        out_tok,
+        cr_tok,
+        cw_tok,
+        cost_usd,
+        cost_status,
+        fork_status,
+        fork_neon,
+        meta_raw,
+    ) in ev_rows
+    {
+        let meta = parse_meta_obj(meta_raw.as_deref());
+        let role_owned = meta_nonempty_str(&meta, "role").map(|s| s.to_ascii_lowercase());
+        let role = role_owned.as_deref();
+        let label = meta_nonempty_str(&meta, "label");
+        let parent_fork_id = meta_nonempty_str(&meta, "parent_fork_id");
+
+        let ti = in_tok.unwrap_or(0);
+        let to_ = out_tok.unwrap_or(0);
+        let tcr = cr_tok.unwrap_or(0);
+        let tcw = cw_tok.unwrap_or(0);
+        let all_tok = ti.max(0) + to_.max(0) + tcr.max(0) + tcw.max(0);
+        let tokens_missing =
+            in_tok.is_none() && out_tok.is_none() && cr_tok.is_none() && cw_tok.is_none();
+        let is_unpriced_or_unknown =
+            cost_status == "unknown" || (cost_usd.is_none() && all_tok > 0);
+
+        if source == "wrap" {
+            out.wrap_events += 1;
+            if cost_status == "unknown" || tokens_missing {
+                out.wrap_unknown_events += 1;
+            }
+            if role.is_some() {
+                out.role_attributed_events += 1;
+            }
+        }
+
+        let failed_fork = is_failed_or_rerouted_fork(fork_status.as_deref(), fork_neon.as_deref());
+        if tool_name == "dg_wrap_retry"
+            || is_retry != 0
+            || is_pipeline_rework_fork(role, label, parent_fork_id, &meta)
+        {
+            out.introduced.rework_and_retry.add_event(
+                ti,
+                to_,
+                tcr,
+                tcw,
+                cost_usd,
+                is_unpriced_or_unknown,
+            );
+        } else if role == Some("explore") {
+            out.introduced.explore_workers.add_event(
+                ti,
+                to_,
+                tcr,
+                tcw,
+                cost_usd,
+                is_unpriced_or_unknown,
+            );
+        } else if matches!(role, Some("verifier" | "advisor" | "advisor-g3")) {
+            out.introduced.verification_gates.add_event(
+                ti,
+                to_,
+                tcr,
+                tcw,
+                cost_usd,
+                is_unpriced_or_unknown,
+            );
+        } else if matches!(role, Some("sublead" | "lead")) {
+            if ok == 0 || failed_fork {
+                out.introduced.failed_or_rerouted_waste.add_event(
+                    ti,
+                    to_,
+                    tcr,
+                    tcw,
+                    cost_usd,
+                    is_unpriced_or_unknown,
+                );
+            }
+        } else if role == Some("coder") && ok == 1 && !failed_fork {
+            out.productive_coder
+                .add_event(ti, to_, tcr, tcw, cost_usd, is_unpriced_or_unknown);
+        } else if ok == 0 || failed_fork {
+            out.introduced.failed_or_rerouted_waste.add_event(
+                ti,
+                to_,
+                tcr,
+                tcw,
+                cost_usd,
+                is_unpriced_or_unknown,
+            );
+        } else if role.is_none() {
+            out.introduced.unattributed_wrap.add_event(
+                ti,
+                to_,
+                tcr,
+                tcw,
+                cost_usd,
+                is_unpriced_or_unknown,
+            );
+        }
+    }
+
+    // ---------- 2. Forks 스캔: decision_api 비용 + 3개 레버 대상·기준선 코호트 ----------
+    let mut fork_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let fork_where = if let Some(since) = since_ms {
+        fork_params.push(Box::new(since));
+        " WHERE f.created_at_ms >= ?"
+    } else {
+        ""
+    };
+    let has_attempt_col = has_column(db, "forks", "attempt");
+    let attempt_expr = if has_attempt_col { "f.attempt" } else { "1" };
+    let fork_sql = format!(
+        "SELECT f.fork_id, f.project_id, f.route, f.tool_class, f.decision, f.forced_split,
+                f.status, f.neon_verdict, {attempt_expr}, f.created_at_ms, f.metadata_json,
+                COALESCE(e.in_tok, 0), COALESCE(e.out_tok, 0), COALESCE(e.cr_tok, 0), COALESCE(e.cw_tok, 0),
+                COALESCE(e.known_usd, 0.0), COALESCE(e.unpriced_cnt, 0), COALESCE(e.ev_cnt, 0)
+           FROM forks f
+           LEFT JOIN (
+             SELECT fork_id,
+                    SUM(COALESCE(input_tokens, 0))       AS in_tok,
+                    SUM(COALESCE(output_tokens, 0))      AS out_tok,
+                    SUM(COALESCE(cache_read_tokens, 0))  AS cr_tok,
+                    SUM(COALESCE(cache_write_tokens, 0)) AS cw_tok,
+                    SUM(COALESCE(cost_usd, 0.0))         AS known_usd,
+                    SUM(CASE WHEN cost_status = 'unknown'
+                              OR (cost_usd IS NULL
+                                  AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                                       + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0)
+                             THEN 1 ELSE 0 END)          AS unpriced_cnt,
+                    COUNT(*)                              AS ev_cnt
+               FROM decision_events
+              WHERE fork_id IS NOT NULL
+                AND (source = 'wrap'
+                     OR (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                         + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0)
+              GROUP BY fork_id
+           ) e ON e.fork_id = f.fork_id{fork_where}"
+    );
+    type ForkRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        i64,
+        i64,
+    );
+    let fork_rows: Vec<ForkRow> = match db.prepare(fork_sql.as_str()) {
+        Ok(mut stmt) => stmt
+            .query_map(
+                rusqlite::params_from_iter(fork_params.iter().map(|p| p.as_ref())),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                        r.get(17)?,
+                    ))
+                },
+            )
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let mut decision_api_bucket = CostBucket::default();
+    let mut sharp_counts: std::collections::BTreeMap<&'static str, i64> =
+        std::collections::BTreeMap::new();
+    let mut split_local: HashMap<&'static str, Vec<BaselineSample>> = HashMap::new();
+    let mut split_global: HashMap<&'static str, Vec<BaselineSample>> = HashMap::new();
+    let mut sublead_local: Vec<BaselineSample> = Vec::new();
+    let mut sublead_global: Vec<BaselineSample> = Vec::new();
+    let mut explore_local: Vec<BaselineSample> = Vec::new();
+    let mut explore_global: Vec<BaselineSample> = Vec::new();
+
+    // fork_id 단위 중복 제거 맵 — DB metadata_json.pipeline ↔ .herdr/pipelines/*.json 병합용
+    let mut pipe_transitions_by_fork: HashMap<String, i64> = HashMap::new();
+    let mut anchor_skipped_rework: HashMap<String, bool> = HashMap::new();
+    let mut explored_rework: HashMap<String, bool> = HashMap::new();
+    let mut parents_with_explore_child: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut fork_had_rework_in_scope: HashMap<String, bool> = HashMap::new();
+
+    for (
+        fork_id,
+        project_id,
+        route,
+        tool_class,
+        decision,
+        forced_split,
+        status,
+        neon_verdict,
+        attempt,
+        _created_at_ms,
+        meta_raw,
+        in_tok,
+        out_tok,
+        cr_tok,
+        cw_tok,
+        known_usd,
+        unpriced_cnt,
+        ev_cnt,
+    ) in fork_rows
+    {
+        let in_scope = opts.project_id.as_deref().map_or(true, |pid| project_id == pid);
+        let meta = parse_meta_obj(meta_raw.as_deref());
+        let role_owned = meta_nonempty_str(&meta, "role").map(|s| s.to_ascii_lowercase());
+        let role = role_owned.as_deref();
+        let task_kind = meta_nonempty_str(&meta, "task_kind");
+        let parent_fork_id = meta_nonempty_str(&meta, "parent_fork_id");
+
+        // (a) decision_api 비용 집계 (scope 내 fork만)
+        if in_scope {
+            if let Some(api_obj) = meta.get("decision_api").and_then(serde_json::Value::as_object) {
+                let mode = api_obj
+                    .get("mode")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let api_in = api_obj
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let api_usd_opt = api_obj
+                    .get("cost_usd")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let api_usd = api_usd_opt.unwrap_or(0.0);
+                let unpriced = api_in > 0 && api_usd_opt.is_none();
+
+                out.introduced.decision_api.total_calls += 1;
+                out.introduced.decision_api.total_tokens.add(api_in, 0, 0, 0);
+                out.introduced.decision_api.total_usd += api_usd;
+                if mode == "shadow" {
+                    out.introduced.decision_api.shadow_calls += 1;
+                    out.introduced.decision_api.shadow_tokens.add(api_in, 0, 0, 0);
+                    out.introduced.decision_api.shadow_usd += api_usd;
+                } else if mode == "on" {
+                    out.introduced.decision_api.on_calls += 1;
+                    out.introduced.decision_api.on_tokens.add(api_in, 0, 0, 0);
+                    out.introduced.decision_api.on_usd += api_usd;
+                }
+                decision_api_bucket.add_event(api_in, 0, 0, 0, api_usd_opt, unpriced);
+            }
+        }
+
+        let all_tok = in_tok.max(0) + out_tok.max(0) + cr_tok.max(0) + cw_tok.max(0);
+        let uncached_tok = in_tok.max(0) + out_tok.max(0);
+        let usd_opt = if ev_cnt > 0 && unpriced_cnt == 0 {
+            Some(known_usd)
+        } else {
+            None
+        };
+        let sample = BaselineSample {
+            all_tokens: all_tok as f64,
+            uncached_tokens: uncached_tok as f64,
+            usd: usd_opt,
+            forced_split: forced_split != 0,
+        };
+
+        // (b) Lever 1: sharp_fast_path 대상 & split 기준선 코호트
+        if let Some(kind) = sharp_cohort_key(task_kind, &route, &tool_class) {
+            if in_scope
+                && decision == "sharp"
+                && status == "ok"
+                && neon_verdict.as_deref() != Some("fail")
+            {
+                *sharp_counts.entry(kind).or_insert(0) += 1;
+            }
+            if decision == "split" && all_tok > 0 {
+                split_global.entry(kind).or_default().push(sample.clone());
+                if in_scope {
+                    split_local.entry(kind).or_default().push(sample.clone());
+                }
+            }
+        }
+
+        // (c) Lever 2 기준선: 실측 role='sublead' 1회 웨이크
+        if role == Some("sublead") && status == "ok" && all_tok > 0 {
+            sublead_global.push(sample.clone());
+            if in_scope {
+                sublead_local.push(sample.clone());
+            }
+        }
+
+        // (d) Lever 3 기준선: 실측 explore_workers
+        if role == Some("explore") && all_tok > 0 {
+            explore_global.push(sample.clone());
+            if in_scope {
+                explore_local.push(sample.clone());
+            }
+        }
+
+        // (e) scope 내 파이프라인 요약 미러링 및 explore_anchor_skip 코호트
+        if in_scope {
+            let meta_rework_cnt = meta
+                .get("rework_count")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let pipe_obj = meta.get("pipeline").and_then(serde_json::Value::as_object);
+            let pipe_attempt = pipe_obj
+                .and_then(|p| p.get("attempt"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let had_rework = attempt >= 2
+                || meta_rework_cnt >= 1
+                || pipe_attempt >= 1
+                || status == "backprop_fail"
+                || neon_verdict.as_deref() == Some("fail");
+            fork_had_rework_in_scope.insert(fork_id.clone(), had_rework);
+
+            if role == Some("explore") {
+                if let Some(pf) = parent_fork_id {
+                    parents_with_explore_child.insert(pf.to_string());
+                }
+            }
+            if let Some(pobj) = pipe_obj {
+                let zt = if let Some(ts_arr) =
+                    pobj.get("transition_ts_ms").and_then(serde_json::Value::as_array)
+                {
+                    ts_arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_i64)
+                        .filter(|ts| since_ms.map_or(true, |s| *ts >= s))
+                        .count() as i64
+                } else {
+                    pobj.get("zero_token_transitions")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0)
+                };
+                if zt > 0 {
+                    pipe_transitions_by_fork.insert(fork_id.clone(), zt);
+                }
+                if pobj
+                    .get("explore_skip_reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("anchors_present")
+                {
+                    anchor_skipped_rework.insert(fork_id.clone(), had_rework);
+                }
+            }
+            match meta_nonempty_str(&meta, "explore_decision") {
+                Some("skipped_anchors") => {
+                    anchor_skipped_rework.insert(fork_id.clone(), had_rework);
+                }
+                Some("suggested_explore") => {
+                    explored_rework.insert(fork_id.clone(), had_rework);
+                }
+                _ => {}
+            }
+        }
+    }
+    for pf in parents_with_explore_child {
+        if !anchor_skipped_rework.contains_key(&pf) {
+            let rw = fork_had_rework_in_scope.get(&pf).copied().unwrap_or(false);
+            explored_rework.insert(pf, rw);
+        }
+    }
+
+    // (f) 선택적 `<project_dir>/.herdr/pipelines/*.json` 읽기전용 스캔(fork_id 기준 중복 제거)
+    if let Some(dir) = &opts.project_dir {
+        let pipe_dir = dir.join(crate::pipeline::DEFAULT_STATE_DIR);
+        if let Ok(entries) = std::fs::read_dir(&pipe_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(st) = serde_json::from_str::<crate::pipeline::PipelineState>(&raw) else {
+                    continue;
+                };
+                let mtime_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+                let zt = st.zero_token_transitions(since_ms, mtime_ms);
+                if zt > 0 {
+                    let prev = pipe_transitions_by_fork.get(&st.fork_id).copied().unwrap_or(0);
+                    pipe_transitions_by_fork.insert(st.fork_id.clone(), prev.max(zt));
+                }
+                let in_win = match since_ms {
+                    None => true,
+                    Some(since) => st
+                        .history
+                        .first()
+                        .and_then(|t| t.ts_ms)
+                        .or(mtime_ms)
+                        .is_some_and(|ts| ts >= since),
+                };
+                if in_win {
+                    let had_rework = st.attempt >= 1
+                        || fork_had_rework_in_scope
+                            .get(&st.fork_id)
+                            .copied()
+                            .unwrap_or(false);
+                    if st.explore_skip_reason.as_deref() == Some("anchors_present") {
+                        anchor_skipped_rework.insert(st.fork_id.clone(), had_rework);
+                    } else if st.context_map_path.is_some()
+                        || st
+                            .history
+                            .iter()
+                            .any(|t| t.action == "spawn_explore" || t.event == "explore_exited")
+                    {
+                        explored_rework.insert(st.fork_id.clone(), had_rework);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- 3. C_introduced 총합 및 사실적 오버헤드 비율 ----------
+    let mut total_intro = CostBucket::default();
+    total_intro.merge(&decision_api_bucket);
+    total_intro.merge(&out.introduced.explore_workers);
+    total_intro.merge(&out.introduced.verification_gates);
+    total_intro.merge(&out.introduced.rework_and_retry);
+    total_intro.merge(&out.introduced.failed_or_rerouted_waste);
+    total_intro.merge(&out.introduced.unattributed_wrap);
+    out.introduced.total = total_intro;
+
+    let denom_overhead =
+        out.productive_coder.tokens.all_tokens + out.introduced.total.tokens.all_tokens;
+    out.overhead_token_ratio = if denom_overhead > 0 {
+        Some(out.introduced.total.tokens.all_tokens as f64 / denom_overhead as f64)
+    } else {
+        None
+    };
+
+    out.wrap_unknown_ratio = if out.wrap_events > 0 {
+        Some(out.wrap_unknown_events as f64 / out.wrap_events as f64)
+    } else {
+        None
+    };
+    out.role_attribution_ratio = if out.wrap_events > 0 {
+        Some(out.role_attributed_events as f64 / out.wrap_events as f64)
+    } else {
+        None
+    };
+
+    // ---------- 4. C_removed — 3개 레버 (+ 중첩 훅 존재 시 4번째 pi_edg_ccs 관측치) ----------
+    // Lever 1: sharp_fast_path
+    let sharp_lever = {
+        let total_sharp_events: i64 = sharp_counts.values().copied().sum();
+        let mut lever_warnings = Vec::new();
+        if total_sharp_events == 0 {
+            RemovedLeverResult {
+                lever: "sharp_fast_path".to_string(),
+                event_count: 0,
+                baseline: BaselineEstimate {
+                    basis: BaselineBasis::InsufficientData,
+                    sample_count: 0,
+                    median_all_tokens: None,
+                    iqr_all_tokens: None,
+                    median_uncached_tokens: None,
+                    median_usd: None,
+                    cohort_label: "split(explore_read|code_search)".to_string(),
+                },
+                estimated_all_tokens: Some(0),
+                estimated_uncached_tokens: Some(0),
+                estimated_usd: Some(0.0),
+                warnings: lever_warnings,
+            }
+        } else {
+            let mut all_ok = true;
+            let mut est_all = 0.0_f64;
+            let mut est_uncached = 0.0_f64;
+            let mut all_uncached_ok = true;
+            let mut est_usd = 0.0_f64;
+            let mut all_usd_ok = true;
+            let mut total_samples = 0usize;
+            let mut any_global = false;
+            let mut single_est: Option<BaselineEstimate> = None;
+            let mut labels = Vec::new();
+
+            for (&kind, &cnt) in &sharp_counts {
+                if cnt <= 0 {
+                    continue;
+                }
+                let loc = split_local.get(kind).map(Vec::as_slice).unwrap_or(&[]);
+                let glob = split_global.get(kind).map(Vec::as_slice).unwrap_or(&[]);
+                let (est, forced_ratio) = build_baseline_estimate(
+                    loc,
+                    glob,
+                    has_project_filter,
+                    &format!("local:split:{kind}"),
+                    &format!("global:split:{kind}"),
+                );
+                if est.basis == BaselineBasis::MeasuredGlobal {
+                    any_global = true;
+                }
+                if est.basis == BaselineBasis::InsufficientData {
+                    all_ok = false;
+                    lever_warnings.push(format!(
+                        "sharp_fast_path({kind}): baseline split samples={} < {MIN_BASELINE_SAMPLES}",
+                        est.sample_count
+                    ));
+                } else {
+                    if forced_ratio > 0.5 {
+                        lever_warnings.push(format!(
+                            "sharp_fast_path({kind}): {:.0}% of split baseline samples are forced_split (potential upward bias)",
+                            forced_ratio * 100.0
+                        ));
+                    }
+                    total_samples += est.sample_count;
+                    labels.push(est.cohort_label.clone());
+                    est_all += cnt as f64 * est.median_all_tokens.unwrap_or(0.0);
+                    match est.median_uncached_tokens {
+                        Some(mu) => est_uncached += cnt as f64 * mu,
+                        None => all_uncached_ok = false,
+                    }
+                    match est.median_usd {
+                        Some(mu) => est_usd += cnt as f64 * mu,
+                        None => all_usd_ok = false,
+                    }
+                }
+                if sharp_counts.len() == 1 {
+                    single_est = Some(est);
+                }
+            }
+
+            let baseline = if let Some(se) = single_est {
+                se
+            } else if all_ok {
+                BaselineEstimate {
+                    basis: if any_global {
+                        BaselineBasis::MeasuredGlobal
+                    } else {
+                        BaselineBasis::MeasuredLocal
+                    },
+                    sample_count: total_samples,
+                    median_all_tokens: Some(est_all / total_sharp_events as f64),
+                    iqr_all_tokens: None,
+                    median_uncached_tokens: all_uncached_ok
+                        .then_some(est_uncached / total_sharp_events as f64),
+                    median_usd: all_usd_ok.then_some(
+                        ((est_usd / total_sharp_events as f64) * 1e8).round() / 1e8,
+                    ),
+                    cohort_label: labels.join("+"),
+                }
+            } else {
+                BaselineEstimate {
+                    basis: BaselineBasis::InsufficientData,
+                    sample_count: total_samples,
+                    median_all_tokens: None,
+                    iqr_all_tokens: None,
+                    median_uncached_tokens: None,
+                    median_usd: None,
+                    cohort_label: "split(explore_read|code_search)".to_string(),
+                }
+            };
+
+            RemovedLeverResult {
+                lever: "sharp_fast_path".to_string(),
+                event_count: total_sharp_events,
+                baseline,
+                estimated_all_tokens: all_ok.then_some(est_all.round() as i64),
+                estimated_uncached_tokens: (all_ok && all_uncached_ok)
+                    .then_some(est_uncached.round() as i64),
+                estimated_usd: (all_ok && all_usd_ok)
+                    .then_some((est_usd * 1e8).round() / 1e8),
+                warnings: lever_warnings,
+            }
+        }
+    };
+
+    // Lever 2: pipeline_zero_token
+    let pipeline_lever = {
+        let event_count: i64 = pipe_transitions_by_fork.values().copied().sum();
+        let mut lever_warnings = Vec::new();
+        let (mut est, _) = build_baseline_estimate(
+            &sublead_local,
+            &sublead_global,
+            has_project_filter,
+            "local:role=sublead",
+            "global:role=sublead",
+        );
+        if est.basis == BaselineBasis::InsufficientData {
+            if let Some(override_tok) = opts.sublead_wake_tokens.filter(|&v| v >= 0) {
+                est = BaselineEstimate {
+                    basis: BaselineBasis::UserOverride,
+                    sample_count: 0,
+                    median_all_tokens: Some(override_tok as f64),
+                    iqr_all_tokens: None,
+                    median_uncached_tokens: None,
+                    median_usd: None,
+                    cohort_label: "user_override(--sublead-wake-tokens)".to_string(),
+                };
+            }
+        }
+        let (est_all, est_uncached, est_usd) = if event_count == 0 {
+            (Some(0), Some(0), Some(0.0))
+        } else if let Some(med_all) = est.median_all_tokens {
+            let ea = (event_count as f64 * med_all).round() as i64;
+            let eu = est
+                .median_uncached_tokens
+                .map(|m| (event_count as f64 * m).round() as i64);
+            let eusd = est
+                .median_usd
+                .map(|m| ((event_count as f64 * m) * 1e8).round() / 1e8);
+            (Some(ea), eu, eusd)
+        } else {
+            lever_warnings.push(format!(
+                "pipeline_zero_token: {} handoff(s) recorded but role=sublead baseline samples={} < {MIN_BASELINE_SAMPLES} (pass --sublead-wake-tokens <N> to override)",
+                event_count, est.sample_count
+            ));
+            (None, None, None)
+        };
+        RemovedLeverResult {
+            lever: "pipeline_zero_token".to_string(),
+            event_count,
+            baseline: est,
+            estimated_all_tokens: est_all,
+            estimated_uncached_tokens: est_uncached,
+            estimated_usd: est_usd,
+            warnings: lever_warnings,
+        }
+    };
+
+    // Lever 3: explore_anchor_skip
+    let anchor_skip_lever = {
+        let event_count = anchor_skipped_rework.len() as i64;
+        let mut lever_warnings = Vec::new();
+        let (est, _) = build_baseline_estimate(
+            &explore_local,
+            &explore_global,
+            has_project_filter,
+            "local:role=explore",
+            "global:role=explore",
+        );
+        // 스킵 코호트 rework율 vs 탐색 코호트 rework율 (> 10pp 경고)
+        let skip_total = anchor_skipped_rework.len();
+        let exp_total = explored_rework.len();
+        if skip_total > 0 && exp_total > 0 {
+            let skip_rw_rate =
+                anchor_skipped_rework.values().filter(|&&r| r).count() as f64 / skip_total as f64;
+            let exp_rw_rate =
+                explored_rework.values().filter(|&&r| r).count() as f64 / exp_total as f64;
+            if skip_rw_rate - exp_rw_rate > 0.10 {
+                lever_warnings.push(format!(
+                    "explore_anchor_skip: skipped cohort rework rate ({:.1}%) exceeds explored cohort ({:.1}%) by >10pp",
+                    skip_rw_rate * 100.0,
+                    exp_rw_rate * 100.0
+                ));
+            }
+        }
+        let (est_all, est_uncached, est_usd) = if event_count == 0 {
+            (Some(0), Some(0), Some(0.0))
+        } else if let Some(med_all) = est.median_all_tokens {
+            let ea = (event_count as f64 * med_all).round() as i64;
+            let eu = est
+                .median_uncached_tokens
+                .map(|m| (event_count as f64 * m).round() as i64);
+            let eusd = est
+                .median_usd
+                .map(|m| ((event_count as f64 * m) * 1e8).round() / 1e8);
+            (Some(ea), eu, eusd)
+        } else {
+            lever_warnings.push(format!(
+                "explore_anchor_skip: {} skip(s) recorded but role=explore baseline samples={} < {MIN_BASELINE_SAMPLES}",
+                event_count, est.sample_count
+            ));
+            (None, None, None)
+        };
+        RemovedLeverResult {
+            lever: "explore_anchor_skip".to_string(),
+            event_count,
+            baseline: est,
+            estimated_all_tokens: est_all,
+            estimated_uncached_tokens: est_uncached,
+            estimated_usd: est_usd,
+            warnings: lever_warnings,
+        }
+    };
+
+    // Optional 4th lever (Phase 1 telemetry count): pi_edg_ccs nested hook rows
+    let nested_hook_count: i64 = {
+        let mut conds = vec!["source = 'hook'", "ok = 1", "dedupe_key LIKE 'hook:nested:%'"];
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        if let Some(pid) = &opts.project_id {
+            conds.push("project_id = ?");
+            params.push(Box::new(pid.clone()));
+        }
+        if let Some(since) = since_ms {
+            conds.push("created_at_ms >= ?");
+            params.push(Box::new(since));
+        }
+        let sql = format!(
+            "SELECT COUNT(*) FROM decision_events WHERE {}",
+            conds.join(" AND ")
+        );
+        db.query_row(
+            sql.as_str(),
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    };
+
+    let core_levers = vec![sharp_lever, pipeline_lever, anchor_skip_lever];
+    for l in &core_levers {
+        out.warnings.extend(l.warnings.iter().cloned());
+    }
+
+    // ---------- 5. Substitution Paradox 판정 가드 ----------
+    let mut guard_failed = false;
+    if let Some(r) = out.wrap_unknown_ratio {
+        if r > MAX_WRAP_UNKNOWN_RATIO {
+            guard_failed = true;
+            out.warnings.push(format!(
+                "wrap_unknown_ratio={:.1}% exceeds max {:.0}% ({}/{})",
+                r * 100.0,
+                MAX_WRAP_UNKNOWN_RATIO * 100.0,
+                out.wrap_unknown_events,
+                out.wrap_events
+            ));
+        }
+    }
+    if let Some(r) = out.role_attribution_ratio {
+        if r < MIN_ROLE_ATTRIBUTION_RATIO {
+            guard_failed = true;
+            out.warnings.push(format!(
+                "role_attribution_ratio={:.1}% below min {:.0}% ({}/{})",
+                r * 100.0,
+                MIN_ROLE_ATTRIBUTION_RATIO * 100.0,
+                out.role_attributed_events,
+                out.wrap_events
+            ));
+        }
+    }
+    let any_active_unquantified = core_levers
+        .iter()
+        .any(|l| l.event_count > 0 && l.estimated_all_tokens.is_none());
+    if any_active_unquantified {
+        guard_failed = true;
+    }
+
+    let any_activity = out.introduced.total.tokens.all_tokens > 0
+        || out.productive_coder.tokens.all_tokens > 0
+        || core_levers.iter().any(|l| l.event_count > 0);
+    if !any_activity {
+        guard_failed = true;
+        out.warnings
+            .push("no wrap, decision_api, or pipeline activity in window".to_string());
+    }
+
+    if !guard_failed {
+        let removed_all: i64 = core_levers
+            .iter()
+            .filter_map(|l| l.estimated_all_tokens)
+            .sum();
+        let all_uncached_present = core_levers
+            .iter()
+            .all(|l| l.estimated_uncached_tokens.is_some());
+        let removed_uncached: Option<i64> = all_uncached_present.then(|| {
+            core_levers
+                .iter()
+                .filter_map(|l| l.estimated_uncached_tokens)
+                .sum()
+        });
+        let all_usd_present = core_levers.iter().all(|l| l.estimated_usd.is_some());
+        let removed_usd: Option<f64> = all_usd_present.then(|| {
+            let s: f64 = core_levers.iter().filter_map(|l| l.estimated_usd).sum();
+            (s * 1e8).round() / 1e8
+        });
+
+        let c_intro_all = out.introduced.total.tokens.all_tokens;
+        let net_all = removed_all - c_intro_all;
+        let scale = c_intro_all.max(removed_all) as f64;
+        let verdict = if scale == 0.0 || (net_all.abs() as f64 / scale) <= BREAKEVEN_BAND {
+            ParadoxVerdict::BreakEven
+        } else if net_all > 0 {
+            ParadoxVerdict::NetPositive
+        } else {
+            ParadoxVerdict::NetNegative
+        };
+
+        out.removed_all_tokens = Some(removed_all);
+        out.removed_uncached_tokens = removed_uncached;
+        out.removed_usd = removed_usd;
+        out.net_saved_all_tokens = Some(net_all);
+        out.net_saved_uncached_tokens =
+            removed_uncached.map(|ru| ru - out.introduced.total.tokens.uncached_tokens);
+        out.net_saved_usd = match (removed_usd, out.introduced.total.usd) {
+            (Some(ru), Some(iu)) => Some(((ru - iu) * 1e8).round() / 1e8),
+            _ => None,
+        };
+        out.verdict = verdict;
+    }
+
+    out.levers = core_levers;
+    if nested_hook_count > 0 {
+        let note = format!(
+            "pi_edg_ccs: {nested_hook_count} nested tool call(s) recorded (Phase 2 per-turn baseline not yet active)"
+        );
+        out.warnings.push(note.clone());
+        out.levers.push(RemovedLeverResult {
+            lever: "pi_edg_ccs".to_string(),
+            event_count: nested_hook_count,
+            baseline: BaselineEstimate {
+                basis: BaselineBasis::InsufficientData,
+                sample_count: 0,
+                median_all_tokens: None,
+                iqr_all_tokens: None,
+                median_uncached_tokens: None,
+                median_usd: None,
+                cohort_label: "hook:nested:*".to_string(),
+            },
+            estimated_all_tokens: None,
+            estimated_uncached_tokens: None,
+            estimated_usd: None,
+            warnings: vec![note],
+        });
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,6 +2343,598 @@ mod tests {
             assert_eq!(tv.human_wait_ms, 0.0);
             assert_eq!(tv.wall_ms, 0.0);
             assert_eq!(tv.dropped, 0);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---------- Bug 2: C-1 unpriced estimated event guard ----------
+    #[test]
+    fn cost_stats_unpriced_estimated_events_block_total_usd_display() {
+        let tmp = temp_dir("stats-cost-unpriced");
+        let path = tmp.join("decision.db");
+        {
+            let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+            let now = 1_700_000_000_000i64;
+            // 1) 정상 priced reported 행
+            conn.execute(
+                "INSERT INTO decision_events
+                   (project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_status)
+                 VALUES ('p_unp', 'wrap', 'tool_select', 'dg_wrap', 'file_edit', 1, 1.0, 0, ?, 1000, 200, 0, 0, 0.5, 'reported')",
+                [now - 2000],
+            )
+            .unwrap();
+            // 2) 토큰 > 0이지만 단가표 부재로 cost_usd IS NULL인 estimated 행 → C-1 위반 차단 대상!
+            conn.execute(
+                "INSERT INTO decision_events
+                   (project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_status)
+                 VALUES ('p_unp', 'wrap', 'tool_select', 'dg_wrap', 'file_edit', 1, 1.0, 0, ?, 5000, 500, 1000, 0, NULL, 'estimated')",
+                [now - 1000],
+            )
+            .unwrap();
+            // 3) 토큰이 0이고 cost_usd IS NULL인 행은 unpriced_token_events에 세지 않는다
+            conn.execute(
+                "INSERT INTO decision_events
+                   (project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_status)
+                 VALUES ('p_unp', 'wrap', 'tool_select', 'dg_wrap', 'file_edit', 1, 1.0, 0, ?, 0, 0, 0, 0, NULL, 'estimated')",
+                [now - 500],
+            )
+            .unwrap();
+
+            let s = compute_cost_stats(
+                &conn,
+                &CostStatsOptions {
+                    project_id: Some("p_unp".to_string()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(s.unknown_events, 0, "cost_status='unknown'은 0건");
+            assert_eq!(s.unpriced_token_events, 1, "토큰>0 && cost_usd NULL 행 1건");
+            assert!((s.known_usd - 0.5).abs() < 1e-9);
+            assert_eq!(
+                s.total_usd_display, None,
+                "불변식 C-1: unpriced_token_events > 0 → total_usd_display 반드시 None"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---------- Phase 1 Savings Tests Helpers ----------
+    #[allow(clippy::too_many_arguments)]
+    fn insert_savings_fork_and_event(
+        conn: &Connection,
+        fork_id: &str,
+        project_id: &str,
+        route: &str,
+        tool_class: &str,
+        decision: &str,
+        forced_split: i64,
+        status: &str,
+        neon_verdict: Option<&str>,
+        meta: serde_json::Value,
+        now_ms: i64,
+        tool_name: &str,
+        ok: i64,
+        in_tok: i64,
+        out_tok: i64,
+        cr_tok: i64,
+        cw_tok: i64,
+        cost_usd: Option<f64>,
+        cost_status: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO forks
+               (fork_id, project_id, project_label, route, tool_class, decision, forced_split, p_at_gate,
+                basis_at_gate, generation, attempt, status, closed_by, neon_verdict, ttl_ms, created_at_ms, last_touch_ms, closed_at_ms, metadata_json)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0.8, 'measured', 1, 1, ?7, 'worker', ?8, 600000, ?9, ?9, ?9, ?10)",
+            rusqlite::params![
+                fork_id,
+                project_id,
+                route,
+                tool_class,
+                decision,
+                forced_split,
+                status,
+                neon_verdict,
+                now_ms,
+                meta.to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO decision_events
+               (fork_id, project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_status)
+             VALUES (?1, ?2, 'wrap', ?3, ?4, ?5, ?6, 1.0, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                fork_id,
+                project_id,
+                route,
+                tool_name,
+                tool_class,
+                ok,
+                now_ms,
+                in_tok,
+                out_tok,
+                cr_tok,
+                cw_tok,
+                cost_usd,
+                cost_status,
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn savings_introduced_disjoint_buckets_decision_api_and_overhead_ratio() {
+        let tmp = temp_dir("stats-savings-intro");
+        let path = tmp.join("decision.db");
+        {
+            let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+            let now = 1_700_000_000_000i64;
+            // 1) productive coder (with decision_api shadow call on fork)
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_coder0",
+                "p1",
+                "file_select",
+                "file_edit",
+                "split",
+                0,
+                "ok",
+                Some("pass"),
+                serde_json::json!({
+                    "role": "coder",
+                    "label": "coder-fk_coder0-a0",
+                    "decision_api": {"mode": "shadow", "ok": true, "input_tokens": 500, "cost_usd": 0.00005}
+                }),
+                now - 5000,
+                "dg_wrap",
+                1,
+                10_000,
+                2_000,
+                3_000,
+                0,
+                Some(0.20),
+                "reported",
+            );
+            // 2) explore worker (with decision_api on call)
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_exp1",
+                "p1",
+                "file_select",
+                "file_read",
+                "sharp",
+                0,
+                "ok",
+                None,
+                serde_json::json!({
+                    "role": "explore",
+                    "decision_api": {"mode": "on", "ok": true, "input_tokens": 300, "cost_usd": 0.00003}
+                }),
+                now - 4000,
+                "dg_wrap",
+                1,
+                2_000,
+                400,
+                600,
+                0,
+                Some(0.02),
+                "reported",
+            );
+            // 3) verifier gate
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_ver1",
+                "p1",
+                "file_select",
+                "file_read",
+                "split",
+                0,
+                "ok",
+                None,
+                serde_json::json!({"role": "verifier", "parent_fork_id": "fk_coder0"}),
+                now - 3000,
+                "dg_wrap",
+                1,
+                1_500,
+                500,
+                0,
+                0,
+                Some(0.03),
+                "reported",
+            );
+            // 4) rework coder (attempt 1 with parent_fork_id) + dg_wrap_retry row
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_rw1",
+                "p1",
+                "file_select",
+                "file_edit",
+                "split",
+                0,
+                "ok",
+                None,
+                serde_json::json!({"role": "coder", "label": "coder-fk_coder0-a1", "parent_fork_id": "fk_coder0"}),
+                now - 2000,
+                "dg_wrap",
+                1,
+                4_000,
+                1_000,
+                0,
+                0,
+                Some(0.08),
+                "reported",
+            );
+            conn.execute(
+                "INSERT INTO decision_events
+                   (fork_id, project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_status)
+                 VALUES ('fk_rw1', 'p1', 'wrap', 'file_select', 'dg_wrap_retry', 'file_edit', 0, 1.0, 0, ?, 1000, 0, 0, 0, 0.01, 'reported')",
+                [now - 2100],
+            )
+            .unwrap();
+            // 5) failed coder waste
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_fail1",
+                "p1",
+                "file_select",
+                "file_edit",
+                "split",
+                0,
+                "fail",
+                None,
+                serde_json::json!({"role": "coder"}),
+                now - 1000,
+                "dg_wrap",
+                0,
+                2_500,
+                500,
+                0,
+                0,
+                Some(0.04),
+                "reported",
+            );
+            // 6) unattributed wrap (no role)
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_unatt",
+                "p1",
+                "tool_select",
+                "shell_exec",
+                "split",
+                0,
+                "ok",
+                None,
+                serde_json::json!({}),
+                now - 500,
+                "dg_wrap",
+                1,
+                700,
+                300,
+                0,
+                0,
+                Some(0.01),
+                "reported",
+            );
+
+            let res = compute_savings_stats(
+                &conn,
+                &SavingsStatsOptions {
+                    project_id: Some("p1".to_string()),
+                    days: Some(14),
+                    now_ms: Some(now),
+                    ..Default::default()
+                },
+            );
+            assert!(!res.schema_v1);
+            assert_eq!(res.introduced.decision_api.shadow_calls, 1);
+            assert_eq!(res.introduced.decision_api.on_calls, 1);
+            assert_eq!(res.introduced.decision_api.total_tokens.all_tokens, 800);
+            assert_eq!(res.introduced.explore_workers.tokens.all_tokens, 3_000);
+            assert_eq!(res.introduced.explore_workers.tokens.uncached_tokens, 2_400);
+            assert_eq!(res.introduced.verification_gates.tokens.all_tokens, 2_000);
+            assert_eq!(res.introduced.rework_and_retry.tokens.all_tokens, 6_000);
+            assert_eq!(res.introduced.failed_or_rerouted_waste.tokens.all_tokens, 3_000);
+            assert_eq!(res.introduced.unattributed_wrap.tokens.all_tokens, 1_000);
+            // Disjoint sum exact check: 800 + 3000 + 2000 + 6000 + 3000 + 1000 = 15_800
+            assert_eq!(res.introduced.total.tokens.all_tokens, 15_800);
+            assert_eq!(res.productive_coder.tokens.all_tokens, 15_000);
+            // Factual overhead ratio always computed even when verdict == InsufficientData
+            let expected_ratio = 15_800.0 / (15_000.0 + 15_800.0);
+            assert!((res.overhead_token_ratio.unwrap() - expected_ratio).abs() < 1e-9);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn savings_verdicts_net_positive_breakeven_net_negative_and_insufficient_data() {
+        let now = 1_700_000_000_000i64;
+
+        // Helper to seed 5 split explore_read baselines (median = 20_000 all_tokens, $0.20) + 1 sharp event
+        let run_case = |tag: &str, sharp_tokens: i64, extra_waste: i64, n_baselines: usize| -> SavingsStatsResult {
+            let tmp = temp_dir(tag);
+            let path = tmp.join("decision.db");
+            let res = {
+                let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+                for i in 0..n_baselines {
+                    let tok = 18_000 + (i as i64) * 1_000; // 18k, 19k, 20k, 21k, 22k → median 20_000
+                    insert_savings_fork_and_event(
+                        &conn,
+                        &format!("fk_base_{i}"),
+                        "p_v",
+                        "file_select",
+                        "file_read",
+                        "split",
+                        0,
+                        "ok",
+                        None,
+                        serde_json::json!({"role": "lead", "task_kind": "explore_read"}),
+                        now - 10_000 + i as i64,
+                        "dg_wrap",
+                        1,
+                        tok,
+                        0,
+                        0,
+                        0,
+                        Some(0.20),
+                        "reported",
+                    );
+                }
+                insert_savings_fork_and_event(
+                    &conn,
+                    "fk_sharp_1",
+                    "p_v",
+                    "file_select",
+                    "file_read",
+                    "sharp",
+                    0,
+                    "ok",
+                    None,
+                    serde_json::json!({"role": "explore", "task_kind": "explore_read"}),
+                    now - 1_000,
+                    "dg_wrap",
+                    1,
+                    sharp_tokens,
+                    0,
+                    0,
+                    0,
+                    Some(0.03),
+                    "reported",
+                );
+                if extra_waste > 0 {
+                    insert_savings_fork_and_event(
+                        &conn,
+                        "fk_ver_waste",
+                        "p_v",
+                        "file_select",
+                        "file_read",
+                        "split",
+                        0,
+                        "ok",
+                        None,
+                        serde_json::json!({"role": "verifier", "task_kind": "single_edit"}),
+                        now - 500,
+                        "dg_wrap",
+                        1,
+                        extra_waste,
+                        0,
+                        0,
+                        0,
+                        Some(0.25),
+                        "reported",
+                    );
+                }
+                compute_savings_stats(
+                    &conn,
+                    &SavingsStatsOptions {
+                        project_id: Some("p_v".to_string()),
+                        days: Some(14),
+                        now_ms: Some(now),
+                        ..Default::default()
+                    },
+                )
+            };
+            let _ = std::fs::remove_dir_all(&tmp);
+            res
+        };
+
+        // 1) NetPositive: C_removed = 20_000, C_introduced = 4_000 → net = +16_000
+        let pos = run_case("sv-pos", 4_000, 0, 5);
+        assert_eq!(pos.verdict, ParadoxVerdict::NetPositive);
+        assert_eq!(pos.removed_all_tokens, Some(20_000));
+        assert_eq!(pos.net_saved_all_tokens, Some(16_000));
+        assert!((pos.net_saved_usd.unwrap() - 0.17).abs() < 1e-9);
+
+        // 2) BreakEven: C_removed = 20_000, C_introduced = 19_500 → |net|/scale = 500/20000 = 2.5% <= 5%
+        let be = run_case("sv-be", 19_500, 0, 5);
+        assert_eq!(be.verdict, ParadoxVerdict::BreakEven);
+        assert_eq!(be.net_saved_all_tokens, Some(500));
+
+        // 3) NetNegative (Substitution Paradox!): C_removed = 20_000, C_introduced = 5_000 + 25_000 = 30_000 → net = -10_000
+        let neg = run_case("sv-neg", 5_000, 25_000, 5);
+        assert_eq!(neg.verdict, ParadoxVerdict::NetNegative);
+        assert_eq!(neg.net_saved_all_tokens, Some(-10_000));
+
+        // 4) InsufficientData: only 4 baseline samples (< MIN_BASELINE_SAMPLES = 5)
+        let ins = run_case("sv-ins", 4_000, 0, 4);
+        assert_eq!(ins.verdict, ParadoxVerdict::InsufficientData);
+        assert_eq!(ins.net_saved_all_tokens, None);
+        assert!(ins.warnings.iter().any(|w| w.contains("sharp_fast_path")));
+    }
+
+    #[test]
+    fn savings_pipeline_sublead_override_vs_insufficient_and_anchor_skip_rework_warning() {
+        let tmp = temp_dir("stats-savings-pipe");
+        let path = tmp.join("decision.db");
+        {
+            let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+            let now = 1_700_000_000_000i64;
+            // 5 explore workers for anchor_skip baseline (median = 6_000)
+            for i in 0..5 {
+                insert_savings_fork_and_event(
+                    &conn,
+                    &format!("fk_ex_{i}"),
+                    "p_pipe",
+                    "file_select",
+                    "file_read",
+                    "split",
+                    0,
+                    "ok",
+                    None,
+                    serde_json::json!({"role": "explore", "parent_fork_id": format!("fk_explored_{i}")}),
+                    now - 10_000 + i,
+                    "dg_wrap",
+                    1,
+                    4_000 + i * 1_000,
+                    0,
+                    0,
+                    0,
+                    Some(0.05),
+                    "reported",
+                );
+                // Explored root forks (0% rework)
+                insert_savings_fork_and_event(
+                    &conn,
+                    &format!("fk_explored_{i}"),
+                    "p_pipe",
+                    "file_select",
+                    "file_edit",
+                    "split",
+                    0,
+                    "ok",
+                    Some("pass"),
+                    serde_json::json!({"role": "coder", "explore_decision": "suggested_explore"}),
+                    now - 9_000 + i,
+                    "dg_wrap",
+                    1,
+                    10_000,
+                    0,
+                    0,
+                    0,
+                    Some(0.10),
+                    "reported",
+                );
+            }
+            // Anchor-skipped pipeline root fork with 4 zero-token transitions + rework (100% rework vs 0% explored → >10pp warning!)
+            insert_savings_fork_and_event(
+                &conn,
+                "fk_root_skip",
+                "p_pipe",
+                "file_select",
+                "file_edit",
+                "split",
+                0,
+                "backprop_fail",
+                Some("fail"),
+                serde_json::json!({
+                    "role": "coder",
+                    "explore_decision": "skipped_anchors",
+                    "pipeline": {
+                        "phase": "ready_pr",
+                        "attempt": 1,
+                        "zero_token_transitions": 4,
+                        "explore_skip_reason": "anchors_present"
+                    }
+                }),
+                now - 2_000,
+                "dg_wrap",
+                1,
+                8_000,
+                0,
+                0,
+                0,
+                Some(0.08),
+                "reported",
+            );
+
+            // Without --sublead-wake-tokens: pipeline_zero_token has 0 sublead samples → InsufficientData, but factual count = 4!
+            let no_ov = compute_savings_stats(
+                &conn,
+                &SavingsStatsOptions {
+                    project_id: Some("p_pipe".to_string()),
+                    days: Some(14),
+                    now_ms: Some(now),
+                    sublead_wake_tokens: None,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(no_ov.verdict, ParadoxVerdict::InsufficientData);
+            let pl = no_ov.levers.iter().find(|l| l.lever == "pipeline_zero_token").unwrap();
+            assert_eq!(pl.event_count, 4);
+            assert_eq!(pl.baseline.basis, BaselineBasis::InsufficientData);
+            assert_eq!(pl.estimated_all_tokens, None);
+            assert!(
+                no_ov.warnings.iter().any(|w| w.contains("exceeds explored cohort")),
+                "rework >10pp 경고: {:?}",
+                no_ov.warnings
+            );
+
+            // With --sublead-wake-tokens 15000: pipeline_zero_token uses UserOverride → 4 * 15_000 = 60_000 + anchor_skip 6_000 = 66_000!
+            let with_ov = compute_savings_stats(
+                &conn,
+                &SavingsStatsOptions {
+                    project_id: Some("p_pipe".to_string()),
+                    days: Some(14),
+                    now_ms: Some(now),
+                    sublead_wake_tokens: Some(15_000),
+                    ..Default::default()
+                },
+            );
+            let pl2 = with_ov.levers.iter().find(|l| l.lever == "pipeline_zero_token").unwrap();
+            assert_eq!(pl2.baseline.basis, BaselineBasis::UserOverride);
+            assert_eq!(pl2.estimated_all_tokens, Some(60_000));
+            let sk2 = with_ov.levers.iter().find(|l| l.lever == "explore_anchor_skip").unwrap();
+            assert_eq!(sk2.event_count, 1);
+            assert_eq!(sk2.estimated_all_tokens, Some(6_000));
+            // C_removed = 66_000, C_introduced = explore(30_000) + failed_coder(8_000) = 38_000 → net = +28_000 (NetPositive!)
+            assert_eq!(with_ov.removed_all_tokens, Some(66_000));
+            assert_eq!(with_ov.net_saved_all_tokens, Some(28_000));
+            assert_eq!(with_ov.verdict, ParadoxVerdict::NetPositive);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn savings_pi_edg_ccs_nested_hook_count_and_v1_safe() {
+        let tmp = temp_dir("stats-savings-ccs-v1");
+        let path = tmp.join("decision.db");
+        {
+            let conn = open_db(Some(path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+            let now = 1_700_000_000_000i64;
+            conn.execute(
+                "INSERT INTO decision_events
+                   (dedupe_key, project_id, source, route, tool_name, tool_class, ok, weight, is_retry, created_at_ms)
+                 VALUES ('hook:nested:c1:p1/1', 'p_ccs', 'hook', 'file_select', 'read', 'file_read', 1, 1.0, 0, ?1),
+                        ('hook:nested:c1:p1/2', 'p_ccs', 'hook', 'file_select', 'edit', 'file_edit', 1, 1.0, 0, ?1),
+                        ('hook:c1:top1', 'p_ccs', 'hook', 'file_select', 'read', 'file_read', 1, 1.0, 0, ?1)",
+                [now - 100],
+            )
+            .unwrap();
+            let res = compute_savings_stats(
+                &conn,
+                &SavingsStatsOptions {
+                    project_id: Some("p_ccs".to_string()),
+                    days: Some(14),
+                    now_ms: Some(now),
+                    ..Default::default()
+                },
+            );
+            let ccs = res.levers.iter().find(|l| l.lever == "pi_edg_ccs").expect("4th lever present");
+            assert_eq!(ccs.event_count, 2);
+        }
+        // v1 DB safe return
+        let v1_path = tmp.join("v1s.db");
+        {
+            let raw = Connection::open(&v1_path).unwrap();
+            migrate_v1_tables(&raw).unwrap();
+            let res = compute_savings_stats(&raw, &SavingsStatsOptions::default());
+            assert!(res.schema_v1);
+            assert_eq!(res.verdict, ParadoxVerdict::InsufficientData);
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

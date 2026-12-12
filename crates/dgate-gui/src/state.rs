@@ -1749,6 +1749,7 @@ pub fn demo_snapshot() -> DashboardSnapshot {
         estimated_usd: 0.61,
         known_usd: 3.89,
         unknown_events: 3,
+        unpriced_token_events: 0,
         wrap_events: 48,
         wrap_unknown_events: 3,
         total_usd_display: None,

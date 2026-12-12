@@ -894,11 +894,21 @@ fn collect_inner(stdin_json: &str, env: &HookEnv) -> Result<(), String> {
     }
 
     let conv_id = input.get("conversationId").and_then(Value::as_str);
-    let dedupe_key = format!(
-        "hook:{}:{}",
-        conv_id.unwrap_or("null"),
-        ts_string_id(tool_call.and_then(|tc| tc.get("id")))
-    );
+    // pi EDG / codemode 중첩 도구 호출 표식: `decision_events.cause`는 11종 enum CHECK 제약이 있으므로
+    // 제약 없는 `dedupe_key` 접두(`hook:nested:...`)로 분류·통계 간섭 없이 보존한다(Zero-Migration Phase 1).
+    let is_nested = input
+        .get("parentToolCallId")
+        .or_else(|| tool_call.and_then(|tc| tc.get("parentToolCallId")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || input.get("isNested").and_then(Value::as_bool) == Some(true);
+    let tc_id = ts_string_id(tool_call.and_then(|tc| tc.get("id")));
+    let dedupe_key = if is_nested {
+        format!("hook:nested:{}:{}", conv_id.unwrap_or("null"), tc_id)
+    } else {
+        format!("hook:{}:{}", conv_id.unwrap_or("null"), tc_id)
+    };
     let cwd = input
         .get("cwd")
         .and_then(Value::as_str)
@@ -1551,6 +1561,50 @@ mod tests {
             .query_row("SELECT dedupe_key FROM decision_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(dedupe, "hook:null:undefined");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_tags_nested_tool_calls_without_violating_cause_check() {
+        let tmp = temp_dir("hook-collect-nested");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("d.db");
+        let env = collect_env(&db_path);
+
+        let nested_parent = serde_json::json!({
+            "toolCall": { "id": "p1/1", "name": "read", "args": { "path": "src/lib.rs" } },
+            "parentToolCallId": "p1",
+            "conversationId": "conv-n",
+            "cwd": "/tmp",
+        })
+        .to_string();
+        run_collect(&nested_parent, &env);
+
+        let nested_flag = serde_json::json!({
+            "toolCall": { "id": "p1/2", "name": "edit", "args": { "path": "src/lib.rs" } },
+            "isNested": true,
+            "conversationId": "conv-n",
+            "cwd": "/tmp",
+        })
+        .to_string();
+        run_collect(&nested_flag, &env);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT dedupe_key, tool_class, ok FROM decision_events ORDER BY event_id")
+            .unwrap();
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "hook:nested:conv-n:p1/1");
+        assert_eq!(rows[0].1, "file_read");
+        assert_eq!(rows[0].2, 1);
+        assert_eq!(rows[1].0, "hook:nested:conv-n:p1/2");
+        assert_eq!(rows[1].1, "file_edit");
+        assert_eq!(rows[1].2, 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
