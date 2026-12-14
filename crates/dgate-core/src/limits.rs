@@ -16,15 +16,34 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 pub const DEFAULT_MAX_WORKTREES: u32 = 5;
 pub const LIMITS_FILE: &str = ".herdr/limits.json";
 
-#[derive(Debug, Clone, PartialEq)]
+/// `maxChangedFiles` 기본값 — HARNESS-D1 스코프 게이트(파이프라인 프리커밋) 상한.
+fn default_max_changed_files() -> usize {
+    5
+}
+
+/// serde 매핑 계약 — `maxWorktrees`/`writeRoots`/`maxChangedFiles` 카멜케이스 키를 그대로
+/// 받고, 스네이크케이스 별칭도 허용한다(기존 수동 파서의 이중 키 호환 유지).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limits {
+    #[serde(rename = "maxWorktrees", alias = "max_worktrees")]
     pub max_worktrees: u32,
     /// `None`이면 쓰기 루트 검사 끔. `Some(vec![])`은 루트 없음(=저장소 밖 전부 거부)이 아니라
     /// 저장소 루트만 허용으로 해석한다.
+    #[serde(rename = "writeRoots", alias = "write_roots")]
     pub write_roots: Option<Vec<String>>,
+    /// HARNESS-D1 — 프리커밋 스코프 게이트가 허용하는 변경 파일 상한(기본 5, `< 1`은 1로 클램프).
+    #[serde(
+        rename = "maxChangedFiles",
+        alias = "max_changed_files",
+        default = "default_max_changed_files"
+    )]
+    pub max_changed_files: usize,
 }
 
 impl Default for Limits {
@@ -32,6 +51,7 @@ impl Default for Limits {
         Limits {
             max_worktrees: DEFAULT_MAX_WORKTREES,
             write_roots: None,
+            max_changed_files: default_max_changed_files(),
         }
     }
 }
@@ -65,9 +85,17 @@ impl Limits {
             ),
             Some(_) => return None,
         };
+        // maxChangedFiles — `< 1`은 1로 클램프(0이면 모든 커밋이 차단되는 자기봉쇄 방지).
+        let max_changed_files = v
+            .get("maxChangedFiles")
+            .or_else(|| v.get("max_changed_files"))
+            .and_then(serde_json::Value::as_i64)
+            .map(|n| if n < 1 { 1 } else { n as usize })
+            .unwrap_or(default_max_changed_files());
         Some(Limits {
             max_worktrees: max,
             write_roots,
+            max_changed_files,
         })
     }
 }
@@ -323,7 +351,7 @@ fn write_target_tokens(cmd: &str) -> Vec<String> {
 /// 경로가 루트 중 하나 안에 있는가(정규화 비교). `~`·상대경로는 `cwd` 기준으로 해석한다.
 fn path_within(target: &Path, roots: &[PathBuf]) -> bool {
     let abs = normalize_path(target);
-    roots.iter().any(|r| abs.starts_with(&normalize_path(r)))
+    roots.iter().any(|r| abs.starts_with(normalize_path(r)))
 }
 
 /// `.`·`..`·빈 구성요소를 접은 절대경로(심볼릭 링크는 펴지 않는다 — 파일이 아직 없을 수 있음).
@@ -417,6 +445,37 @@ mod tests {
         let d = Limits::default();
         assert_eq!(d.max_worktrees, 5);
         assert!(d.write_roots.is_none());
+    }
+
+    #[test]
+    fn limits_max_changed_files_default_clamp_and_serde_roundtrip() {
+        // 미지정 → 기본 5
+        let l = Limits::parse_json(r#"{"maxWorktrees":3}"#).unwrap();
+        assert_eq!(l.max_changed_files, 5);
+        assert_eq!(Limits::default().max_changed_files, 5);
+        // 명시 지정 → 그대로
+        let l = Limits::parse_json(r#"{"maxChangedFiles":9}"#).unwrap();
+        assert_eq!(l.max_changed_files, 9);
+        // 0·음수 → 1로 클램프
+        assert_eq!(Limits::parse_json(r#"{"maxChangedFiles":0}"#).unwrap().max_changed_files, 1);
+        assert_eq!(
+            Limits::parse_json(r#"{"maxChangedFiles":-3}"#).unwrap().max_changed_files,
+            1
+        );
+        // serde 필드 계약 — 카멜케이스 rename + 스네이크케이스 alias + 구조체 기본값 폴백
+        let from_serde: Limits = serde_json::from_str(r#"{"maxWorktrees":2,"maxChangedFiles":7}"#).unwrap();
+        assert_eq!(from_serde.max_worktrees, 2);
+        assert_eq!(from_serde.max_changed_files, 7);
+        assert_eq!(from_serde.write_roots, None);
+        let alias: Limits = serde_json::from_str(r#"{"max_changed_files":3,"write_roots":["."]}"#).unwrap();
+        assert_eq!(alias.max_changed_files, 3);
+        assert_eq!(alias.write_roots.as_deref(), Some(&[".".to_string()][..]));
+        let bare: Limits = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.max_changed_files, 5);
+        assert_eq!(bare.max_worktrees, 5);
+        // 직렬화 왕복 — 카멜케이스 키로 나간다
+        let out = serde_json::to_string(&Limits::default()).unwrap();
+        assert!(out.contains("\"maxChangedFiles\":5"), "{out}");
     }
 
     #[test]

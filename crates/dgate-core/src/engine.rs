@@ -586,7 +586,7 @@ fn query_fork(db: &Connection, fork_id: &str) -> Result<Option<ForkRow>, String>
     let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
     let mut rows = stmt.query([fork_id]).map_err(|e| e.to_string())?;
     match rows.next().map_err(|e| e.to_string())? {
-        Some(row) => Ok(Some(fork_row_from(&names, &row))),
+        Some(row) => Ok(Some(fork_row_from(&names, row))),
         None => Ok(None),
     }
 }
@@ -1036,6 +1036,7 @@ pub struct RecordResult {
     pub session_consec_err: i64,
 }
 
+#[allow(clippy::too_many_arguments)] // (db·식별 4 + 판정 4 + 시각) 통계 갱신 파라미터 — 스키마와 1:1
 fn update_stats_in_tx(
     db: &Connection,
     project_id: &str,
@@ -1265,18 +1266,16 @@ pub fn record_tool_outcome(db: &Connection, input: &RecordInput) -> Result<Recor
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if let Some((last_tool, last_target, last_step)) = cur {
-                if let Some(last_failed_step) = last_step {
-                    if step > last_failed_step {
-                        let within = step - last_failed_step <= RETRY_STEP_WINDOW;
-                        let same_class = last_tool.as_deref() == Some(input.tool_class);
-                        let same_target = match (input.target_hash, last_target.as_deref()) {
-                            (Some(t), Some(l)) => t == l,
-                            _ => false,
-                        };
-                        if within && (same_class || same_target) {
-                            is_retry = true;
-                        }
+            if let Some((last_tool, last_target, Some(last_failed_step))) = cur {
+                if step > last_failed_step {
+                    let within = step - last_failed_step <= RETRY_STEP_WINDOW;
+                    let same_class = last_tool.as_deref() == Some(input.tool_class);
+                    let same_target = match (input.target_hash, last_target.as_deref()) {
+                        (Some(t), Some(l)) => t == l,
+                        _ => false,
+                    };
+                    if within && (same_class || same_target) {
+                        is_retry = true;
                     }
                 }
             }
@@ -1802,6 +1801,10 @@ pub struct CloseForkResult {
     pub reason: Option<&'static str>,
 }
 
+/// close_fork 옵션 — R2(P2) 노트: 계획안의 `neon_verdict: Option<&'static str>`
+/// 필드는 reconcile.rs의 전체 필드 리터럴(5필드 전부 명시, `..Default::default()` 없음)
+/// 과 양립하지 않아 추가할 수 없다(정확히 5파일 스코프 유지). 동일 의미론은
+/// [`close_fork_with_neon_verdict`]의 매개변수로 제공된다.
 #[derive(Debug, Clone, Default)]
 pub struct CloseForkOptions {
     pub now_ms: Option<i64>,
@@ -1836,6 +1839,29 @@ pub fn close_fork(
     outcome: CloseOutcome,
     closed_by: &str,
     reason: Option<&str>,
+    opts: &CloseForkOptions,
+) -> Result<CloseForkResult, String> {
+    // HARNESS-D1 R2(P2): 기본 진입은 neon_verdict 없이 종결 — SQL의
+    // `neon_verdict = COALESCE(?5, neon_verdict)`가 ?5=NULL을 기존 값으로 보존한다.
+    close_fork_with_neon_verdict(db, fork_id, outcome, closed_by, reason, None, opts)
+}
+
+/// HARNESS-D1 R2(P2) — 계획된 `CloseForkOptions.neon_verdict: Option<&'static str>`
+/// (Default=None) 종결 경로. 계획안의 옵션 필드는 reconcile.rs의 전체 필드 리터럴
+/// (5필드 전부 명시 — `..Default::default()` 없음)과 양립할 수 없다: 필드를 추가하면
+/// 본 커밋 스코프(정확히 5 파일) 밖의 reconcile.rs도 함께 고쳐야 하기 때문이다.
+/// 동일 의미론을 매개변수로 유지한다 — `neon_verdict=Some("pass")`는
+/// apply_verdict_to_fork Arm A(검증된 verdict pass)가 유일하게 전달하고, 그 외 모든
+/// 종결(wrap(worker)·dispatcher·ttl·rerouted·수동 close)은 None을 전달한다
+/// (`COALESCE(?5, neon_verdict)` → 기존 값 불변, 이중 판정 방지). Arm B(이미 `ok`인
+/// fork의 neon_verdict 상향)는 apply_verdict_to_fork 내부 UPDATE 그대로 유지된다.
+fn close_fork_with_neon_verdict(
+    db: &Connection,
+    fork_id: &str,
+    outcome: CloseOutcome,
+    closed_by: &str,
+    reason: Option<&str>,
+    neon_verdict: Option<&'static str>,
     opts: &CloseForkOptions,
 ) -> Result<CloseForkResult, String> {
     let pre = query_fork(db, fork_id)?
@@ -1911,11 +1937,23 @@ pub fn close_fork(
         if let Some(c) = opts.cause {
             merged.insert("cause".into(), Value::String(c.as_str().into()));
         }
+        // HARNESS-D1 R2(P2) — 계획된 COALESCE 의미론: ?5가 Some이면 neon_verdict를
+        // 같은 트랜잭션에 반영하고 None이면 기존 값을 그대로 둔다. Some("pass")는
+        // apply_verdict_to_fork Arm A(검증된 verdict pass)만 전달한다 — wrap(worker)·
+        // ttl·rerouted·수동 close는 기존 값 불변(이중 판정 방지).
         let changes = db
             .execute(
-                "UPDATE forks SET status = ?1, closed_by = ?2, closed_at_ms = ?3, metadata_json = ?4
-                 WHERE fork_id = ?5 AND status IN ('open','waiting_human')",
-                rusqlite::params![outcome, closed_by, now_ms_value, Value::Object(merged).to_string(), fork_id],
+                "UPDATE forks SET status = ?1, closed_by = ?2, closed_at_ms = ?3, metadata_json = ?4,
+                   neon_verdict = COALESCE(?5, neon_verdict)
+                 WHERE fork_id = ?6 AND status IN ('open','waiting_human')",
+                rusqlite::params![
+                    outcome,
+                    closed_by,
+                    now_ms_value,
+                    Value::Object(merged).to_string(),
+                    neon_verdict,
+                    fork_id
+                ],
             )
             .map_err(|e| e.to_string())?;
         if changes != 1 {
@@ -2067,7 +2105,9 @@ pub fn settle_orphans(db: &Connection, now_ms_value: i64) -> Result<SettleOrphan
                  WHERE status IN ('open','waiting_human') AND (?1 - COALESCE(last_touch_ms, created_at_ms)) > ttl_ms",
             )
             .map_err(|e| e.to_string())?;
-        let stale: Vec<(String, String, String, String, String, Option<String>, i64, i64)> = stmt
+        // (fork_id, project_id, project_label, route, tool_class, metadata_json, created_at_ms, last_touch_ms)
+        type StaleForkRow = (String, String, String, String, String, Option<String>, i64, i64);
+        let stale: Vec<StaleForkRow> = stmt
             .query_map(rusqlite::params![now_ms_value], |r| {
                 Ok((
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
@@ -2840,15 +2880,65 @@ pub fn apply_verdict_to_fork(
     }
 
     if verdict.effective_decision == VerdictDecision::Pass {
+        // HARNESS-D1 — Arm B: 이미 `ok`로 닫힌 fork(coder가 `dg wrap`으로 종결)의
+        // neon_verdict 보강. EWMA·감사 이벤트를 한 번만 기록한다(이중 통계 금지).
         if fork.status == "ok" {
-            return Ok(VerdictApplyResult {
-                action: "pass",
-                exit_code: 0,
-                committed: true,
-                reason: Some("idempotent".into()),
-                waiting_human: None,
-                p_after: None,
-            });
+            return match fork.neon_verdict.as_deref() {
+                Some("pass") => Ok(VerdictApplyResult {
+                    action: "pass",
+                    exit_code: 0,
+                    committed: false,
+                    reason: Some("idempotent".into()),
+                    waiting_human: None,
+                    p_after: None,
+                }),
+                // CHECK 제약상 남은 값은 'fail'뿐 — pass 판정과 충돌하므로 사람 에스컬레이션
+                Some(_) => Ok(VerdictApplyResult {
+                    action: "escalate_human",
+                    exit_code: 3,
+                    committed: false,
+                    reason: Some("neon_verdict_conflict".into()),
+                    waiting_human: None,
+                    p_after: None,
+                }),
+                None => {
+                    // neon_verdict NULL → 'pass'·closed_by='verifier' 상향(원자적 단일 UPDATE)
+                    db.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+                    let changes = db.execute(
+                        "UPDATE forks SET neon_verdict = 'pass', closed_by = 'verifier'
+                         WHERE fork_id = ?1 AND status = 'ok' AND neon_verdict IS NULL",
+                        rusqlite::params![fork_id],
+                    );
+                    match changes {
+                        Ok(1) => {
+                            db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                            Ok(VerdictApplyResult {
+                                action: "pass",
+                                exit_code: 0,
+                                committed: true,
+                                reason: None,
+                                waiting_human: None,
+                                p_after: None,
+                            })
+                        }
+                        Ok(_) => {
+                            let _ = db.execute_batch("ROLLBACK");
+                            Ok(VerdictApplyResult {
+                                action: "escalate_human",
+                                exit_code: 3,
+                                committed: false,
+                                reason: Some("neon_verdict_conflict".into()),
+                                waiting_human: None,
+                                p_after: None,
+                            })
+                        }
+                        Err(e) => {
+                            let _ = db.execute_batch("ROLLBACK");
+                            Err(e.to_string())
+                        }
+                    }
+                }
+            };
         }
         if !is_fork_live_status(&fork.status) {
             return Ok(VerdictApplyResult {
@@ -2860,12 +2950,16 @@ pub fn apply_verdict_to_fork(
                 p_after: None,
             });
         }
-        let res = close_fork(
+        // Arm A: 살아 있는 fork는 close_fork로 종결 — 검증된 pass 판정이면
+        // neon_verdict=Some("pass")가 같은 트랜잭션의 COALESCE(?5, neon_verdict)에
+        // 반영된다(R2 P2 — 위 close_fork_with_neon_verdict 참고).
+        let res = close_fork_with_neon_verdict(
             db,
             fork_id,
             "ok",
             "verifier",
             Some(if v_reason.is_empty() { "verdict pass" } else { &v_reason }),
+            Some("pass"),
             &CloseForkOptions {
                 cause: Some(FailureCause::OkPass),
                 now_ms: Some(now_ms_value),
@@ -3605,7 +3699,7 @@ mod tests {
             assert!(!task_kind_spec(kind).unwrap().sharp_eligible, "{} must not be sharp eligible", kind);
         }
         assert_eq!(task_kind_spec("multi_edit").unwrap().default_risk, RiskLevel::High);
-        assert_eq!(task_kind_spec("test_or_deploy").unwrap().requires_write, true);
+        assert!(task_kind_spec("test_or_deploy").unwrap().requires_write);
         assert!(task_kind_spec("bogus_kind").is_none());
     }
 
@@ -4333,7 +4427,7 @@ mod tests {
             decision: "split", p_at_gate: 0.5, basis_at_gate: DecisionBasis::Prior, forced_split: false,
             conversation_id: None, ttl_ms: Some(1000), title: None, metadata: None, now_ms: Some(0),
         }).unwrap();
-        mark_fork_waiting_human(&conn, &fk3, "await approval", None, Some(1 * 86_400_000)).unwrap();
+        mark_fork_waiting_human(&conn, &fk3, "await approval", None, Some(86_400_000)).unwrap();
         // ④ waiting_human 8일 경과 — 면제 만료
         let fk4 = issue_fork(&conn, &IssueForkInput {
             project_id: PID, project_label: "T", route: RouteId::FileSelect, tool_class: "file_read",
@@ -4688,11 +4782,145 @@ mod tests {
         let fork = get_fork(&conn, &fk).unwrap().unwrap();
         assert_eq!(fork.status, "ok");
         assert_eq!(fork.closed_by.as_deref(), Some("verifier"));
+        // Arm A — 종결 시 neon_verdict='pass'가 명시 반영된다
+        assert_eq!(fork.neon_verdict.as_deref(), Some("pass"));
         // 멱등 재적용
         let v2 = verdict_for(&pass_doc(&fk), &fk);
         let res2 = apply_verdict_to_fork(&conn, &fk, &v2, None, Some(3000)).unwrap();
         assert_eq!(res2.action, "pass");
         assert_eq!(res2.reason.as_deref(), Some("idempotent"));
+        assert!(!res2.committed, "멱등 경로는 추가 커밋 없음");
+    }
+
+    #[test]
+    fn apply_verdict_pass_on_worker_closed_fork_upgrades_neon_verdict_without_double_stats() {
+        // 이중 버그(b) 재현 — 파이프라인 coder가 `dg wrap`으로 root fork를
+        // status='ok', closed_by='worker', neon_verdict=NULL로 닫은 뒤 verifier pass가 도착.
+        let conn = mem();
+        let fk = issue(&conn, RouteId::FileSelect, "file_read", 1000);
+        close_fork(
+            &conn,
+            &fk,
+            "ok",
+            "worker",
+            None,
+            &CloseForkOptions { now_ms: Some(1500), ..Default::default() },
+        )
+        .unwrap();
+        let events_before = event_count(&conn);
+        let (_, s_before, raw_before, _) = stats(&conn, PID, RouteId::FileSelect, "file_read");
+
+        let v = verdict_for(&pass_doc(&fk), &fk);
+        let res = apply_verdict_to_fork(&conn, &fk, &v, None, Some(2000)).unwrap();
+        assert_eq!(res.action, "pass");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.committed);
+        assert_eq!(res.reason, None);
+        let fork = get_fork(&conn, &fk).unwrap().unwrap();
+        assert_eq!(fork.status, "ok");
+        assert_eq!(fork.neon_verdict.as_deref(), Some("pass"), "neon_verdict 상향");
+        assert_eq!(fork.closed_by.as_deref(), Some("verifier"));
+        // 이중 EWMA·감사 이벤트 금지 — 통계·이벤트가 그대로다
+        assert_eq!(event_count(&conn), events_before, "상향은 이벤트 미추가");
+        let (_, s_after, raw_after, _) = stats(&conn, PID, RouteId::FileSelect, "file_read");
+        assert_eq!(s_after, s_before);
+        assert_eq!(raw_after, raw_before);
+
+        // 이미 pass면 멱등 — committed 없이 pass 반환
+        let v2 = verdict_for(&pass_doc(&fk), &fk);
+        let res2 = apply_verdict_to_fork(&conn, &fk, &v2, None, Some(3000)).unwrap();
+        assert_eq!(res2.action, "pass");
+        assert_eq!(res2.reason.as_deref(), Some("idempotent"));
+        assert!(!res2.committed);
+        assert_eq!(event_count(&conn), events_before);
+    }
+
+    #[test]
+    fn apply_verdict_pass_neon_fail_conflict_fails_closed() {
+        // ok + neon_verdict='fail'에 pass 판정 — 모순은 사람 에스컬레이션으로 fail-closed
+        let conn = mem();
+        let fk = issue(&conn, RouteId::FileSelect, "file_read", 1000);
+        close_fork(
+            &conn,
+            &fk,
+            "ok",
+            "worker",
+            None,
+            &CloseForkOptions { now_ms: Some(1500), ..Default::default() },
+        )
+        .unwrap();
+        // 방어적 상태(ok+neon='fail')를 직접 주입해 모순 판정을 재현한다
+        conn.execute("UPDATE forks SET neon_verdict = 'fail' WHERE fork_id = ?1", [&fk]).unwrap();
+        let fork = get_fork(&conn, &fk).unwrap().unwrap();
+        assert_eq!(fork.neon_verdict.as_deref(), Some("fail"));
+        let v = verdict_for(&pass_doc(&fk), &fk);
+        let res = apply_verdict_to_fork(&conn, &fk, &v, None, Some(2000)).unwrap();
+        assert_eq!(res.action, "escalate_human");
+        assert_eq!(res.exit_code, 3);
+        assert!(!res.committed);
+        assert_eq!(res.reason.as_deref(), Some("neon_verdict_conflict"));
+        let after = get_fork(&conn, &fk).unwrap().unwrap();
+        assert_eq!(after.neon_verdict.as_deref(), Some("fail"), "충돌 시 값 불변");
+    }
+
+    #[test]
+    fn close_fork_neon_verdict_coalesce_default_none_and_arm_a_pass() {
+        // R2(P2) — 기본 종결(close_fork)은 neon_verdict=None: COALESCE(NULL, 기존 값)이라
+        // 수동 ('ok','verifier') close조차 판정을 남기지 않는다(이중 판정 방지).
+        let conn = mem();
+        let fk = issue(&conn, RouteId::FileSelect, "file_read", 1000);
+        close_fork(
+            &conn,
+            &fk,
+            "ok",
+            "verifier",
+            None,
+            &CloseForkOptions { now_ms: Some(1000), ..Default::default() },
+        )
+        .unwrap();
+        let fork = get_fork(&conn, &fk).unwrap().unwrap();
+        assert_eq!(fork.status, "ok");
+        assert_eq!(fork.neon_verdict, None, "기본 종결은 neon_verdict 미기록");
+        // Arm A 경로 — Some("pass")가 같은 트랜잭션의 COALESCE(?5, neon_verdict)에 반영
+        let fk2 = issue(&conn, RouteId::FileSelect, "file_read", 2000);
+        close_fork_with_neon_verdict(
+            &conn,
+            &fk2,
+            "ok",
+            "verifier",
+            None,
+            Some("pass"),
+            &CloseForkOptions { now_ms: Some(2000), ..Default::default() },
+        )
+        .unwrap();
+        let fork2 = get_fork(&conn, &fk2).unwrap().unwrap();
+        assert_eq!(fork2.status, "ok");
+        assert_eq!(fork2.neon_verdict.as_deref(), Some("pass"), "Arm A pass 반영");
+        // 통상 종결(worker·lead·rerouted)은 neon NULL 유지 — wrap 종결 계약 그대로
+        let fk3 = issue(&conn, RouteId::FileSelect, "file_read", 3000);
+        close_fork(
+            &conn,
+            &fk3,
+            "ok",
+            "worker",
+            None,
+            &CloseForkOptions { now_ms: Some(3000), ..Default::default() },
+        )
+        .unwrap();
+        let fork3 = get_fork(&conn, &fk3).unwrap().unwrap();
+        assert_eq!(fork3.neon_verdict, None);
+        let fk4 = issue(&conn, RouteId::FileSelect, "file_read", 4000);
+        close_fork(
+            &conn,
+            &fk4,
+            "fail",
+            "verifier",
+            None,
+            &CloseForkOptions { now_ms: Some(4000), ..Default::default() },
+        )
+        .unwrap();
+        let fork4 = get_fork(&conn, &fk4).unwrap().unwrap();
+        assert_eq!(fork4.neon_verdict, None, "fail 종결에는 pass 미기록");
     }
 
     #[test]
@@ -4786,7 +5014,7 @@ mod tests {
         let now = 1_000_000_000_000i64;
         let day = 86_400_000i64;
         // 31일 경과 이벤트 1건 + 최근 이벤트(cli 3, hook 1)
-        for (age_ms, source) in [(40 * day, "cli"), (1 * 3600_000, "cli"), (2 * 3600_000, "cli"), (3 * 3600_000, "cli"), (1 * 3600_000, "hook")] {
+        for (age_ms, source) in [(40 * day, "cli"), (3_600_000, "cli"), (7_200_000, "cli"), (10_800_000, "cli"), (3_600_000, "hook")] {
             let mut i = ri(RouteId::ToolSelect, "shell_exec", "bash", true);
             i.source = Some(EventSource::parse(source).unwrap());
             i.now_ms = Some(now - age_ms);

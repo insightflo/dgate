@@ -751,16 +751,26 @@ fn glob_to_regex(pattern: &str) -> Option<regex::Regex> {
     regex::Regex::new(&re).ok()
 }
 
-/// 스코프 매칭 — 패턴 자체 또는 `pattern/**`(하위 전체)에 걸리면 도메인 안.
-/// `crates/*` 스코프는 `crates/dgate-core` 뿐 아니라 그 아래 모든 파일도 포함한다.
+/// 스코프 매칭 — 쉼표로 구분된 다중 glob 각각에 대해 패턴 자체 또는 `pattern/**`
+/// (하위 전체)에 걸리면 도메인 안. 빈 세그먼트는 무시하고 Windows 경로 구분자(`\`)는
+/// `/`로 정규화한다(크로스플랫폼 패리티). `crates/*` 스코프는 `crates/dgate-core`
+/// 뿐 아니라 그 아래 모든 파일도 포함한다.
 fn path_in_scope(scope_glob: &str, path: &str) -> bool {
-    let matched = glob_to_regex(scope_glob).map(|r| r.is_match(path)).unwrap_or(false);
-    if matched {
-        return true;
-    }
-    glob_to_regex(&format!("{scope_glob}/**"))
-        .map(|r| r.is_match(path))
-        .unwrap_or(false)
+    let path_norm = path.replace('\\', "/");
+    scope_glob
+        .split(',')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| {
+            let seg_norm = seg.replace('\\', "/");
+            let matched = glob_to_regex(&seg_norm)
+                .map(|r| r.is_match(&path_norm))
+                .unwrap_or(false);
+            matched
+                || glob_to_regex(&format!("{seg_norm}/**"))
+                    .map(|r| r.is_match(&path_norm))
+                    .unwrap_or(false)
+        })
 }
 
 /// `--scope "<glob>"` 영역 가드 — 대상 경로 중 도메인 밖 파일을 경고 목록으로 반환한다.
@@ -769,15 +779,238 @@ fn path_in_scope(scope_glob: &str, path: &str) -> bool {
 pub fn check_scope_glob(scope_glob: &str, target_paths: &[&str]) -> Vec<String> {
     let mut warnings = Vec::new();
     for raw in target_paths {
-        // `./crates/x` 같은 앞 경로 접두 정규화 — 상대 표기 차이로 오경고하지 않는다.
-        let path = raw.strip_prefix("./").unwrap_or(raw);
-        if !path_in_scope(scope_glob, path) {
+        // `./crates/x`·`crates\x` 같은 표기 차이 정규화 — 상대 표기·OS 차이로 오경고하지 않는다.
+        let mut path = raw.replace('\\', "/");
+        while let Some(stripped) = path.strip_prefix("./") {
+            path = stripped.to_string();
+        }
+        if !path_in_scope(scope_glob, &path) {
             warnings.push(format!(
                 "scope {scope_glob:?} 도메인 밖 경로: {path}"
             ));
         }
     }
     warnings
+}
+
+// ---------- 프리커밋 스코프 게이트 (HARNESS-D1, 순수 판정) ----------
+
+/// 스코프 게이트 입력 — 커밋된 경로·`git status --porcelain -z` 경로·추가된 diff 라인을
+/// 외부(git)에서 수집해 주입한다. 판정 자체는 순수 함수다(파일 IO·프로세스 없음).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeGateInput {
+    /// `--scope` 다중 glob(쉼표 구분). `None`이면 스코프 일치 검사를 건너뛴다.
+    pub scope_glob: Option<String>,
+    /// `.herdr/limits.json` maxChangedFiles(기본 5, `< 1`은 1로 클램프된 값).
+    pub max_changed_files: usize,
+    /// 코더 시작 전 HEAD 대비 새로 커밋된 경로(`git diff --name-only <base>..HEAD`).
+    pub committed_paths: Vec<String>,
+    /// 작업트리 변경(porcelain) 경로 — 리네임 원본 포함.
+    pub porcelain_paths: Vec<String>,
+    /// 추가된 diff 라인 `(파일, 라인 본문)` — 비밀·개인 경로 누출 스캔 대상.
+    pub added_diff_lines: Vec<(String, String)>,
+}
+
+impl Default for ScopeGateInput {
+    fn default() -> Self {
+        ScopeGateInput {
+            scope_glob: None,
+            max_changed_files: 5,
+            committed_paths: Vec::new(),
+            porcelain_paths: Vec::new(),
+            added_diff_lines: Vec::new(),
+        }
+    }
+}
+
+/// 스코프 게이트 위반 — 비밀 바이트는 절대 담지 않는다(leak은 pattern ID + 파일만).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopeGateViolation {
+    /// (a) 스코프 glob 도메인 밖 경로
+    OutOfScope { path: String },
+    /// (b) 변경 파일 상한 초과
+    TooManyChangedFiles { count: usize, max_changed_files: usize },
+    /// (c) 금지 파일(.env·*.pem·node_modules 등)
+    ForbiddenPath { path: String },
+    /// (d) 추가 라인의 자격 증명·개인 홈 경로 누출 — pattern ID + 파일만 보고한다
+    Leak { pattern_id: &'static str, file: String },
+}
+
+impl ScopeGateViolation {
+    /// 사람이 읽는 요약 — leak은 패턴 ID·파일명만(비밀 바이트 금지).
+    fn describe(&self) -> String {
+        match self {
+            ScopeGateViolation::OutOfScope { path } => format!("out_of_scope: {path}"),
+            ScopeGateViolation::TooManyChangedFiles { count, max_changed_files } => {
+                format!("too_many_changed_files: {count} > {max_changed_files}")
+            }
+            ScopeGateViolation::ForbiddenPath { path } => format!("forbidden_path: {path}"),
+            ScopeGateViolation::Leak { pattern_id, file } => {
+                format!("leak: pattern={pattern_id} file={file} (해당 라인 미출력)")
+            }
+        }
+    }
+}
+
+/// 스코프 게이트 판정 — `allowed`가 false면 `guard_message`(2행 `[Guard]\nFix:` 형식)가 채워진다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeGateVerdict {
+    pub allowed: bool,
+    /// `.herdr/**` 제외 후 스테이징 대상 경로(정렬·중복 제거) — `git add --`에 그대로 쓴다.
+    pub stageable_paths: Vec<String>,
+    /// `.herdr/**` 제외 후 총 변경 경로(committed ∪ stageable, 중복 제거)
+    pub total_changed_paths: Vec<String>,
+    pub violations: Vec<ScopeGateViolation>,
+    pub guard_message: Option<String>,
+}
+
+/// 경로 정규화 — `\`→`/`, 선행 `./` 접기(반복 허용), 공백 제거.
+fn normalize_gate_path(raw: &str) -> String {
+    let mut p = raw.trim().replace('\\', "/");
+    while let Some(stripped) = p.strip_prefix("./") {
+        p = stripped.to_string();
+    }
+    p
+}
+
+/// `.herdr` 내부 경로(파이프라인 산출물 — 컨텍스트 맵·봉인·상태) 여부.
+fn is_herdr_path(p: &str) -> bool {
+    p == ".herdr" || p.starts_with(".herdr/")
+}
+
+/// 금지 파일 — 자격 증명·키·DB·OS 잔해·의존성 트리·운영 디렉터리.
+fn is_forbidden_path(p: &str) -> bool {
+    let base = p.rsplit('/').next().unwrap_or(p);
+    if base == ".env" || base == ".DS_Store" || base.starts_with(".env.") {
+        return true;
+    }
+    if base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".sqlite")
+        || base.ends_with(".sqlite3")
+    {
+        return true;
+    }
+    p.split('/')
+        .any(|seg| seg == "node_modules" || seg == "_ops")
+}
+
+/// 누출 패턴 — (pattern ID, 정규식). 매칭된 비밀 바이트는 절대 출력하지 않는다.
+fn leak_patterns() -> &'static Vec<(&'static str, regex::Regex)> {
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<Vec<(&'static str, regex::Regex)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            ("private_key", r"BEGIN [A-Z ]*PRIVATE KEY"),
+            ("aws_access_key_id", r"AKIA[0-9A-Z]{16}"),
+            ("github_pat", r"ghp_[A-Za-z0-9]{36}"),
+            ("github_fine_grained_pat", r"github_pat_[A-Za-z0-9_]{22,}"),
+            ("pcp_token", r"pcp_[A-Za-z0-9_-]{16,}"),
+            ("sk_api_key", r"sk-[A-Za-z0-9_-]{20,}"),
+            ("npm_auth_token", r"_authToken\s*="),
+            ("personal_home_path", r"/Users/[^/\s]+/"),
+        ]
+        .iter()
+        .filter_map(|(id, re)| regex::Regex::new(re).ok().map(|r| (*id, r)))
+        .collect()
+    })
+}
+
+/// 순수 스코프 게이트 판정 — 4개 불변식을 검사한다:
+/// (a) 스코프 glob 설정 시 모든 변경 경로가 도메인 안,
+/// (b) `max_changed_files` 상한,
+/// (c) 금지 파일 없음,
+/// (d) 추가 라인에 자격 증명·개인 홈 경로 없음(비밀 바이트는 미출력).
+/// `.herdr/**` 내부 경로는 스테이징·카운트·검사 전부에서 제외한다.
+pub fn evaluate_scope_gate(input: &ScopeGateInput) -> ScopeGateVerdict {
+    // 1) 정규화 + `.herdr/**` 분리
+    let committed: Vec<String> = input
+        .committed_paths
+        .iter()
+        .map(|p| normalize_gate_path(p))
+        .filter(|p| !is_herdr_path(p))
+        .collect();
+    let stageable: Vec<String> = input
+        .porcelain_paths
+        .iter()
+        .map(|p| normalize_gate_path(p))
+        .filter(|p| !is_herdr_path(p))
+        .collect();
+
+    // 2) 총 변경 경로 = committed ∪ stageable(정렬·중복 제거)
+    let mut total: Vec<String> = committed.clone();
+    total.extend(stageable.iter().cloned());
+    total.sort();
+    total.dedup();
+
+    let mut violations: Vec<ScopeGateViolation> = Vec::new();
+
+    // (a) 스코프 일치
+    if let Some(scope) = input.scope_glob.as_deref().filter(|s| !s.trim().is_empty()) {
+        for p in &total {
+            if !path_in_scope(scope, p) {
+                violations.push(ScopeGateViolation::OutOfScope { path: p.clone() });
+            }
+        }
+    }
+
+    // (b) 상한 — max_changed_files는 이미 limits에서 1 이상으로 클램프된 값
+    let max = input.max_changed_files.max(1);
+    if total.len() > max {
+        violations.push(ScopeGateViolation::TooManyChangedFiles {
+            count: total.len(),
+            max_changed_files: max,
+        });
+    }
+
+    // (c) 금지 파일
+    for p in &total {
+        if is_forbidden_path(p) {
+            violations.push(ScopeGateViolation::ForbiddenPath { path: p.clone() });
+        }
+    }
+
+    // (d) 추가 라인 누출 스캔 — pattern ID + 파일만(비밀 바이트 절대 미포함)
+    let mut leak_seen: std::collections::BTreeSet<(&'static str, String)> =
+        std::collections::BTreeSet::new();
+    for (file, line) in &input.added_diff_lines {
+        if is_herdr_path(&normalize_gate_path(file)) {
+            continue;
+        }
+        for (id, re) in leak_patterns() {
+            if re.is_match(line) && leak_seen.insert((*id, file.clone())) {
+                violations.push(ScopeGateViolation::Leak {
+                    pattern_id: id,
+                    file: file.clone(),
+                });
+            }
+        }
+    }
+
+    let mut stageable_sorted = stageable;
+    stageable_sorted.sort();
+    stageable_sorted.dedup();
+
+    let allowed = violations.is_empty();
+    let guard_message = if allowed {
+        None
+    } else {
+        let summary = violations
+            .iter()
+            .map(|v| v.describe())
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(format!(
+            "[Guard] scope_gate blocked: {summary}\nFix: 스코프 glob 내 파일만 변경하고 maxChangedFiles 상한 이내로 유지하며 금지 파일(.env·*.pem·node_modules 등)과 추가 라인의 비밀·개인 경로를 제거한 뒤 재커밋하라 (상한은 .herdr/limits.json maxChangedFiles로 조정)"
+        ))
+    };
+    ScopeGateVerdict {
+        allowed,
+        stageable_paths: stageable_sorted,
+        total_changed_paths: total,
+        violations,
+        guard_message,
+    }
 }
 
 // ---------- 상태 파일 영속화 ----------
@@ -1067,7 +1300,7 @@ mod tests {
         let _ = a;
     }
 
-    // 5) 스코프 가드 — 도메인 내 통과·도메인 외 경고
+    // 5) 스코프 가드 — 도메인 내 통과·도메인 외 경고·다중 glob·경로 정규화
     #[test]
     fn scope_glob_check() {
         // `crates/*` 스코프는 하위 재귀도 도메인 안
@@ -1099,6 +1332,165 @@ mod tests {
         let warns = check_scope_glob("[unclosed", &["anything.rs"]);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("anything.rs"));
+
+        // 다중 glob(쉼표) — 어느 한 세그먼트에라도 걸리면 도메인 안
+        let warns = check_scope_glob("crates/*,server/*", &["crates/a/x.rs", "server/y.ts", "docs/z.md"]);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("docs/z.md"));
+        // 빈 세그먼트는 무시 + Windows 구분자 정규화
+        let warns = check_scope_glob(" , crates/* ,", &["crates/a/x.rs", "docs/z.md"]);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("docs/z.md"));
+        assert!(check_scope_glob("crates/*", &["crates\\a\\x.rs"]).is_empty(), "\\ 구분자 정규화");
+    }
+
+    // 5b) 프리커밋 스코프 게이트 — 순수 판정 4대 불변식 + `.herdr` 제외
+    #[test]
+    fn scope_gate_allows_in_scope_and_excludes_herdr() {
+        let input = ScopeGateInput {
+            scope_glob: Some("crates/**".to_string()),
+            max_changed_files: 5,
+            committed_paths: vec!["crates/dgate-core/src/lib.rs".to_string()],
+            porcelain_paths: vec![
+                "./crates/dgate-cli/src/main.rs".to_string(),
+                ".herdr/context/fk-map.md".to_string(),
+                ".herdr\\verify\\fk-seal.json".to_string(),
+                "crates\\dgate-cli\\src\\util.rs".to_string(),
+            ],
+            added_diff_lines: vec![("crates/dgate-cli/src/main.rs".to_string(), "fn main() {}".to_string())],
+        };
+        let v = evaluate_scope_gate(&input);
+        assert!(v.allowed, "위반: {:?}", v.violations);
+        assert_eq!(
+            v.stageable_paths,
+            vec!["crates/dgate-cli/src/main.rs".to_string(), "crates/dgate-cli/src/util.rs".to_string()],
+            ".herdr는 스테이징 제외 + 정렬"
+        );
+        assert_eq!(v.total_changed_paths.len(), 3, "committed 1 + stageable 2");
+        assert_eq!(v.guard_message, None);
+        // 스코프 미설정 → 도메인 검사 생략(나머지 불변식은 그대로)
+        let v2 = evaluate_scope_gate(&ScopeGateInput {
+            scope_glob: None,
+            committed_paths: vec!["docs/x.md".to_string()],
+            ..input.clone()
+        });
+        assert!(v2.allowed);
+    }
+
+    #[test]
+    fn scope_gate_blocks_out_of_scope_and_forbidden_and_cap() {
+        // (a) 도메인 밖 + committed 경로 포함(union 검사)
+        let input = ScopeGateInput {
+            scope_glob: Some("crates/**".to_string()),
+            max_changed_files: 5,
+            committed_paths: vec!["docs/plan.md".to_string(), "crates/a.rs".to_string()],
+            porcelain_paths: vec!["server/b.ts".to_string()],
+            added_diff_lines: vec![],
+        };
+        let v = evaluate_scope_gate(&input);
+        assert!(!v.allowed);
+        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope { path: "docs/plan.md".to_string() }));
+        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope { path: "server/b.ts".to_string() }));
+        let msg = v.guard_message.clone().unwrap();
+        assert!(msg.starts_with("[Guard] scope_gate blocked:"), "{msg}");
+        assert!(msg.contains('\n'), "2행 가드 형식: {msg}");
+        let fix = msg.lines().nth(1).unwrap();
+        assert!(fix.starts_with("Fix: "), "Fix: 접두: {fix}");
+
+        // (b) 상한 초과 — 6건 > 5(스코프는 통과로 만들어 cap만 보게 한다)
+        let paths: Vec<String> = (0..6).map(|i| format!("crates/m{i}.rs")).collect();
+        let input = ScopeGateInput {
+            scope_glob: Some("crates/**".to_string()),
+            max_changed_files: 5,
+            committed_paths: paths.clone(),
+            porcelain_paths: vec![],
+            added_diff_lines: vec![],
+        };
+        let v = evaluate_scope_gate(&input);
+        assert!(!v.allowed);
+        assert!(v.violations.contains(&ScopeGateViolation::TooManyChangedFiles { count: 6, max_changed_files: 5 }));
+        // 중복 경로는 1건으로 센다(union dedup)
+        let input = ScopeGateInput {
+            committed_paths: paths[..5].to_vec(),
+            porcelain_paths: paths[..5].to_vec(),
+            ..input
+        };
+        let v = evaluate_scope_gate(&input);
+        assert!(v.allowed, "중복 제거 후 상한 내: {:?}", v.violations);
+
+        // (c) 금지 파일 — 전부 차단
+        for bad in [
+            ".env",
+            ".env.local",
+            "config/prod.pem",
+            "secrets/api.key",
+            "data/main.sqlite",
+            "data/main.sqlite3",
+            ".DS_Store",
+            "node_modules/pkg/index.js",
+            "_ops/deploy.sh",
+            "app/node_modules/x.js",
+        ] {
+            let input = ScopeGateInput {
+                scope_glob: None,
+                max_changed_files: 5,
+                committed_paths: vec![],
+                porcelain_paths: vec![bad.to_string()],
+                added_diff_lines: vec![],
+            };
+            let v = evaluate_scope_gate(&input);
+            assert!(!v.allowed, "금지 파일 {bad}은 차단");
+            assert!(v.violations.contains(&ScopeGateViolation::ForbiddenPath { path: bad.to_string() }));
+        }
+    }
+
+    #[test]
+    fn scope_gate_blocks_added_line_leaks_without_secret_bytes() {
+        let leaks: Vec<(&str, &str)> = vec![
+            ("private_key", "-----BEGIN RSA PRIVATE KEY-----"),
+            ("aws_access_key_id", "aws_key = AKIAIOSFODNN7EXAMPLE"),
+            ("github_pat", "token = ghp_0123456789abcdefghijklmnopqrstuvwxyz"),
+            ("sk_api_key", "api: sk-0123456789abcdefghij0123456789"),
+            ("npm_auth_token", "//registry.npmjs.org/:_authToken=secret"),
+            ("personal_home_path", "see /Users/alice/secret/notes.md"),
+        ];
+        for (id, line) in leaks {
+            let input = ScopeGateInput {
+                added_diff_lines: vec![("src/config.rs".to_string(), line.to_string())],
+                ..Default::default()
+            };
+            let v = evaluate_scope_gate(&input);
+            assert!(!v.allowed, "누출 패턴 {id} 차단");
+            let has = v.violations.iter().any(|x| {
+                matches!(x, ScopeGateViolation::Leak { pattern_id, file } if *pattern_id == id && file == "src/config.rs")
+            });
+            assert!(has, "패턴 {id} 미검출: {:?}", v.violations);
+            let msg = v.guard_message.unwrap_or_default();
+            assert!(msg.contains(&format!("pattern={id}")), "{msg}");
+            assert!(!msg.contains(line), "비밀 바이트는 가드 메시지에 미포함: {msg}");
+        }
+        // github fine-grained·pcp 패턴
+        for (id, line) in [
+            ("github_fine_grained_pat", "github_pat_11ABCDEFG0123456789012345678"),
+            ("pcp_token", "pcp_0123456789abcdefXYZ_w"),
+        ] {
+            let input = ScopeGateInput {
+                added_diff_lines: vec![("a.txt".to_string(), line.to_string())],
+                ..Default::default()
+            };
+            assert!(!evaluate_scope_gate(&input).allowed, "패턴 {id}");
+        }
+        // 무해한 라인은 통과
+        let ok = ScopeGateInput {
+            added_diff_lines: vec![
+                ("src/a.rs".to_string(), "let x = 1; // sk-short".to_string()),
+                ("src/a.rs".to_string(), "path = \"/usr/local/share\"".to_string()),
+                (".herdr/context/fk-map.md".to_string(), "leak ghp_0123456789abcdefghijklmnopqrstuvwxyz here".to_string()),
+            ],
+            ..Default::default()
+        };
+        let v = evaluate_scope_gate(&ok);
+        assert!(v.allowed, "무해 라인 통과: {:?}", v.violations);
     }
 
     // 6) 상태 파일 저장·회독 라운드트립
