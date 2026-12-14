@@ -828,12 +828,122 @@ pub fn restore_worktree_checkpoint(checkpoint_dir: &Path, target_worktree_dir: &
 
 // ---------- B4 삭제 게이트: safe_remove_worktree (절대 불변식) ----------
 
+fn canonical_or_original(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn candidate_path_matches(candidate: &str, target: &Path, base_dir: &Path) -> bool {
+    if candidate.len() > 4096 || candidate.contains('\0') {
+        return false;
+    }
+    let raw = PathBuf::from(candidate);
+    let absolute = if raw.is_absolute() { raw } else { base_dir.join(raw) };
+    canonical_or_original(&absolute) == *target
+}
+
+fn string_references_worktree(text: &str, target: &Path, base_dir: &Path) -> bool {
+    if candidate_path_matches(text, target, base_dir) {
+        return true;
+    }
+    text.split_whitespace().any(|token| {
+        let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        !cleaned.is_empty() && candidate_path_matches(cleaned, target, base_dir)
+    })
+}
+
+fn pipeline_file_references_worktree(path: &Path, target: &Path, repo_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let phase = value.get("phase").and_then(serde_json::Value::as_str).unwrap_or("");
+    if matches!(phase, "ready_pr" | "escalated" | "failed") {
+        return None;
+    }
+    let mut strings = Vec::new();
+    collect_json_strings(&value, &mut strings);
+    if strings.iter().any(|text| string_references_worktree(text, target, repo_dir)) {
+        Some(if phase.is_empty() { "unknown".to_string() } else { phase.to_string() })
+    } else {
+        None
+    }
+}
+
+fn closeout_guard_errors(repo_dir: &Path, worktree_dir: &Path) -> Vec<String> {
+    let target = canonical_or_original(worktree_dir);
+    let repo_abs = canonical_or_original(repo_dir);
+    let mut errors = Vec::new();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd = canonical_or_original(&cwd);
+        if path_within(&cwd, &target) {
+            errors.push(format!(
+                "[Guard] worktree_remove_blocked: shell cwd {} is inside target worktree {}
+Fix: cd outside the target worktree and rerun dg worktree remove",
+                cwd.display(),
+                target.display()
+            ));
+        }
+    }
+
+    let pipelines_dir = repo_abs.join(".herdr").join("pipelines");
+    if let Ok(entries) = fs::read_dir(&pipelines_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for file in files {
+            if let Some(phase) = pipeline_file_references_worktree(&file, &target, &repo_abs) {
+                errors.push(format!(
+                    "[Guard] worktree_remove_blocked: non-terminal pipeline {} (phase {}) references target worktree {}
+Fix: move the pipeline to a terminal phase (ready_pr/escalated/failed) or remove the stale pipeline state after preserving its handoff, then rerun dg worktree remove",
+                    file.display(),
+                    phase,
+                    target.display()
+                ));
+            }
+        }
+    }
+    errors
+}
+
 /// 체크포인트 게이트 경유 워크트리 삭제 — 이 함수가 저장소 내 `git worktree remove`를
 /// 호출하는 유일한 지점이다. 저장([`create_worktree_checkpoint`])과 검증
 /// ([`verify_worktree_checkpoint`]) 양쪽 모두 통과하기 전에는 삭제 호출에 도달할 수
 /// 없다(우회 플래그 없음). 게이트 거부는 `{ removed: false, exit_code: 4 }`로 즉시
 /// 반환하며 워크트리를 건드리지 않는다.
 pub fn safe_remove_worktree(input: &SafeRemoveInput) -> SafeRemoveResult {
+    let closeout_errors = closeout_guard_errors(input.repo_dir, input.worktree_dir);
+    if !closeout_errors.is_empty() {
+        return SafeRemoveResult {
+            removed: false,
+            exit_code: 4,
+            checkpoint_dir: None,
+            errors: closeout_errors,
+        };
+    }
+
     let ck = create_worktree_checkpoint(&CreateCheckpointInput {
         repo_dir: input.repo_dir,
         worktree_dir: input.worktree_dir,
@@ -938,7 +1048,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&wt.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(wt.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
             std::os::unix::fs::symlink("notes/draft.txt", wt.join("link.txt")).unwrap();
         }
         wt
@@ -1142,9 +1252,76 @@ mod tests {
         git_ok(&repo, &["worktree", "add", "-b", "coder-3-target", &target.to_string_lossy()]);
         let rr = restore_worktree_checkpoint(&ckpt_dir, &target);
         assert!(!rr.restored, "변조 체크포인트 복원 거부");
-        assert!(!base.join("escape.txt").exists() || fs::read_to_string(&base.join("escape.txt")).unwrap() == "escaped-payload\n");
+        assert!(!base.join("escape.txt").exists() || fs::read_to_string(base.join("escape.txt")).unwrap() == "escaped-payload\n");
         assert!(!target.join("escape.txt").exists(), "타깃 워크트리 내부에도 escape.txt 없음");
         assert!(wt.join("base.txt").exists(), "원본 워크트리는 무사");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_within_and_terminal_pipeline_phase_helpers() {
+        let root = Path::new("/tmp/example-worktree");
+        assert!(path_within(root, root));
+        assert!(path_within(&root.join("src"), root));
+        assert!(!path_within(Path::new("/tmp/example-worktree-other"), root));
+        for terminal in ["ready_pr", "escalated", "failed"] {
+            let json = serde_json::json!({"phase": terminal, "worktree_path": root});
+            let mut strings = Vec::new();
+            collect_json_strings(&json, &mut strings);
+            assert!(strings.iter().any(|s| s == terminal));
+        }
+    }
+
+    #[test]
+    fn closeout_pipeline_guard_blocks_nonterminal_and_allows_terminal_without_checkpoint_residue() {
+        let base = temp_dir("ckpt-closeout");
+        let repo = init_repo(&base);
+        let wt = add_worktree_with_dirty_state(&repo, "coder-closeout");
+        let ckpt_root = base.join("ckpt");
+        let pipelines = repo.join(".herdr").join("pipelines");
+        fs::create_dir_all(&pipelines).unwrap();
+        let wt_canon = fs::canonicalize(&wt).unwrap();
+        let state_path = pipelines.join("run-closeout.json");
+        let write_state = |phase: &str| {
+            fs::write(
+                &state_path,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "run_id": "run-closeout",
+                    "phase": phase,
+                    "worktree_path": wt_canon,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        write_state("coder_running");
+        let blocked = safe_remove_worktree(&SafeRemoveInput {
+            repo_dir: &repo,
+            worktree_dir: &wt,
+            run_id: "run-closeout-remove",
+            worktree_name: None,
+            checkpoint_root: Some(&ckpt_root),
+            force_git_remove: true,
+        });
+        assert!(!blocked.removed);
+        assert_eq!(blocked.exit_code, 4);
+        assert!(blocked.errors.iter().any(|e| e.starts_with("[Guard] worktree_remove_blocked:") && e.contains("Fix:")), "{:?}", blocked.errors);
+        assert!(wt.exists(), "차단된 worktree는 보존");
+        assert!(!ckpt_root.join("run-closeout-remove").exists(), "pre-checkpoint guard는 체크포인트 잔여물을 만들지 않는다");
+
+        write_state("ready_pr");
+        let allowed = safe_remove_worktree(&SafeRemoveInput {
+            repo_dir: &repo,
+            worktree_dir: &wt,
+            run_id: "run-closeout-remove",
+            worktree_name: None,
+            checkpoint_root: Some(&ckpt_root),
+            force_git_remove: true,
+        });
+        assert!(allowed.removed, "terminal phase는 허용: {:?}", allowed.errors);
+        assert!(!wt.exists());
         let _ = fs::remove_dir_all(&base);
     }
 
