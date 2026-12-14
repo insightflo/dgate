@@ -647,39 +647,59 @@ fn verifier_prompt(state: &PipelineState, verdict_path: &Path) -> String {
 /// 검증자 내부 argv — spec 계약: `pi [--provider <roster_provider>] --model <verifier_model>
 /// --no-session --no-extensions --no-mcp --no-skills --mode json -p <prompt>`
 /// (`pi`는 `--no-approve` 미지원, `--mode json` 스트리밍으로 무출력 stall 오탐 방지).
+/// HARNESS-D1: 로스터 검증 슬롯이 Claude/Codex로 설정되면 `build_worker_command`로
+/// 조립하고 클린룸 플래그를 주입한다. 기본 Pi 경로는 기존 argv를 비트 단위로
+/// 유지한다(Pi 클린룸 플래그는 이미 전부 포함 — 주입 결과 불변).
 fn verifier_inner_argv(cfg: &ExecConfig, state: &PipelineState, verdict_path: &Path) -> Vec<String> {
+    let prompt = verifier_prompt(state, verdict_path);
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
     let (_name, profile, _fb) =
         roster::resolve_roster_profile(&loaded.config, &loaded.config.default_profile);
-    let provider = profile
-        .roles
-        .get(&roster::RoleSlot::Verifier)
-        .and_then(|s| s.provider.clone())
-        .filter(|p| !p.trim().is_empty());
-    let mut a = vec![roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None)];
-    if let Some(p) = provider {
-        a.push("--provider".to_string());
-        a.push(p);
+    let spec = profile.roles.get(&roster::RoleSlot::Verifier);
+    match spec.map(|s| s.cli) {
+        Some(c @ (roster::WorkerCliKind::Claude | roster::WorkerCliKind::Codex)) => {
+            // 로스터 오버라이드 — 검증 슬롯의 cli 종류를 존중한다
+            let argv = roster::build_worker_command(
+                spec.expect("checked above"),
+                &roster::BuildWorkerCommandOptions {
+                    prompt: &prompt,
+                    role_brief_path: None,
+                    interactive: false,
+                },
+            );
+            apply_clean_room_flags(c, "verifier", argv)
+        }
+        _ => {
+            // 기본 Pi 계약(프로바이더는 검증 슬롯 설정 우선) — dry-run 출력 불변
+            let provider = spec
+                .and_then(|s| s.provider.clone())
+                .filter(|p| !p.trim().is_empty());
+            let mut a = vec![roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None)];
+            if let Some(p) = provider {
+                a.push("--provider".to_string());
+                a.push(p);
+            }
+            if !state.verifier_model.is_empty() {
+                a.push("--model".to_string());
+                a.push(state.verifier_model.clone());
+            }
+            a.extend(
+                [
+                    "--no-session",
+                    "--no-extensions",
+                    "--no-mcp",
+                    "--no-skills",
+                    "--mode",
+                    "json",
+                    "-p",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+            a.push(prompt);
+            apply_clean_room_flags(roster::WorkerCliKind::Pi, "verifier", a)
+        }
     }
-    if !state.verifier_model.is_empty() {
-        a.push("--model".to_string());
-        a.push(state.verifier_model.clone());
-    }
-    a.extend(
-        [
-            "--no-session",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-skills",
-            "--mode",
-            "json",
-            "-p",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    a.push(verifier_prompt(state, verdict_path));
-    a
 }
 
 fn advisor_prompt(state: &PipelineState) -> String {
@@ -697,31 +717,203 @@ fn advisor_prompt(state: &PipelineState) -> String {
 }
 
 /// G3 자문 내부 argv — 로스터 advisor 슬롯(SKILL.md "로스터 advisor 모델")을 쓰고,
-/// 슬롯이 없으면 기본 `pi` 폴백으로 내린다.
+/// 슬롯이 없으면 기본 `pi` 폴백으로 내린다. HARNESS-D1: 어느 경로든 클린룸 플래그
+/// (Pi는 `--no-skills` 포함, Claude는 도구 차단, Codex는 read-only+문서 0바이트)를
+/// 트레일링 프롬프트 앞에 주입한다.
 fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
     let prompt = advisor_prompt(state);
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
     let (_name, profile, _fb) =
         roster::resolve_roster_profile(&loaded.config, &loaded.config.default_profile);
-    if let Some(spec) = profile.roles.get(&roster::RoleSlot::Advisor) {
-        roster::build_worker_command(
-            spec,
-            &roster::BuildWorkerCommandOptions {
-                prompt: &prompt,
-                role_brief_path: None,
-                interactive: false,
-            },
-        )
-    } else {
-        vec![
-            roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None),
-            "--no-session".to_string(),
-            "--no-extensions".to_string(),
-            "--no-mcp".to_string(),
-            "-p".to_string(),
-            prompt,
-        ]
+    match profile.roles.get(&roster::RoleSlot::Advisor) {
+        Some(spec) => {
+            let cli = spec.cli;
+            let argv = roster::build_worker_command(
+                spec,
+                &roster::BuildWorkerCommandOptions {
+                    prompt: &prompt,
+                    role_brief_path: None,
+                    interactive: false,
+                },
+            );
+            apply_clean_room_flags(cli, "advisor", argv)
+        }
+        None => {
+            // pi 폴백 — 클린룸 주입이 `--no-skills` 누락을 프롬프트 앞에 채운다
+            let a = vec![
+                roster::resolve_worker_bin(roster::WorkerCliKind::Pi, None),
+                "--no-session".to_string(),
+                "--no-extensions".to_string(),
+                "--no-mcp".to_string(),
+                "-p".to_string(),
+                prompt,
+            ];
+            apply_clean_room_flags(roster::WorkerCliKind::Pi, "advisor", a)
+        }
     }
+}
+
+// ---------- 클린룸 리뷰어 격리 (HARNESS-D1) ----------
+
+/// argv[0]이 pi 워커인지 판정 — 바이너리명 기준(Windows pi.exe도 커버).
+fn argv_uses_pi(inner: &[String]) -> bool {
+    inner
+        .first()
+        .map(|b| {
+            let base = b.rsplit(['/', '\\']).next().unwrap_or(b);
+            let base = base.strip_suffix(".exe").unwrap_or(base);
+            base.eq_ignore_ascii_case("pi")
+        })
+        .unwrap_or(false)
+}
+
+/// argv[0]이 codex 워커인지 판정 — 바이너리명 기준.
+fn argv_uses_codex(inner: &[String]) -> bool {
+    inner
+        .first()
+        .map(|b| {
+            let base = b.rsplit(['/', '\\']).next().unwrap_or(b);
+            let base = base.strip_suffix(".exe").unwrap_or(base);
+            base.eq_ignore_ascii_case("codex")
+        })
+        .unwrap_or(false)
+}
+
+/// codex 설정 파일 경로 — `codex_home` 우선, 없으면 HOME/USERPROFILE의 `.codex/config.toml`
+/// (`dirs` 크레이트 없이 std env만 사용 — 의존성 0 추가 계약).
+fn codex_config_path(codex_home: Option<&Path>) -> Result<PathBuf, String> {
+    match codex_home {
+        Some(h) => Ok(h.join("config.toml")),
+        None => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .ok_or_else(|| {
+                    "[Guard] codex_route_guard: HOME/USERPROFILE 환경변수를 확인할 수 없음".to_string()
+                })?;
+            Ok(Path::new(&home).join(".codex").join("config.toml"))
+        }
+    }
+}
+
+/// codex 라우팅 가드(순수 판정 + 파일 읽기) — `--ignore-user-config`를 켜도 기본 엔드포인트
+/// 재라우팅이 조용히 일어나지 않게 사용자 설정을 사전 검증한다:
+/// - 파일 부재 → 통과(기본 openai 라우팅)
+/// - 파일이 있는데 읽기 실패 → **fail-closed Err**
+/// - `model_provider != "openai"`·`[model_providers.*]`·`openai_base_url`·`chatgpt_base_url`
+///   선언 → **fail-closed Err**(리뷰된 코드가 게이트웨이/프록시 아닌 다른 곳으로 새지 않게)
+pub fn codex_route_guard(codex_home: Option<&Path>) -> Result<(), String> {
+    let config_path = codex_config_path(codex_home)?;
+    if !config_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&config_path).map_err(|e| {
+        format!(
+            "[Guard] codex_route_guard: {} 읽기 실패 — 라우팅 검증 불가: {e}",
+            config_path.display()
+        )
+    })?;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue; // 주석·빈 줄 무시
+        }
+        if line.starts_with('[') && line.contains("model_providers") {
+            return Err(format!(
+                "[Guard] codex_route_guard: {} 이(가) 커스텀 model_providers 섹션을 선언 — 검증 워커 경로가 재라우팅될 수 있음",
+                config_path.display()
+            ));
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            if key == "model_provider" && val != "openai" {
+                return Err(
+                    "[Guard] codex_route_guard: model_provider가 openai가 아님 — 검증 워커가 설정된 게이트웨이로 라우팅됨".to_string(),
+                );
+            }
+            if key == "openai_base_url" || key == "chatgpt_base_url" {
+                return Err(format!(
+                    "[Guard] codex_route_guard: {key} 선언 — 검증 워커 엔드포인트가 재정의됨"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 클린룸 격리 플래그가 argv에 이미 있는지 — 값 짝 플래그는 (플래그, 값) 인접 쌍으로 확인.
+fn clean_room_pair_present(argv: &[String], flag: &str, value: &str) -> bool {
+    argv.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+/// 클린룸 플래그 주입 — 프롬프트는 항상 argv의 **마지막 위치 인자**(또는 `-p`·`--print`
+/// 직후)이므로 누락 플래그를 트레일링 프롬프트 **앞에** 삽입한다(프롬프트 뒤에 붙으면
+/// 워커가 프롬프트 일부로 오독한다). 이미 있는 플래그는 중복 없이 스킵한다.
+/// - Pi: `--no-session --no-extensions --no-mcp --no-skills`
+/// - Claude: `--setting-sources user`(절대 `--bare` 아님) + advisor는 도구 차단 목록
+/// - Codex: `-s read-only -c project_doc_max_bytes=0 --ignore-user-config`
+///
+/// HARNESS-D1 R2(P1-2): 값 짝 플래그(`-s read-only`·`-c project_doc_max_bytes=0`·
+/// `--setting-sources user`·`--disallowedTools <list>`)는 항상 (플래그, 값) **두 개의
+/// 독립 argv 요소**로 삽입한다 — `-c project_doc_max_bytes=0`처럼 스페이스로 접착된
+/// 단일 토큰은 워커 CLI가 `-c` 값을 인식하지 못해 클린룸 계약이 무력화된다.
+pub fn apply_clean_room_flags(
+    cli: roster::WorkerCliKind,
+    role: &str,
+    argv: Vec<String>,
+) -> Vec<String> {
+    // 삽입 위치 — 마지막 `-p`/`--print` 앞(프롬프트 플래그 계약), 그게 없으면
+    // 트레일링 위치 인자(= 프롬프트) 앞, 둘 다 없으면 맨 뒤에 붙인다.
+    let insert_at = match argv.iter().rposition(|a| a == "-p" || a == "--print") {
+        Some(p) => p,
+        None => match argv.last() {
+            Some(last) if !last.starts_with('-') => argv.len() - 1,
+            _ => argv.len(),
+        },
+    };
+    let to_insert: Vec<String> = {
+        let mut out: Vec<String> = Vec::new();
+        let push_single = |tok: &str, out: &mut Vec<String>| {
+            if !argv.iter().any(|a| a == tok) {
+                out.push(tok.to_string());
+            }
+        };
+        let push_pair = |flag: &str, value: &str, out: &mut Vec<String>| {
+            if !clean_room_pair_present(&argv, flag, value) {
+                out.push(flag.to_string());
+                out.push(value.to_string());
+            }
+        };
+        match cli {
+            roster::WorkerCliKind::Pi => {
+                for tok in ["--no-session", "--no-extensions", "--no-mcp", "--no-skills"] {
+                    push_single(tok, &mut out);
+                }
+            }
+            roster::WorkerCliKind::Claude => {
+                push_pair("--setting-sources", "user", &mut out);
+                if role == "advisor" {
+                    push_pair(
+                        "--disallowedTools",
+                        "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch",
+                        &mut out,
+                    );
+                }
+            }
+            roster::WorkerCliKind::Codex => {
+                push_pair("-s", "read-only", &mut out);
+                push_pair("-c", "project_doc_max_bytes=0", &mut out);
+                push_single("--ignore-user-config", &mut out);
+            }
+            _ => {}
+        }
+        out
+    };
+    let mut out = argv;
+    for (i, tok) in to_insert.into_iter().enumerate() {
+        out.insert(insert_at + i, tok);
+    }
+    out
 }
 
 /// `cmd /C` 라인에서 셸 메타문자를 보호하는 이스케이프 — 공백·인용을 포함하는
@@ -750,10 +942,22 @@ fn cmd_escape_token(s: &str) -> String {
 /// `cmd /C set HERDR_ROLE=<role>&& set HERDR_DELEGATE_MODE=hc&& <inner> < NUL` —
 /// `dg wrap`에 `--env`가 없어 `set`으로 env를 심고 `< NUL`로 stdin을 닫아
 /// 워커의 stdin 대기(SIGTTIN 유사 정지)를 차단한다.
+/// HARNESS-D1 리뷰어 격리(역할별, verifier/advisor/explore에만 적용):
+/// - advisor·explore는 `HERDR_READONLY=1`(검증자는 verdict 파일을 써야 하므로 **절대 금지**)
+/// - pi 워커면 `PI_CODING_AGENT_DIR=…/.pi/agent-verify` 유지
+/// - 부모 세션 중첩·프록시 변수(CLAUDECODE·OPENAI_BASE_URL) 스크럽 — 리뷰 대상
+///   코드와 무관한 상위 계층 환경을 물려받지 않게 한다(coder는 기존 계약 그대로).
+///
 /// 각 토큰을 별도 argv 요소로 넘기는 이유: 단일 스크립트 문자열에 손수 넣은 `"`는
 /// Rust가 `\"`로 재인용해 cmd의 프로그램 해석·공백 인자 묶기가 깨진다(Windows 실측).
 /// `set VAR=v&&`는 `&&` 앞 공백이 값에 섞이는 것을 막기 위해 반드시 한 토큰이다.
 fn wrap_inner_command(is_windows: bool, role: &str, inner: &[String]) -> Vec<String> {
+    // 리뷰어 계열 역할만 격리 스크럽 — coder는 기존 계약 불변
+    let reviewer = matches!(role, "verifier" | "advisor" | "explore");
+    // verifier는 .herdr/verify/<fork>-verdict.json을 써야 한다 — HERDR_READONLY 금지
+    let readonly = role == "advisor" || role == "explore";
+    let pi_worker = argv_uses_pi(inner);
+    let pi_agent_dir = reviewer && pi_worker;
     if is_windows {
         let mut argv = vec![
             "cmd".to_string(),
@@ -763,17 +967,37 @@ fn wrap_inner_command(is_windows: bool, role: &str, inner: &[String]) -> Vec<Str
             "set".to_string(),
             "HERDR_DELEGATE_MODE=hc&&".to_string(),
         ];
-        if role == "verifier" {
+        if readonly {
+            argv.push("set".to_string());
+            argv.push("HERDR_READONLY=1&&".to_string());
+        }
+        if pi_agent_dir {
             argv.push("set".to_string());
             argv.push(r"PI_CODING_AGENT_DIR=%USERPROFILE%\.pi\agent-verify&&".to_string());
+        }
+        if reviewer {
+            // cmd의 `set VAR=`(빈 값)는 변수 제거 — 부모 중첩·프록시 변수를 끊는다
+            for var in ["CLAUDECODE", "OPENAI_BASE_URL"] {
+                argv.push("set".to_string());
+                argv.push(format!("{var}=&&"));
+            }
         }
         argv.extend(inner.iter().map(|a| cmd_escape_token(a)));
         argv.push("<".to_string());
         argv.push("NUL".to_string());
         argv
     } else {
-        let verifier_env = if role == "verifier" {
-            r#" PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent-verify}""#
+        let mut env_assign = String::new();
+        if readonly {
+            env_assign.push_str(" HERDR_READONLY=1");
+        }
+        if pi_agent_dir {
+            env_assign.push_str(
+                r#" PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent-verify}""#,
+            );
+        }
+        let scrub = if reviewer {
+            " -u CLAUDECODE -u OPENAI_BASE_URL"
         } else {
             ""
         };
@@ -781,7 +1005,7 @@ fn wrap_inner_command(is_windows: bool, role: &str, inner: &[String]) -> Vec<Str
             "sh".to_string(),
             "-c".to_string(),
             format!(
-                "exec env HERDR_ROLE={role} HERDR_DELEGATE_MODE=hc{verifier_env} {} </dev/null",
+                "exec env{scrub} HERDR_ROLE={role} HERDR_DELEGATE_MODE=hc{env_assign} {} </dev/null",
                 inner
                     .iter()
                     .map(|a| sh_quote(a))
@@ -1146,23 +1370,34 @@ fn coder_event_from_session(hc: &str, sess: &str, info: &Value) -> PipelineEvent
     }
 }
 
-/// advisor 출력에서 판정 마커 추출 — `[advisor:pass]` 또는 `[advisor:challenge:<이유>]`.
+/// advisor 출력에서 판정 마커 추출 — 화면 전체를 훓어 **마지막** 유효 마커를 판정에 쓴다.
+/// `[advisor:pass]`와 `[advisor:challenge:`가 **같은 줄에** 동시에 있으면 그 줄은 프롬프트
+/// 에코(질문 문장 반향)로 간주해 무시한다 — 에코의 pass에 이끌려 잘못 통과하는 사고 방지.
 fn advisor_marker(screen: &str) -> (bool, String) {
-    if screen.contains("[advisor:pass]") {
-        return (true, String::new());
+    let mut last: Option<(bool, String)> = None;
+    for line in screen.lines() {
+        if line.contains("[advisor:pass]") && line.contains("[advisor:challenge") {
+            continue; // 프롬프트 에코 — 두 마커를 모두 나열한 지시문이다
+        }
+        if line.contains("[advisor:pass]") {
+            last = Some((true, String::new()));
+        } else if let Some(pos) = line.find("[advisor:challenge") {
+            let tail = &line[pos + "[advisor:challenge".len()..];
+            let reason = tail
+                .trim_start_matches(':')
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let reason = if reason.is_empty() { "(사유 없음)" } else { reason };
+            last = Some((false, format!("advisor challenge: {reason}")));
+        }
     }
-    if let Some(pos) = screen.find("[advisor:challenge") {
-        let tail = &screen[pos + "[advisor:challenge".len()..];
-        let reason = tail
-            .trim_start_matches(':')
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let reason = if reason.is_empty() { "(사유 없음)" } else { reason };
-        return (false, format!("advisor challenge: {reason}"));
+    match last {
+        Some((true, _)) => (true, String::new()),
+        Some((false, reason)) => (false, reason),
+        None => (false, "advisor 마커 없음([advisor:pass] 미검출)".to_string()),
     }
-    (false, "advisor 마커 없음([advisor:pass] 미검출)".to_string())
 }
 
 /// `gh pr create` 출력에서 PR 번호 추출 — `…/pull/<num>` 꼬리.
@@ -1183,26 +1418,282 @@ fn parse_pr_number(text: &str) -> Option<u64> {
 
 // ---------- 실제 실행기 ----------
 
-/// 코더가 exit 0으로 종료했는데 로컬 커밋을 빠뜨린 경우 안전망으로 자동 스테이징·로컬 커밋해
-/// 다음 verifier 단계가 변경분이 포함된 실제 `HEAD`를 검증하도록 보장한다(clean이면 no-op).
-fn ensure_worktree_committed(cwd: &Path, fork_id: &str, attempt: u32) {
-    let cwd_s = cwd.display().to_string();
-    let Ok(status) = ProcCommand::new("git")
-        .args(["-C", &cwd_s, "status", "--porcelain"])
+// ---------- ScopeGate 프리커밋 (HARNESS-D1) ----------
+
+/// scope_gate git 검사 실패 통일 가드 메시지(fail-closed) — P1-3: git 수집 실패를
+/// 절대 빈 값으로 흡수하지 않고 2행 가드로 반환한다.
+fn scope_gate_git_fail(step: &str, detail: &str) -> String {
+    format!(
+        "[Guard] scope_gate git inspection failed: {step} — {detail}\nFix: 워크트리가 유효한 git 저장소인지·해당 git 하위 명령이 이 환경에서 정상 동작하는지 확인한 뒤 재시도하라"
+    )
+}
+
+/// git 하위 명령 출력 — 실패·비성공은 None(판정 보류 아님, 호출자가 fail-closed 처리).
+fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = ProcCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
         .output()
-    else {
-        return;
-    };
-    if !status.status.success() || String::from_utf8_lossy(&status.stdout).trim().is_empty() {
-        return;
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    let _ = ProcCommand::new("git")
-        .args(["-C", &cwd_s, "add", "-A"])
-        .output();
-    let msg = format!("chore(pipeline): auto-commit {fork_id} attempt {attempt}");
-    let _ = ProcCommand::new("git")
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// scope_gate 전용 git 실행 — 스폰 오류·비성공(exit≠0)을 stderr·exit 코드 스니펫과
+/// 함께 fail-closed Err로 바로 반환한다(P1-3: `unwrap_or_default()` 금지).
+fn git_output_fail_closed(cwd: &Path, args: &[&str], step: &str) -> Result<String, String> {
+    let out = ProcCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| scope_gate_git_fail(step, &format!("git 실행 불가: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        let detail = if stderr.is_empty() {
+            format!("{}", out.status)
+        } else {
+            stderr.chars().take(200).collect()
+        };
+        return Err(scope_gate_git_fail(step, &detail));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// git ref 해석 검사 — `rev-parse --verify --quiet <ref>`: exit 0이면 Some(sha),
+/// exit 1은 'ref 없음'(고립 저장소 — 다음 후보로), 그 외 실패는 Err(fail-closed).
+fn git_verify_ref(cwd: &Path, r: &str) -> Result<Option<String>, String> {
+    let out = ProcCommand::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--verify", "--quiet", r])
+        .output()
+        .map_err(|e| scope_gate_git_fail("git rev-parse --verify", &format!("git 실행 불가: {e}")))?;
+    match out.status.code() {
+        Some(0) => {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if sha.is_empty() { None } else { Some(sha) })
+        }
+        Some(1) => Ok(None), // --quiet 미해석 ref — 고립 저장소 후보
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+            let detail = if stderr.is_empty() {
+                format!("{}", out.status)
+            } else {
+                stderr.chars().take(200).collect()
+            };
+            Err(scope_gate_git_fail("git rev-parse --verify", &detail))
+        }
+    }
+}
+
+/// `git status --porcelain -z` 파싱 — NUL 구분 엔트리(`XY <path>`). 리네임/카피(R·C)는
+/// 다음 NUL 필드가 원본 경로다(실측: `R  new\0old\0`) — 원본(삭제 쪽)도 변경 경로로
+/// 수집한다. 트래킹 삭제(`D`)·미트래킹(`??`)은 경로만 있으면 충분하다.
+fn parse_porcelain_entries_z(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut fields = raw.split('\0');
+    while let Some(entry) = fields.next() {
+        // 최소 형식: 2자 상태 + 공백 + 경로
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = entry[..2].to_string();
+        let path = entry[3..].to_string();
+        if path.is_empty() {
+            continue;
+        }
+        if xy.contains('R') || xy.contains('C') {
+            if let Some(orig) = fields.next() {
+                if !orig.is_empty() {
+                    out.push(("D".to_string(), orig.to_string()));
+                }
+            }
+        }
+        out.push((xy, path));
+    }
+    out
+}
+
+/// diff 본문에서 추가된 라인 추출 — `+++ b/<path>` 헤더로 파일을 추적하고 `+` 라인
+/// (`+++` 헤더 제외)만 모은다. 바이너리 패치 본문은 `+`로 시작하지 않으므로 안전하다.
+fn parse_added_diff_lines(diff_text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur_file = String::new();
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            cur_file.clear();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = rest.split('\t').next().unwrap_or("").trim();
+            cur_file = path.strip_prefix("b/").unwrap_or(path).to_string();
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if !cur_file.is_empty() && line.starts_with('+') && !line.starts_with("+++") {
+            let content = &line[1..];
+            if !content.is_empty() {
+                out.push((cur_file.clone(), content.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// ScopeGate 프리커밋 — 코더 종료 후 변경분을 수집·검증해 통과 시에만 **명시적 경로**
+/// 스테이징(`git add -- <paths>`, 절대 `-A` 아님)과 로컬 커밋을 수행한다.
+/// 차단 시 git add/commit 0회 + `Err(guard_message)` — 호출자(run_coder)는 이를
+/// exit_code 1 fail-closed로 바꿔 재작업/에스컬레이션 경로로 보낸다.
+/// P1-3: git 수집(rev-parse HEAD·ref 해석·merge-base·status --porcelain -z·
+/// diff --name-only·diff --binary)은 어느 하위 명령이 실패해도 fail-closed
+/// `Err("[Guard] scope_gate git inspection failed: …\nFix: …")`다 — 빈 값 흡수 없음.
+/// 반환: `Ok(Some(new_head))` 커밋 생성·`Ok(None)` 커밋할 것 없음·`Err` 차단.
+fn enforce_scope_gate_and_commit(
+    cwd: &Path,
+    repo_dir: &Path,
+    state: &PipelineState,
+    pre_head: Option<&str>,
+) -> Result<Option<String>, String> {
+    let cwd_s = cwd.display().to_string();
+    // HEAD 확보 — 못 얻으면 fail-closed(스코프 게이트는 커밋 없이 통과시키지 않는다).
+    // P1-3: git 실패는 stderr·exit 코드를 실은 '[Guard] scope_gate git inspection
+    // failed' 가드로 반환한다(빈 값 흡수 금지).
+    let head_raw = git_output_fail_closed(cwd, &["rev-parse", "HEAD"], "git rev-parse HEAD")?;
+    let head = head_raw.trim().to_string();
+    if head.is_empty() {
+        return Err(scope_gate_git_fail(
+            "git rev-parse HEAD",
+            "HEAD가 비어 있음 — 워크트리가 유효한 git 저장소인지 확인하라",
+        ));
+    }
+
+    // base 결정 — pre_head ≠ HEAD면 pre_head, 아니면 origin/main → main 순서로 merge-base.
+    // P1-3: ref 자체가 없는 고립 임시 저장소(pre_head==HEAD)만 base=None(porcelain-only
+    // 판정, committed_paths=vec![])이고, git 하위 명령 실패(스폰 오류·exit≠0)는 예외 없이
+    // fail-closed Err다 — ref 해석은 `rev-parse --verify --quiet`(exit 1=미해석)로만
+    // '없음'을 판별하고, 해석된 ref의 merge-base·diff 실패는 진짜 실패로 처리한다.
+    let base: Option<String> = match pre_head.filter(|p| *p != head) {
+        Some(p) => Some(p.to_string()),
+        None => {
+            let mut resolved: Option<String> = None;
+            for r in ["origin/main", "main"] {
+                if git_verify_ref(cwd, r)?.is_none() {
+                    continue;
+                }
+                let step = format!("git merge-base HEAD {r}");
+                let mb = git_output_fail_closed(cwd, &["merge-base", "HEAD", r], &step)?;
+                let mb = mb.trim();
+                if !mb.is_empty() {
+                    resolved = Some(mb.to_string());
+                    break;
+                }
+            }
+            resolved
+        }
+    };
+    let committed_paths: Vec<String> = match &base {
+        Some(b) => {
+            let step = format!("git diff --name-only {b}..HEAD");
+            let names =
+                git_output_fail_closed(cwd, &["diff", "--name-only", &format!("{b}..HEAD")], &step)?;
+            names
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    // porcelain — NUL 구분(리네임 원본 포함). `--untracked-files=all`로 신규 디렉터리가
+    // `?? src/`처럼 디렉터리로 접히지 않게 파일 단위로 나열하게 한다(명시적 경로
+    // 스테이징·미트래킹 본문 스캔이 파일 경로를 필요로 한다). 실패는 fail-closed(P1-3).
+    let status_z = git_output_fail_closed(
+        cwd,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        "git status --porcelain -z",
+    )?;
+    let entries = parse_porcelain_entries_z(&status_z);
+    let porcelain_paths: Vec<String> = entries.iter().map(|(_, p)| p.clone()).collect();
+
+    // 추가 라인 — base 있으면 base→작업트리 diff, 없으면 HEAD↔작업트리 diff.
+    // 미트래킹 파일은 diff에 없으므로 본문을 직접 읽어 누출 스캔에 포함한다.
+    // P1-3: 두 경로 모두 git 실패 시 fail-closed Err(빈 diff 흡수 금지).
+    let diff_raw = match &base {
+        Some(b) => {
+            let step = format!("git diff --binary {b}");
+            git_output_fail_closed(cwd, &["diff", "--binary", b], &step)?
+        }
+        None => git_output_fail_closed(cwd, &["diff", "--binary", "HEAD"], "git diff --binary HEAD")?,
+    };
+    let mut added_diff_lines = parse_added_diff_lines(&diff_raw);
+    for (xy, p) in &entries {
+        if xy == "??" {
+            if let Ok(content) = std::fs::read_to_string(cwd.join(p)) {
+                for line in content.lines() {
+                    if !line.trim().is_empty() {
+                        added_diff_lines.push((p.clone(), line.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 순수 판정 — limits는 저장소 루트(.herdr/limits.json) 기준 maxChangedFiles
+    let max_changed_files = dgate_core::limits::load_for_cwd(repo_dir, None)
+        .limits
+        .max_changed_files;
+    let input = dgate_core::pipeline::ScopeGateInput {
+        scope_glob: state.scope_glob.clone(),
+        max_changed_files,
+        committed_paths,
+        porcelain_paths,
+        added_diff_lines,
+    };
+    let verdict = dgate_core::pipeline::evaluate_scope_gate(&input);
+    if !verdict.allowed {
+        return Err(verdict.guard_message.unwrap_or_else(|| {
+            "[Guard] scope_gate blocked\nFix: 스코프·상한·금지 파일·누출 위반 해소 후 재커밋하라".to_string()
+        }));
+    }
+    if verdict.stageable_paths.is_empty() {
+        return Ok(None); // 클린 워크트리 — 커밋 no-op
+    }
+
+    // 명시적 경로 스테이징 — 절대 `git add -A`가 아니다(.herdr 산출물·외부 파일 방지)
+    let mut add_args: Vec<&str> = vec!["-C", &cwd_s, "add", "--"];
+    add_args.extend(verdict.stageable_paths.iter().map(String::as_str));
+    let add = ProcCommand::new("git")
+        .args(&add_args)
+        .output()
+        .map_err(|e| format!("git add 실행 불가: {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "[Guard] scope_gate blocked: git add 실패 — {}\nFix: 스테이징 실패 원인 해소 후 재시도하라",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    let msg = format!("chore(pipeline): scope-gated commit {} attempt {}", state.fork_id, state.attempt);
+    let commit = ProcCommand::new("git")
         .args(["-C", &cwd_s, "commit", "-m", &msg])
-        .output();
+        .output()
+        .map_err(|e| format!("git commit 실행 불가: {e}"))?;
+    if !commit.status.success() {
+        return Err(format!(
+            "[Guard] scope_gate blocked: git commit 실패 — {}\nFix: 커밋 실패 원인 해소 후 재시도하라",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    Ok(git_output(cwd, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()))
 }
 
 /// 실제 실행기 — hc+`dg wrap` 워커 스폰·대기·결과 수집. 모든 외부 명령은
@@ -1293,6 +1784,8 @@ impl RealPipelineExecutor {
     }
 
     /// coder 세션 실행 → CoderExited. 세션명은 attempt와 결속해 재스폰을 구분한다.
+    /// 코더 기동 전 HEAD(pre_head)를 기록해 종료 후 스코프 게이트의 커밋 비교 기준으로 쓴다.
+    /// 게이트 차단 시 커밋 0회 + exit 1로 재작업/에스컬레이션 경로로 fail-closed한다.
     fn run_coder(
         &self,
         state: &PipelineState,
@@ -1315,18 +1808,40 @@ impl RealPipelineExecutor {
             None,
             &inner,
         );
+        // HARNESS-D1 — 코더가 만든 커밋만 base..HEAD로 잡기 위한 기동 전 HEAD 스냅숏
+        let pre_head = verdict::resolve_git_head(&cwd);
         let info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         let mut event = coder_event_from_session(&self.cfg.hc_bin, &sess, &info);
         if let PipelineEvent::CoderExited {
             exit_code,
             stalled,
-            ref mut head_sha,
-        } = event
+            head_sha,
+        } = &mut event
         {
-            if exit_code == 0 && !stalled {
-                ensure_worktree_committed(&cwd, &state.fork_id, attempt);
+            if *exit_code == 0 && !*stalled {
+                // 맹목적 `git add -A` 안전망 대신 ScopeGate 프리커밋 — 통과 시에만
+                // 명시적 경로 스테이징+커밋, 차단 시 exit 1(fail-closed)
+                match enforce_scope_gate_and_commit(
+                    &cwd,
+                    &self.cfg.repo_dir,
+                    state,
+                    pre_head.as_deref(),
+                ) {
+                    Ok(Some(new_head)) => *head_sha = Some(new_head),
+                    Ok(None) => {
+                        if head_sha.is_none() {
+                            *head_sha = verdict::resolve_git_head(&cwd);
+                        }
+                    }
+                    Err(guard_message) => {
+                        eprint_line(&format!("[pipeline run] {guard_message}"));
+                        *exit_code = 1;
+                        *head_sha = verdict::resolve_git_head(&cwd);
+                    }
+                }
+            } else if head_sha.is_none() {
+                *head_sha = verdict::resolve_git_head(&cwd);
             }
-            *head_sha = verdict::resolve_git_head(&cwd);
         }
         hc_rm(&self.cfg.hc_bin, &sess);
         Ok(Some(event))
@@ -1334,6 +1849,8 @@ impl RealPipelineExecutor {
 
     /// verifier 세션 실행 → VerdictReceived. verdict 판정은 `validate_verdict_file`의
     /// fail-closed `effective_decision`을 그대로 쓴다(무효·stale → Human → 에스컬레이션).
+    /// HARNESS-D1: codex 검증자는 스폰 전 라우팅 가드(CODEX_HOME→HOME/USERPROFILE 폴백)
+    /// 를 통과해야 한다 — 커스텀 provider 재라우팅은 fail-closed.
     fn run_verifier(&self, state: &PipelineState) -> Result<Option<PipelineEvent>, String> {
         let sess = session_name("verifier", &state.fork_id, Some(state.attempt));
         let cwd = worker_cwd(&self.cfg, state);
@@ -1342,6 +1859,9 @@ impl RealPipelineExecutor {
             let _ = std::fs::create_dir_all(dir);
         }
         let inner = verifier_inner_argv(&self.cfg, state, &vp);
+        if argv_uses_codex(&inner) {
+            codex_route_guard(std::env::var_os("CODEX_HOME").as_deref().map(Path::new))?;
+        }
         let argv = wrap_spawn_argv(
             &self.cfg,
             &sess,
@@ -1387,12 +1907,17 @@ impl RealPipelineExecutor {
     }
 
     /// advisor-g3 세션 실행 → `[advisor:pass]` 마커 확인 → push + `gh pr create`
-    /// → AdvisorG3Result. pass인데 pr_number를 못 얻으면 상태머신이 프로토콜 위반으로
-    /// 에스컬레이션한다(fail-closed — 여기서 추정하지 않는다).
+    /// → Merge Seal 발급 → AdvisorG3Result. pass인데 pr_number를 못 얻으면 상태머신이
+    /// 프로토콜 위반으로 에스컬레이션한다(fail-closed — 여기서 추정하지 않는다).
+    /// 봉인 발급 실패도 fail-closed(pass로 보고하지 않는다).
+    /// HARNESS-D1: codex 자문자는 스폰 전 라우팅 가드를 통과해야 한다.
     fn run_advisor_g3(&self, state: &PipelineState) -> Result<Option<PipelineEvent>, String> {
         let sess = session_name("advisor-g3", &state.fork_id, None);
         let cwd = worker_cwd(&self.cfg, state);
         let inner = advisor_inner_argv(&self.cfg, state);
+        if argv_uses_codex(&inner) {
+            codex_route_guard(std::env::var_os("CODEX_HOME").as_deref().map(Path::new))?;
+        }
         let argv = wrap_spawn_argv(
             &self.cfg,
             &sess,
@@ -1445,11 +1970,81 @@ impl RealPipelineExecutor {
             }));
         }
         let pr_number = parse_pr_number(&String::from_utf8_lossy(&gh.stdout));
+        // HARNESS-D1 — PR 번호를 얻었으면 Merge Seal을 발급해 머지 게이트가
+        // `gh pr merge <num>`을 이 봉인과 1:1 결속해 검증하게 한다. 발급 실패는
+        // fail-closed(pass 미보고 — 상태머신이 에스컬레이션 경로로 처리).
+        if let Some(pr) = pr_number {
+            if let Err(seal_err) = self.issue_merge_seal(state, &cwd, pr) {
+                return Ok(Some(PipelineEvent::AdvisorG3Result {
+                    passed: false,
+                    pr_number: None,
+                    reason: Some(format!("merge seal 발급 실패(fail-closed): {seal_err}")),
+                }));
+            }
+        }
         Ok(Some(PipelineEvent::AdvisorG3Result {
             passed: true,
             pr_number,
             reason: None,
         }))
+    }
+
+    /// Merge Seal 조립·발급 — diff fingerprint(merge-base diff의 sha256, 실패 시 HEAD
+    /// sha)와 verdict sha256을 계산해 `hook::write_merge_seal`로 저장한다.
+    fn issue_merge_seal(
+        &self,
+        state: &PipelineState,
+        cwd: &Path,
+        pr_number: u64,
+    ) -> Result<PathBuf, String> {
+        let now = now_ms().max(0) as u64;
+        let head_sha = verdict::resolve_git_head(cwd)
+            .or_else(|| state.head_sha.clone())
+            .unwrap_or_default();
+        let cwd_s = cwd.display().to_string();
+        let merge_base = ["origin/main", "main"].iter().find_map(|r| {
+            git_output(cwd, &["merge-base", "HEAD", r])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let diff_fingerprint = match merge_base {
+            Some(base) => {
+                let out = ProcCommand::new("git")
+                    .args(["-C", &cwd_s, "diff", "--binary", &format!("{base}..HEAD")])
+                    .output()
+                    .map_err(|e| format!("git diff 실행 불가: {e}"))?;
+                if out.status.success() {
+                    dgate_core::hook::sha256_hex(&out.stdout)
+                } else {
+                    dgate_core::hook::sha256_hex(head_sha.as_bytes())
+                }
+            }
+            None => dgate_core::hook::sha256_hex(head_sha.as_bytes()),
+        };
+        let verdict_sha256 = state.last_verdict_path.as_deref().and_then(|vp| {
+            let p = if Path::new(vp).is_absolute() {
+                PathBuf::from(vp)
+            } else {
+                self.cfg.repo_dir.join(vp)
+            };
+            std::fs::read(&p)
+                .ok()
+                .map(|bytes| dgate_core::hook::sha256_hex(&bytes))
+        });
+        let seal = dgate_core::hook::MergeSeal {
+            schema_version: dgate_core::hook::MERGE_SEAL_SCHEMA_VERSION,
+            kind: dgate_core::hook::MERGE_SEAL_KIND.to_string(),
+            fork_id: state.fork_id.clone(),
+            repository_root: self.cfg.repo_dir.display().to_string(),
+            head_sha: head_sha.clone(),
+            diff_fingerprint,
+            pr_number: Some(pr_number),
+            verdict_sha256,
+            decision: "pass".to_string(),
+            issued_at_ms: now,
+            expires_at_ms: now + dgate_core::hook::ADVISOR_PASS_TTL_MS,
+        };
+        dgate_core::hook::write_merge_seal(&self.cfg.repo_dir, &seal)
     }
 
     /// 에스컬레이션 단발 알림 — stderr 출력 + `HC_TERMINAL_ID` 부모가 있으면 `hc send` 보고.
@@ -2058,5 +2653,572 @@ mod run_tests {
         let cp = coder_prompt(&state, 0, None, None);
         assert!(cp.contains(".herdr/context/fk_exp1-map.md"));
         assert!(cp.contains("파일·줄번호 앵커"));
+    }
+
+    // ---------- HARNESS-D1: advisor 마커·클린룸·codex 가드·스코프 게이트 ----------
+
+    #[test]
+    fn advisor_marker_ignores_prompt_echo_and_uses_last_marker() {
+        // 프롬프트 에코(두 마커를 동시에 나열한 지시문)는 판정이 아니다
+        let echo = "판정은 마커 하나만 출력하라: [advisor:pass] 또는 [advisor:challenge:<이유>]";
+        let (none, reason) = advisor_marker(echo);
+        assert!(!none && reason.contains("마커 없음"), "에코만 있으면 미검출: {reason}");
+        // 에코 뒤 실제 마커 — pass 승리
+        let (pass, _) = advisor_marker(&format!("{echo}\n…검토…\n[advisor:pass]"));
+        assert!(pass);
+        // 에코+pass 뒤 늦은 challenge — 마지막 유효 마커 우선
+        let (fail, reason) =
+            advisor_marker(&format!("{echo}\n[advisor:pass]\n[advisor:challenge: P0 문제]"));
+        assert!(!fail && reason.contains("P0 문제"));
+        // challenge 뒤 늦은 pass도 마지막 우선
+        let (pass2, _) = advisor_marker("[advisor:challenge: 이슈]\n[advisor:pass]");
+        assert!(pass2);
+    }
+
+    #[test]
+    fn apply_clean_room_flags_inserts_missing_flags_before_prompt() {
+        use dgate_core::roster::WorkerCliKind;
+        // Pi — `--no-skills` 누락을 `-p`(프롬프트 플래그) 앞에 삽입, 프롬프트는 끝에 그대로
+        let pi = vec![
+            "pi".to_string(),
+            "--no-session".into(),
+            "--no-extensions".into(),
+            "--no-mcp".into(),
+            "-p".into(),
+            "PROMPT".into(),
+        ];
+        let out = apply_clean_room_flags(WorkerCliKind::Pi, "verifier", pi);
+        assert_eq!(
+            out,
+            vec![
+                "pi",
+                "--no-session",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "-p",
+                "PROMPT"
+            ]
+        );
+        // 이미 전부 있으면 멱등(중복 주입 없음)
+        assert_eq!(apply_clean_room_flags(WorkerCliKind::Pi, "verifier", out.clone()), out);
+
+        // 트레일링 위치 인자(= 프롬프트) 경로 — build_worker_command 산출 형태
+        let pi_tail = vec![
+            "pi".to_string(),
+            "--no-extensions".into(),
+            "--no-mcp".into(),
+            "--no-approve".into(),
+            "PROMPT".into(),
+        ];
+        let out2 = apply_clean_room_flags(WorkerCliKind::Pi, "verifier", pi_tail);
+        assert_eq!(out2.last().unwrap(), "PROMPT", "프롬프트는 마지막 그대로");
+        let before_prompt = &out2[..out2.len() - 1];
+        assert!(before_prompt.contains(&"--no-session".to_string()));
+        assert!(before_prompt.contains(&"--no-skills".to_string()));
+
+        // Claude — `--setting-sources user` 쌍 + advisor 도구 차단(쌍), 전부 -p 앞
+        let claude = vec![
+            "claude".to_string(),
+            "--model".into(),
+            "m1".into(),
+            "-p".into(),
+            "PROMPT".into(),
+        ];
+        let out3 = apply_clean_room_flags(WorkerCliKind::Claude, "advisor", claude);
+        let p = out3.iter().position(|a| a == "-p").unwrap();
+        assert!(out3[..p].windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "user"));
+        assert!(
+            out3[..p]
+                .windows(2)
+                .any(|w| w[0] == "--disallowedTools" && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch")
+        );
+        assert_eq!(out3.last().unwrap(), "PROMPT");
+        // verifier는 도구 차단 없음(설정 소스만)
+        let claude2 = vec!["claude".to_string(), "-p".into(), "PROMPT".into()];
+        let out4 = apply_clean_room_flags(WorkerCliKind::Claude, "verifier", claude2);
+        assert!(!out4.iter().any(|a| a == "--disallowedTools"));
+        assert!(out4.iter().any(|a| a == "--setting-sources"));
+
+        // Codex — `-s read-only` 쌍 + 문서 0바이트·사용자 설정 무시, 트레일링 프롬프트 앞
+        let codex = vec![
+            "codex".to_string(),
+            "exec".into(),
+            "-m".into(),
+            "gpt".into(),
+            "PROMPT".into(),
+        ];
+        let out5 = apply_clean_room_flags(WorkerCliKind::Codex, "verifier", codex);
+        assert_eq!(out5.last().unwrap(), "PROMPT");
+        let before5 = &out5[..out5.len() - 1];
+        assert!(before5.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(before5.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
+        assert!(before5.contains(&"--ignore-user-config".to_string()));
+        // 이미 `-s read-only` 쌍이 있으면 중복 없음
+        let codex2 = vec![
+            "codex".to_string(),
+            "exec".into(),
+            "-s".into(),
+            "read-only".into(),
+            "PROMPT".into(),
+        ];
+        let out6 = apply_clean_room_flags(WorkerCliKind::Codex, "verifier", codex2);
+        assert_eq!(out6.iter().filter(|a| *a == "read-only").count(), 1);
+        assert_eq!(out6.last().unwrap(), "PROMPT");
+    }
+
+    #[test]
+    fn clean_room_flag_value_pairs_are_separate_argv_elements() {
+        use dgate_core::roster::WorkerCliKind;
+        // P1-2 — 값 짝 플래그는 반드시 (플래그, 값) 두 개의 독립 argv 요소로 삽입된다.
+        // `-c project_doc_max_bytes=0`처럼 스페이스로 접착된 단일 토큰은 금지.
+        let codex = vec!["codex".to_string(), "exec".into(), "PROMPT".into()];
+        let argv = apply_clean_room_flags(WorkerCliKind::Codex, "verifier", codex);
+        assert!(
+            argv.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"),
+            "(-c, project_doc_max_bytes=0) 인접 쌍 필요: {argv:?}"
+        );
+        assert!(argv.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|a| a.starts_with("-c ") || a.starts_with("-s ")),
+            "스페이스 접착 단일 토큰 금지: {argv:?}"
+        );
+        // 멱등 — 이미 쌍이 있으면 중복 주입 없음
+        assert_eq!(apply_clean_room_flags(WorkerCliKind::Codex, "verifier", argv.clone()), argv);
+
+        // Claude — 설정 소스·advisor 도구 차단 목록도 각각 (플래그, 값) 쌍
+        let claude = vec!["claude".to_string(), "-p".into(), "PROMPT".into()];
+        let argv2 = apply_clean_room_flags(WorkerCliKind::Claude, "advisor", claude);
+        assert!(argv2.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "user"), "{argv2:?}");
+        assert!(
+            argv2.windows(2)
+                .any(|w| w[0] == "--disallowedTools" && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"),
+            "{argv2:?}"
+        );
+        assert!(!argv2.iter().any(|a| a.starts_with("-c ") || a.starts_with("-s ")), "{argv2:?}");
+    }
+
+    #[test]
+    fn codex_route_guard_config_matrix() {
+        let dir = std::env::temp_dir().join(format!("dg-codex-rg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        // 파일 부재 → 통과(기본 openai 라우팅)
+        assert!(codex_route_guard(Some(&home)).is_ok());
+        assert_eq!(
+            codex_config_path(Some(&home)).unwrap(),
+            home.join("config.toml"),
+            "경로 해석"
+        );
+        // 기본 openai → 통과
+        std::fs::write(home.join("config.toml"), "model = \"gpt-5\"\nmodel_provider = \"openai\"\n").unwrap();
+        assert!(codex_route_guard(Some(&home)).is_ok());
+        // 주석은 무시
+        std::fs::write(home.join("config.toml"), "# model_provider = \"custom\"\n# [model_providers.x]\n").unwrap();
+        assert!(codex_route_guard(Some(&home)).is_ok());
+        // 커스텀 provider → fail-closed
+        for bad in [
+            "model_provider = \"custom-gateway\"\n",
+            "[model_providers.gateway]\nbase_url = \"https://gw\"\n",
+            "openai_base_url = \"https://proxy\"\n",
+            "chatgpt_base_url = \"https://proxy\"\n",
+        ] {
+            std::fs::write(home.join("config.toml"), bad).unwrap();
+            let err = codex_route_guard(Some(&home)).unwrap_err();
+            assert!(err.contains("[Guard] codex_route_guard"), "설정 {bad:?} → 가드 에러: {err}");
+        }
+        // 파일이 있는데 읽을 수 없음(경로 충돌) → fail-closed
+        let bad_home = dir.join("bad-home");
+        std::fs::create_dir_all(bad_home.join("config.toml")).unwrap();
+        assert!(codex_route_guard(Some(&bad_home)).is_err(), "읽기 실패는 폐쇄");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn codex_route_guard_home_fallback() {
+        // HOME/USERPROFILE 폴백 — env 조작은 뮤텍스로 직렬화한다(다른 테스트의 env 읽기와 경쟁 방지)
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("dg-codex-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_home = dir.join("fake-home");
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        std::fs::write(fake_home.join(".codex/config.toml"), "model_provider = \"custom\"\n").unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", &fake_home);
+        assert!(codex_route_guard(None).is_err(), "HOME 폴백으로 커스텀 provider 검출");
+        assert_eq!(
+            codex_config_path(None).unwrap(),
+            fake_home.join(".codex/config.toml"),
+            "HOME 폴백 경로"
+        );
+        // 깨끗한 설정 → 통과
+        std::fs::write(fake_home.join(".codex/config.toml"), "model = \"gpt\"\n").unwrap();
+        assert!(codex_route_guard(None).is_ok());
+        // USERPROFILE 폴백 — HOME이 없을 때
+        std::env::remove_var("HOME");
+        std::env::set_var("USERPROFILE", &fake_home);
+        std::fs::write(fake_home.join(".codex/config.toml"), "chatgpt_base_url = \"https://x\"\n").unwrap();
+        assert!(codex_route_guard(None).is_err(), "USERPROFILE 폴백으로 재라우팅 검출");
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wrap_inner_command_reviewer_isolation() {
+        let pi_inner = vec!["pi".to_string(), "-p".to_string(), "review prompt".to_string()];
+        // advisor — HERDR_READONLY + 부모 중첩/프록시 스크럽 + pi 에이전트 디렉터리
+        let u = wrap_inner_command(false, "advisor", &pi_inner);
+        assert_eq!(u.len(), 3);
+        assert!(u[2].contains("HERDR_READONLY=1"), "{}", u[2]);
+        assert!(u[2].contains("-u CLAUDECODE -u OPENAI_BASE_URL"), "{}", u[2]);
+        assert!(u[2].contains("PI_CODING_AGENT_DIR="), "{}", u[2]);
+        assert!(u[2].ends_with("</dev/null"));
+        assert!(u[2].starts_with("exec env -u CLAUDECODE"));
+        // verifier — verdict 파일을 써야 하므로 HERDR_READONLY 금지(스크럽·PI 디렉터리는 적용)
+        let uv = wrap_inner_command(false, "verifier", &pi_inner);
+        assert!(!uv[2].contains("HERDR_READONLY"), "{}", uv[2]);
+        assert!(uv[2].contains("-u CLAUDECODE -u OPENAI_BASE_URL"));
+        assert!(uv[2].contains("PI_CODING_AGENT_DIR="));
+        // explore — 읽기전용 탐색도 격리
+        let ue = wrap_inner_command(false, "explore", &pi_inner);
+        assert!(ue[2].contains("HERDR_READONLY=1"));
+        // coder — 기존 계약 불변(격리 없음)
+        let uc = wrap_inner_command(false, "coder", &pi_inner);
+        assert!(uc[2].starts_with("exec env "));
+        assert!(!uc[2].contains("HERDR_READONLY"));
+        assert!(!uc[2].contains("-u CLAUDECODE"));
+        assert!(!uc[2].contains("PI_CODING_AGENT_DIR"));
+        // Windows 분기 — `set` 토큰 형태
+        let w = wrap_inner_command(true, "advisor", &pi_inner);
+        assert!(w.iter().any(|a| a == "HERDR_READONLY=1&&"));
+        assert!(w.iter().any(|a| a == "CLAUDECODE=&&"));
+        assert!(w.iter().any(|a| a == "OPENAI_BASE_URL=&&"));
+        assert!(w.iter().any(|a| a.contains("PI_CODING_AGENT_DIR=")));
+        assert!(w.join(" ").contains("< NUL"));
+        let wv = wrap_inner_command(true, "verifier", &pi_inner);
+        assert!(!wv.iter().any(|a| a.contains("HERDR_READONLY")), "verifier는 절대 readonly 아님");
+        assert!(wv.iter().any(|a| a == "CLAUDECODE=&&"));
+        // pi가 아닌 verifier 워커(claude)는 PI 디렉터리 없음
+        let claude_inner = vec!["claude".to_string(), "-p".to_string(), "x".to_string()];
+        let uvc = wrap_inner_command(false, "verifier", &claude_inner);
+        assert!(!uvc[2].contains("PI_CODING_AGENT_DIR="));
+        assert!(uvc[2].contains("-u CLAUDECODE"));
+    }
+
+    // ---------- ScopeGate 프리커밋 (실 git 저장소 통합 검증) ----------
+
+    fn git_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dg-sg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = dir.display().to_string();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.t"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let out = ProcCommand::new("git")
+                .arg("-C")
+                .arg(&s)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} 실패: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        dir
+    }
+
+    fn git_run(repo: &Path, args: &[&str]) {
+        let out = ProcCommand::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} 실패: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn sg_state(scope: Option<&str>) -> PipelineState {
+        pipeline::init_pipeline(&PipelineInit {
+            fork_id: "fk_sg".to_string(),
+            run_id: None,
+            brief_path: ".herdr/briefs/t.md".to_string(),
+            worktree_path: None,
+            branch: "feat/sg".to_string(),
+            scope_glob: scope.map(str::to_string),
+            max_reworks: 2,
+            coder_model: "m".to_string(),
+            verifier_model: "v".to_string(),
+            with_explore: false,
+            explore_model: None,
+            explore_skip_reason: None,
+        })
+        .0
+    }
+
+    #[test]
+    fn enforce_scope_gate_commits_only_in_scope_paths() {
+        let repo = git_repo("ok");
+        let state = sg_state(Some("src/**"));
+        // 코더가 만든 변경 — in-scope 신규 파일 + .herdr 컨텍스트 맵(스테이징·카운트 제외)
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::create_dir_all(repo.join(".herdr/context")).unwrap();
+        std::fs::write(repo.join(".herdr/context/fk_sg-map.md"), "# map\n").unwrap();
+        let pre_head = verdict::resolve_git_head(&repo);
+        let res = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap();
+        assert!(res.is_some(), "커밋 생성");
+        // 커밋 내용 — src/a.rs만(.herdr 산출물은 git add 대상이 아니다)
+        let show = git_output(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
+        let committed: Vec<&str> = show.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(committed, vec!["src/a.rs"], "명시적 경로 스테이징: {committed:?}");
+        // 스테이징 잔여는 .herdr 미트래킹뿐
+        let st = git_output(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(
+            st.lines().all(|l| l.contains(".herdr")),
+            ".herdr만 미스테이징: {st}"
+        );
+        // 재실행 — 클린(스테이징 가능 없음)이면 Ok(None)
+        let res2 = enforce_scope_gate_and_commit(&repo, &repo, &state, res.as_deref()).unwrap();
+        assert_eq!(res2, None);
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn enforce_scope_gate_blocks_out_of_scope_without_committing() {
+        let repo = git_repo("block");
+        let state = sg_state(Some("src/**"));
+        // 도메인 밖 파일 — 커밋 없이 차단
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs/x.md"), "notes\n").unwrap();
+        let pre_head = verdict::resolve_git_head(&repo);
+        let err = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
+        assert!(err.starts_with("[Guard] scope_gate blocked"), "{err}");
+        assert!(err.contains("\nFix: "), "2행 가드: {err}");
+        // git add/commit 0회 — HEAD 불변·파일 미스테이징
+        assert_eq!(verdict::resolve_git_head(&repo), pre_head, "커밋 없음");
+        let st = git_output(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(st.contains("docs"), "차단 시 스테이징 없음: {st}");
+        // 위반 파일 제거 → 통과
+        std::fs::remove_file(repo.join("docs/x.md")).unwrap();
+        let res = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap();
+        assert_eq!(res, None, "더 이상 스테이징할 것이 없음");
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn enforce_scope_gate_scans_committed_diff_and_untracked_content() {
+        // (a) 코더가 이미 커밋한 비밀 — base..HEAD diff의 추가 라인에서 검출
+        let repo = git_repo("leak");
+        let state = sg_state(Some("src/**"));
+        let pre_head = verdict::resolve_git_head(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/leak.rs"),
+            "token = \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n",
+        )
+        .unwrap();
+        git_run(&repo, &["add", "src/leak.rs"]);
+        git_run(&repo, &["commit", "-q", "-m", "leak"]);
+        let err = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
+        assert!(err.contains("pattern=github_pat"), "커밋된 비밀 검출: {err}");
+        assert!(!err.contains("ghp_0123456789"), "비밀 바이트 미출력: {err}");
+        std::fs::remove_dir_all(&repo).ok();
+
+        // (b) 미트래킹 파일 본문의 개인 홈 경로 — diff에 없어도 본문 스캔으로 검출
+        let repo2 = git_repo("leak2");
+        std::fs::create_dir_all(repo2.join("src")).unwrap();
+        std::fs::write(repo2.join("src/notes.txt"), "see /Users/alice/secret/plan.md\n").unwrap();
+        let pre2 = verdict::resolve_git_head(&repo2);
+        let err2 =
+            enforce_scope_gate_and_commit(&repo2, &repo2, &sg_state(Some("src/**")), pre2.as_deref())
+                .unwrap_err();
+        assert!(err2.contains("pattern=personal_home_path"), "미트래킹 누출 검출: {err2}");
+        assert!(!err2.contains("/Users/alice"), "개인 경로 미출력: {err2}");
+        std::fs::remove_dir_all(&repo2).ok();
+
+        // (c) 상한 초과 — 스코프는 통과인 6 파일
+        let repo3 = git_repo("cap");
+        std::fs::create_dir_all(repo3.join("src")).unwrap();
+        for i in 0..6 {
+            std::fs::write(repo3.join(format!("src/m{i}.rs")), "fn m() {}\n").unwrap();
+        }
+        let pre3 = verdict::resolve_git_head(&repo3);
+        let err3 =
+            enforce_scope_gate_and_commit(&repo3, &repo3, &sg_state(Some("src/**")), pre3.as_deref())
+                .unwrap_err();
+        assert!(err3.contains("too_many_changed_files"), "상한 차단: {err3}");
+        std::fs::remove_dir_all(&repo3).ok();
+    }
+
+    #[test]
+    fn enforce_scope_gate_fails_closed_on_git_inspection_failure() {
+        // (a) git 저장소가 아닌 디렉터리 — 첫 검사(git rev-parse HEAD)부터 fail-closed Err
+        //     (스폰은 성공하지만 git이 exit 128로 실패하는 경우)
+        let dir = std::env::temp_dir().join(format!("dg-sg-nogit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = enforce_scope_gate_and_commit(&dir, &dir, &sg_state(None), None).unwrap_err();
+        assert!(err.starts_with("[Guard] scope_gate git inspection failed"), "{err}");
+        assert!(err.contains("git rev-parse HEAD"), "{err}");
+        assert!(err.contains("\nFix: "), "2행 가드: {err}");
+
+        // (b) 유효 저장소 + 존재하지 않는(잃어버린) pre_head — base..HEAD diff 검사가
+        //     실패해도 절대 빈 베터로 흡수되지 않고 fail-closed Err(P1-3 핵심:
+        //     커밋된 변경분이 0건으로 위장되어 게이트를 우회하는 일이 없다)
+        let repo = git_repo("failclosed");
+        let before = verdict::resolve_git_head(&repo);
+        let err2 = enforce_scope_gate_and_commit(
+            &repo,
+            &repo,
+            &sg_state(Some("src/**")),
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        )
+        .unwrap_err();
+        assert!(err2.starts_with("[Guard] scope_gate git inspection failed"), "{err2}");
+        assert!(err2.contains("git diff --name-only"), "{err2}");
+        assert!(err2.contains("\nFix: "), "2행 가드: {err2}");
+        // 실패 시 git add/commit 0회 — HEAD·스테이징 불변
+        assert_eq!(verdict::resolve_git_head(&repo), before, "커밋 없음");
+        let st = git_output(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(st.trim().is_empty(), "차단 시 스테이징 없음: {st}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn porcelain_and_diff_parsers_handle_renames_and_nulls() {
+        // -z 포맷: 리네임은 `R  new\0old\0`(실측 계약) — 양쪽 경로 수집.
+        // XY는 2자 고정(미지정 칸은 공백) — 원본쪽은 삭제(D )로 펼친다.
+        let entries = parse_porcelain_entries_z("R  b.txt\0a.txt\0?? c.txt\0D  d.txt\0");
+        assert_eq!(
+            entries,
+            vec![
+                ("D".to_string(), "a.txt".to_string()),
+                ("R ".to_string(), "b.txt".to_string()),
+                ("??".to_string(), "c.txt".to_string()),
+                ("D ".to_string(), "d.txt".to_string()),
+            ]
+        );
+        // 빈 트레일링 NUL·짧은 엔트리 무시
+        assert!(parse_porcelain_entries_z("\0").is_empty());
+        assert!(parse_porcelain_entries_z("ab\0").is_empty());
+        // diff 파서 — +++ 헤더 파일 추적·+++ 라인 제외·커밋된 헤더 재설정
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\nold\n+let secret = 1;\ndiff --git a/b.txt b/b.txt\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+added\n";
+        let lines = parse_added_diff_lines(diff);
+        assert_eq!(
+            lines,
+            vec![
+                ("src/a.rs".to_string(), "let secret = 1;".to_string()),
+                ("b.txt".to_string(), "added".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verifier_and_advisor_argv_respect_roster_cli_and_clean_room() {
+        let dir = std::env::temp_dir().join(format!("dg-roster-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let herdr = dir.join(".herdr");
+        std::fs::create_dir_all(&herdr).unwrap();
+        std::fs::write(
+            herdr.join("roster.json"),
+            r#"{"profiles":{"quota-saver":{"roles":{
+                "verifier":{"cli":"claude","model":"v-model","readonly":true},
+                "advisor":{"cli":"codex","model":"a-model","readonly":true}}}}}"#,
+        )
+        .unwrap();
+        let cfg = ExecConfig {
+            hc_bin: "hc".to_string(),
+            dg_bin: "dg".to_string(),
+            repo_dir: dir.clone(),
+        };
+        let state = init_state("fk_cli", 2);
+        // verifier — claude argv + 클린룸(--setting-sources user), 프롬프트는 -p 뒤 마지막
+        let vp = PathBuf::from(".herdr/verify/fk_cli-verdict.json");
+        let argv = verifier_inner_argv(&cfg, &state, &vp);
+        let bin = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]).to_string();
+        assert_eq!(bin, "claude", "로스터 verifier cli 존중: {argv:?}");
+        assert!(argv.iter().any(|a| a == "--setting-sources"), "{argv:?}");
+        let sp = argv.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(argv[sp + 1], "user");
+        let p = argv.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(argv.len(), p + 2, "프롬프트가 -p 뒤 마지막 원소: {argv:?}");
+        assert!(argv[p + 1].contains("검증하라"), "검증 프롬프트: {}", argv[p + 1]);
+        // advisor — codex argv + 클린룸(read-only·문서 0바이트·사용자 설정 무시)
+        let aargv = advisor_inner_argv(&cfg, &state);
+        assert!(argv_uses_codex(&aargv), "codex 감지: {aargv:?}");
+        assert!(aargv.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(aargv.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
+        assert!(aargv.iter().any(|a| a == "--ignore-user-config"));
+        // 프롬프트는 마지막 위치 인자(클린룸 플래그는 그 앞) — G3 자문 프롬프트 검증
+        let last = aargv.last().unwrap();
+        assert!(last.contains("G3 자문"), "프롬프트가 마지막: {last}");
+        let before_last = &aargv[..aargv.len() - 1];
+        assert!(before_last.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn issue_merge_seal_writes_verifiable_seal() {
+        let repo = git_repo("seal");
+        let cfg = ExecConfig {
+            hc_bin: "hc".to_string(),
+            dg_bin: "dg".to_string(),
+            repo_dir: repo.clone(),
+        };
+        let mut state = init_state("fk_seal", 2);
+        state.fork_id = "fk_seal".to_string();
+        // verdict 파일 — verdict_sha256 계산 대상
+        std::fs::create_dir_all(repo.join(".herdr/verify")).unwrap();
+        std::fs::write(repo.join(".herdr/verify/fk_seal-verdict.json"), "{\"decision\":\"pass\"}").unwrap();
+        state.last_verdict_path = Some(".herdr/verify/fk_seal-verdict.json".to_string());
+        let executor = RealPipelineExecutor::new(cfg);
+        let path = executor.issue_merge_seal(&state, &repo, 42).unwrap();
+        assert!(path.to_string_lossy().contains("advisor-pass-fk"), "{}", path.display());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let seal: dgate_core::hook::MergeSeal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(seal.schema_version, 2);
+        assert_eq!(seal.kind, "dgate-merge-seal");
+        assert_eq!(seal.decision, "pass");
+        assert_eq!(seal.pr_number, Some(42));
+        assert_eq!(seal.fork_id, "fk_seal");
+        let head = verdict::resolve_git_head(&repo).unwrap();
+        assert_eq!(seal.head_sha, head, "발급 시점 HEAD 결속");
+        assert_eq!(
+            seal.verdict_sha256,
+            Some(dgate_core::hook::sha256_hex(b"{\"decision\":\"pass\"}")),
+            "verdict 파일 지문"
+        );
+        // 발급된 봉인으로 머지 게이트 검증 통과·PR 번호 결속
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let cwd = repo.to_str().unwrap();
+        assert!(dgate_core::hook::verify_merge_seal_for_command(Some(cwd), "gh pr merge 42 --squash", now).is_ok());
+        assert!(dgate_core::hook::verify_merge_seal_for_command(Some(cwd), "gh pr merge 43 --squash", now).is_err());
+        std::fs::remove_dir_all(&repo).ok();
     }
 }

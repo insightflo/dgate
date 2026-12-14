@@ -26,10 +26,12 @@
 //!   건드리지 않고 판정을 재현한다.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::verdict::resolve_git_head;
 
 use crate::db::{open_db_safe, resolve_project_identity, OpenDbOptions};
 use crate::engine::{classify_tool, is_self_invocation, record_tool_outcome, EventSource, RecordInput};
@@ -108,37 +110,272 @@ pub fn is_sublead_merge_command(raw: &str) -> bool {
     is_merge_publish_command(raw) || raw.contains("git merge")
 }
 
-/// cwd(및 상위 3단계)의 `.herdr/verify/advisor-pass*` 중 최신 것이 TTL 창 안이면 true.
-pub fn has_fresh_advisor_pass(cwd: Option<&str>) -> bool {
-    let Some(cwd) = cwd.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let mut dir = std::path::PathBuf::from(cwd);
-    for _ in 0..4 {
-        let verify = dir.join(".herdr").join("verify");
-        if let Ok(entries) = std::fs::read_dir(&verify) {
-            let now = now_ms();
-            for e in entries.flatten() {
-                let fname = e.file_name().to_string_lossy().into_owned();
-                if !fname.starts_with("advisor-pass") || fname.ends_with(".used") {
-                    continue;
-                }
-                if let Ok(m) = e.metadata().and_then(|md| md.modified()) {
-                    let ms = m
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    if now.saturating_sub(ms) <= ADVISOR_PASS_TTL_MS as i64 {
-                        return true;
-                    }
-                }
+/// Merge Seal 스키마 버전 — v1(mtime만 검사)은 폐기, JSON 봉인 계약으로 교체(HARNESS-D1).
+pub const MERGE_SEAL_SCHEMA_VERSION: u32 = 2;
+/// Merge Seal 파일 종류 식별자 — 더미 `{}`·오류 JSON·마크다운과 구별한다.
+pub const MERGE_SEAL_KIND: &str = "dgate-merge-seal";
+
+/// sha256 hex — Merge Seal의 diff_fingerprint·verdict_sha256 계산 공용 헬퍼.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut h = Sha256::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut s = String::with_capacity(out.len() * 2);
+    for b in out {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// advisor-g3 pass 발급 머지 봉인 — 발행 명령(`gh pr merge <num>`·main/master push)과
+/// 1:1로 결속된다. `write_merge_seal`로만 발급되고 `verify_merge_seal_for_command`가
+/// 스키마·TTL·PR번호·HEAD 결속을 명령 문맥에 맞게 검증한다(단순 mtime 신뢰 금지).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeSeal {
+    pub schema_version: u32,
+    pub kind: String,
+    pub fork_id: String,
+    pub repository_root: String,
+    pub head_sha: String,
+    pub diff_fingerprint: String,
+    pub pr_number: Option<u64>,
+    pub verdict_sha256: Option<String>,
+    /// 반드시 `"pass"`여야 한다(그 외 판정은 봉인 자체가 무효).
+    pub decision: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Merge Seal 발급 — fork_id를 파일명 안전 문자(`[A-Za-z0-9_-]`)로 정규화해
+/// `<repo_dir>/.herdr/verify/advisor-pass-<fork_id>.json`에 원자적(tmp+rename)으로 쓴다.
+pub fn write_merge_seal(repo_dir: &Path, seal: &MergeSeal) -> Result<PathBuf, String> {
+    let safe_fork: String = seal
+        .fork_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
             }
-        }
+        })
+        .collect();
+    if safe_fork.is_empty() {
+        return Err("merge seal: fork_id가 비어 파일명을 만들 수 없음".to_string());
+    }
+    let verify_dir = repo_dir.join(".herdr").join("verify");
+    std::fs::create_dir_all(&verify_dir)
+        .map_err(|e| format!("merge seal 디렉터리 생성 실패 {}: {e}", verify_dir.display()))?;
+    let final_path = verify_dir.join(format!("advisor-pass-{safe_fork}.json"));
+    let tmp = verify_dir.join(format!(".advisor-pass-{safe_fork}.json.tmp"));
+    let body =
+        serde_json::to_string(seal).map_err(|e| format!("merge seal 직렬화 실패: {e}"))?;
+    std::fs::write(&tmp, &body)
+        .map_err(|e| format!("merge seal 쓰기 실패 {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &final_path)
+        .map_err(|e| format!("merge seal 교체 실패 {}: {e}", final_path.display()))?;
+    Ok(final_path)
+}
+
+/// Merge Seal 검색 디렉터리 후보 — cwd에서 위로 4단계 + `git rev-parse --git-common-dir`
+/// 폴백(연결 worktree의 `.git` 파일은 메인 저장소를 가리키므로 worktree에서 병합할 때
+/// 메인 저장소 봉인을 찾는다).
+fn merge_seal_candidate_dirs(cwd: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let Some(cwd_s) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return out;
+    };
+    let mut dir = PathBuf::from(cwd_s);
+    for _ in 0..4 {
+        out.push(dir.join(".herdr").join("verify"));
         if !dir.pop() {
             break;
         }
     }
-    false
+    let git_ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd_s)
+        .args(["rev-parse", "--git-common-dir"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    if let Some(o) = git_ok {
+        let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let common = PathBuf::from(&raw);
+            let resolved = if common.is_absolute() {
+                common
+            } else {
+                Path::new(cwd_s).join(common)
+            };
+            // 메인 `.git` 디렉터리의 상위가 저장소 루트다.
+            if let Some(root) = resolved.parent() {
+                let cand = root.join(".herdr").join("verify");
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 봉인 파일 1건 검증 — 스키마·종류·판정·head_sha hex·TTL 상·하한·파일 mtime 신선도.
+fn parse_merge_seal(path: &Path, now: u64, mtime_ms: i64) -> Result<MergeSeal, String> {
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("봉인 읽기 실패: {e}"))?;
+    let seal: MergeSeal = serde_json::from_str(&raw)
+        .map_err(|e| format!("봉인 JSON 파싱 실패(더미·마크다운 불가): {e}"))?;
+    if seal.schema_version != MERGE_SEAL_SCHEMA_VERSION {
+        return Err(format!(
+            "schema_version 불일치: {} (지원 {})",
+            seal.schema_version, MERGE_SEAL_SCHEMA_VERSION
+        ));
+    }
+    if seal.kind != MERGE_SEAL_KIND {
+        return Err(format!("kind 불일치: {:?}", seal.kind));
+    }
+    if seal.decision != "pass" {
+        return Err(format!("decision 불일치: {:?}", seal.decision));
+    }
+    let head_hex = seal.head_sha.len() >= 7
+        && seal.head_sha.chars().all(|c| c.is_ascii_hexdigit());
+    if !head_hex {
+        return Err("head_sha가 7자 이상 hex가 아님".to_string());
+    }
+    if seal.expires_at_ms <= now {
+        return Err("만료된 봉인(expired)".to_string());
+    }
+    if seal.expires_at_ms > seal.issued_at_ms.saturating_add(ADVISOR_PASS_TTL_MS) {
+        return Err("TTL 상한 초과(위조 의심)".to_string());
+    }
+    if seal.issued_at_ms > now.saturating_add(60_000) {
+        return Err("미래 시각 발급(시계 이상)".to_string());
+    }
+    if mtime_ms >= 0 && now.saturating_sub(mtime_ms as u64) > ADVISOR_PASS_TTL_MS {
+        return Err("봉인 파일 mtime 만료".to_string());
+    }
+    Ok(seal)
+}
+
+/// `gh pr merge` 명령에서 PR 번호 추출 — 위치 인자(`gh pr merge 42 --squash`),
+/// 플래그 뒤 위치 인자(`gh pr merge --squash 42`), URL(`…/pull/42`) 전부 지원.
+fn extract_gh_pr_merge_number(raw: &str) -> Option<u64> {
+    let pos = raw.find("gh pr merge")?;
+    let tail = &raw[pos + "gh pr merge".len()..];
+    for tok in tail.split_whitespace() {
+        if let Some(p) = tok.find("/pull/") {
+            let digits: String = tok[p + 6..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                if let Ok(n) = digits.parse() {
+                    return Some(n);
+                }
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        if let Ok(n) = tok.parse() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// 명령 결속 검증 — `gh pr merge <num>`은 PR 번호(명령에 번호가 있으면) 결속,
+/// 번호 없는 merge와 main/master push는 현재 HEAD 결속(HEAD 불일치 머지 차단).
+fn seal_matches_command(
+    cwd: Option<&str>,
+    raw_cmd: &str,
+    seal: &MergeSeal,
+) -> Result<(), String> {
+    if raw_cmd.contains("gh pr merge") {
+        if let Some(pr) = extract_gh_pr_merge_number(raw_cmd) {
+            if seal.pr_number != Some(pr) {
+                return Err(format!(
+                    "PR 번호 불일치: 봉인={} 명령={pr}",
+                    seal.pr_number
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "없음".to_string())
+                ));
+            }
+            return Ok(());
+        }
+        let head = resolve_git_head(Path::new(cwd.unwrap_or(".")));
+        if head.as_deref() != Some(seal.head_sha.as_str()) {
+            return Err("HEAD 불일치(봉인된 head_sha와 현재 HEAD가 다름)".to_string());
+        }
+        return Ok(());
+    }
+    if raw_cmd.contains("git push") {
+        let head = resolve_git_head(Path::new(cwd.unwrap_or(".")));
+        if head.as_deref() != Some(seal.head_sha.as_str()) {
+            return Err("HEAD 불일치(봉인된 head_sha와 현재 HEAD가 다름)".to_string());
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// 명령 인식 Merge Seal 검증 — `advisor-pass*`(단, `.used` 제외) 파일들을 엄격 파싱해
+/// 유효·명령 결속 통과 시 봉인 경로를 반환한다. 더미 `{}`·오류 JSON·만료·TTL 초과·
+/// PR번호/HEAD 불일치는 전부 `Err`(fail-closed)이다.
+pub fn verify_merge_seal_for_command(
+    cwd: Option<&str>,
+    raw_cmd: &str,
+    now_ms: u64,
+) -> Result<PathBuf, String> {
+    let dirs = merge_seal_candidate_dirs(cwd);
+    let mut scanned = 0usize;
+    let mut last_err = String::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !fname.starts_with("advisor-pass") || fname.ends_with(".used") {
+                continue;
+            }
+            scanned += 1;
+            let path = e.path();
+            let mtime_ms = e
+                .metadata()
+                .and_then(|md| md.modified())
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(-1);
+            match parse_merge_seal(&path, now_ms, mtime_ms) {
+                Ok(seal) => match seal_matches_command(cwd, raw_cmd, &seal) {
+                    Ok(()) => return Ok(path),
+                    Err(err) => last_err = err,
+                },
+                Err(err) => last_err = err,
+            }
+        }
+    }
+    Err(if scanned == 0 {
+        "유효한 advisor-pass 봉인 후보가 없음".to_string()
+    } else {
+        last_err
+    })
+}
+
+/// (하위 호환 공개 계약) 유효한 봉인 존재만 확인 — 명령 결속 검사는 생략.
+/// guard 본체는 `verify_merge_seal_for_command(cwd, raw_cmd, now)`을 직접 쓴다.
+pub fn has_fresh_advisor_pass(cwd: Option<&str>) -> bool {
+    let now = now_ms().max(0) as u64;
+    verify_merge_seal_for_command(cwd, "", now).is_ok()
 }
 
 #[cfg(test)]
@@ -159,6 +396,176 @@ mod merge_gate_tests {
         .to_string()
     }
 
+    fn now_u64() -> u64 {
+        super::now_ms().max(0) as u64
+    }
+
+    fn seal_now(now: u64, pr: Option<u64>, head: &str) -> MergeSeal {
+        MergeSeal {
+            schema_version: MERGE_SEAL_SCHEMA_VERSION,
+            kind: MERGE_SEAL_KIND.to_string(),
+            fork_id: "fk_test".to_string(),
+            repository_root: "/repo".to_string(),
+            head_sha: head.to_string(),
+            diff_fingerprint: sha256_hex(b"diff"),
+            pr_number: pr,
+            verdict_sha256: Some(sha256_hex(b"verdict")),
+            decision: "pass".to_string(),
+            issued_at_ms: now,
+            expires_at_ms: now + ADVISOR_PASS_TTL_MS,
+        }
+    }
+
+    #[test]
+    fn merge_gate_seal_negative_matrix() {
+        let env = gate_env();
+        let tmp = std::env::temp_dir().join(format!("dg-mg-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".herdr/verify")).unwrap();
+        let cwd = tmp.to_str().unwrap().to_string();
+        let now = now_u64();
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let blocked = |cmd: &str| {
+            let out = run_hook_mode("--guard", &cmd_json_with_cwd(cmd, &cwd), &env);
+            assert!(out.contains("advisor pass"), "차단 기대 cmd={cmd} out={out}");
+        };
+
+        // 더미 `{}`·마크다운 오류 파일 — 봉인이 아니다(기존 mtime-only 가드의 실제 사고 재현)
+        std::fs::write(tmp.join(".herdr/verify/advisor-pass-dummy.json"), "{}").unwrap();
+        std::fs::write(tmp.join(".herdr/verify/advisor-pass-error.md"), "# error\nnot json").unwrap();
+        blocked("gh pr merge 1 --squash");
+        std::fs::remove_file(tmp.join(".herdr/verify/advisor-pass-dummy.json")).unwrap();
+        std::fs::remove_file(tmp.join(".herdr/verify/advisor-pass-error.md")).unwrap();
+
+        let cases: Vec<(MergeSeal, &str)> = vec![
+            // 만료(expired)
+            (
+                MergeSeal {
+                    issued_at_ms: now.saturating_sub(120_000),
+                    expires_at_ms: now.saturating_sub(30_000),
+                    ..seal_now(now, Some(2), head)
+                },
+                "gh pr merge 2 --squash",
+            ),
+            // TTL 상한 초과(위조 — far-future expiry)
+            (
+                MergeSeal {
+                    expires_at_ms: now + ADVISOR_PASS_TTL_MS + 60_000,
+                    ..seal_now(now, Some(3), head)
+                },
+                "gh pr merge 3 --squash",
+            ),
+            // schema_version 불일치
+            (MergeSeal { schema_version: 1, ..seal_now(now, Some(4), head) }, "gh pr merge 4 --squash"),
+            // kind 불일치
+            (MergeSeal { kind: "advisor-pass".to_string(), ..seal_now(now, Some(5), head) }, "gh pr merge 5 --squash"),
+            // decision 불일치
+            (MergeSeal { decision: "fail".to_string(), ..seal_now(now, Some(6), head) }, "gh pr merge 6 --squash"),
+            // head_sha 비hex(7자 미만)
+            (MergeSeal { head_sha: "zzzz".to_string(), ..seal_now(now, Some(7), head) }, "gh pr merge 7 --squash"),
+            // PR 번호 불일치(봉인 41, 명령 42)
+            (seal_now(now, Some(41), head), "gh pr merge 42 --squash"),
+        ];
+        for (seal, cmd) in cases {
+            let path = write_merge_seal(&tmp, &seal).unwrap();
+            blocked(cmd);
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // HEAD 결속 불일치 — 비 git 디렉터리에서는 HEAD를 못 구하므로 push·bare merge 모두 차단
+        let path = write_merge_seal(&tmp, &seal_now(now, None, head)).unwrap();
+        blocked("git push origin main");
+        blocked("gh pr merge --squash");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn merge_seal_verifier_unit_matrix() {
+        let tmp = std::env::temp_dir().join(format!("dg-mg-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".herdr/verify")).unwrap();
+        let cwd = tmp.to_str().unwrap();
+        let now = now_u64();
+        let head = "123456789abcdef0123456789abcdef01234567";
+
+        // 발급 → 검증(경로 일치)
+        let seal = seal_now(now, Some(42), head);
+        let path = write_merge_seal(&tmp, &seal).unwrap();
+        assert_eq!(
+            verify_merge_seal_for_command(Some(cwd), "gh pr merge 42 --squash", now),
+            Ok(path)
+        );
+        // URL·플래그 뒤 번호 형태도 동일 PR 결속
+        assert!(verify_merge_seal_for_command(Some(cwd), "gh pr merge --squash 42", now).is_ok());
+        assert!(
+            verify_merge_seal_for_command(Some(cwd), "gh pr merge https://github.com/o/r/pull/42", now).is_ok()
+        );
+        assert_eq!(extract_gh_pr_merge_number("gh pr merge 837 --squash"), Some(837));
+        assert_eq!(extract_gh_pr_merge_number("gh pr merge --squash 99"), Some(99));
+        assert_eq!(extract_gh_pr_merge_number("gh pr merge --squash"), None);
+        assert_eq!(extract_gh_pr_merge_number("git push origin main"), None);
+
+        // 만료 시각 이후엔 거부·PR 불일치 거부
+        assert!(verify_merge_seal_for_command(Some(cwd), "gh pr merge 42 --squash", now + ADVISOR_PASS_TTL_MS + 1).is_err());
+        assert!(verify_merge_seal_for_command(Some(cwd), "gh pr merge 43 --squash", now).is_err());
+        // 명령 결속 없는 경로(has_fresh_advisor_pass) — 봉인 존재만으로 통과
+        assert!(has_fresh_advisor_pass(Some(cwd)));
+        assert!(!has_fresh_advisor_pass(Some("/nonexistent-dg-mg-unit")));
+        assert!(!has_fresh_advisor_pass(None));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn merge_seal_head_binding_in_real_repo() {
+        let env = gate_env();
+        let tmp = std::env::temp_dir().join(format!("dg-mg-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cwd_s = tmp.display().to_string();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.t"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd_s)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} 실패: {}", args, String::from_utf8_lossy(&out.stderr));
+        }
+        let head = resolve_git_head(&tmp).expect("HEAD 해석");
+        let now = now_u64();
+
+        // HEAD 결속 통과 — git push origin main(가드는 판정만 한다, 실제 push는 없다)
+        let path = write_merge_seal(&tmp, &seal_now(now, Some(9), &head)).unwrap();
+        let allow = run_hook_mode("--guard", &cmd_json_with_cwd("git push origin main", &cwd_s), &env);
+        assert_eq!(allow, r#"{"decision":"allow"}"#);
+        let allow2 = run_hook_mode("--guard", &cmd_json_with_cwd("gh pr merge 9 --squash", &cwd_s), &env);
+        assert_eq!(allow2, r#"{"decision":"allow"}"#);
+
+        // HEAD 불일치 — 봉인 헤드만 다른 별도 봉인을 추가하면 이후 push는 차단된다
+        let flip = if head.starts_with('f') { "0" } else { "f" };
+        let bad_head = format!("{flip}{}", &head[1..]);
+        write_merge_seal(
+            &tmp,
+            &MergeSeal {
+                fork_id: "fk_other".to_string(),
+                head_sha: bad_head,
+                ..seal_now(now, None, &head)
+            },
+        )
+        .unwrap();
+        // 정상 봉인을 제거해 bad만 남긴다(파일명이 fork_id로 구분된다)
+        std::fs::remove_file(&path).unwrap();
+        let blocked = run_hook_mode("--guard", &cmd_json_with_cwd("git push origin main", &cwd_s), &env);
+        assert!(blocked.contains("advisor pass"), "HEAD 불일치 차단: {blocked}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
     #[test]
     fn merge_gate_blocks_pr_merge_and_main_push_without_pass() {
         let env = gate_env();
@@ -166,6 +573,7 @@ mod merge_gate_tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let out = run_hook_mode("--guard", &cmd_json_with_cwd("gh pr merge 837 --squash", tmp.to_str().unwrap()), &env);
         assert!(out.contains("advisor pass"), "pr merge 차단: {out}");
+        assert!(out.contains("[Guard]") && out.contains("Fix:"), "2행 가드 형식: {out}");
         let out2 = run_hook_mode("--guard", &cmd_json_with_cwd("git push origin main", tmp.to_str().unwrap()), &env);
         assert!(out2.contains("advisor pass"), "main push 차단: {out2}");
         // 게이트 미설정이면 통과(백워드 호환)
@@ -184,13 +592,15 @@ mod merge_gate_tests {
         // pass 없이 feature push → 통과
         let out = run_hook_mode("--guard", &cmd_json_with_cwd("git push origin feature/rust-port", tmp.to_str().unwrap()), &env);
         assert_eq!(out, r#"{"decision":"allow"}"#);
-        // pass 생성 직후 머지 → 통과 / .used·만료 pass는 무시
-        std::fs::write(verify.join("advisor-pass.json2"), "{}").unwrap();
+        // 유효 Merge Seal(PR 838 결속) 발급 직후 머지 → 통과 / .used 표시는 무시
+        let seal = seal_now(now_u64(), Some(838), "0123456789abcdef0123456789abcdef01234567");
+        let path = write_merge_seal(&tmp, &seal).unwrap();
+        assert!(path.to_string_lossy().contains("advisor-pass-fk_test.json"));
         let out2 = run_hook_mode("--guard", &cmd_json_with_cwd("gh pr merge 838 --squash", tmp.to_str().unwrap()), &env);
         assert_eq!(out2, r#"{"decision":"allow"}"#);
-        std::fs::rename(verify.join("advisor-pass.json2"), verify.join("advisor-pass.json2.used")).unwrap();
-        let out3 = run_hook_mode("--guard", &cmd_json_with_cwd("gh pr merge 839 --squash", tmp.to_str().unwrap()), &env);
-        assert!(out3.contains("advisor pass"), ".used pass 무시: {out3}");
+        std::fs::rename(&path, verify.join("advisor-pass-fk_test.json.used")).unwrap();
+        let out3 = run_hook_mode("--guard", &cmd_json_with_cwd("gh pr merge 838 --squash", tmp.to_str().unwrap()), &env);
+        assert!(out3.contains("advisor pass"), ".used 봉인 무시: {out3}");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
@@ -218,11 +628,21 @@ mod merge_gate_tests {
     }
 }
 
-/// 읽기전용 `run_command` 화이트리스트 (§6.2 — 안전 인자 포함 접두사 매칭)
-const READONLY_CMD_PREFIXES: [&str; 10] = [
+/// 읽기전용 `run_command` 화이트리스트 (§6.2 — 안전 인자 포함 접두사 매칭).
+/// HARNESS-D1 확장: git 읽기 계열(show·rev-parse·ls-files·blame·merge-base,
+/// branch는 --show-current/--list만), 빌드·테스트 실행기(cargo·vitest·tsc·pytest·ruff·go),
+/// pnpm 체크 스크립트. 실행기는 아래 `dangerous_flags`로 쓰기 플래그를 별도 차단한다.
+const READONLY_CMD_PREFIXES: [&str; 30] = [
     "git status",
     "git diff",
     "git log",
+    "git show",
+    "git rev-parse",
+    "git ls-files",
+    "git blame",
+    "git merge-base",
+    "git branch --show-current",
+    "git branch --list",
     "node --test",
     "rg",
     "ls",
@@ -230,6 +650,19 @@ const READONLY_CMD_PREFIXES: [&str; 10] = [
     "wc",
     "head",
     "tail",
+    "cargo test",
+    "cargo check",
+    "cargo clippy",
+    "vitest run",
+    "npx vitest run",
+    "pnpm exec vitest run",
+    "tsc --noEmit",
+    "npx tsc --noEmit",
+    "pytest",
+    "ruff check",
+    "go test",
+    "pnpm check:fast",
+    "pnpm check:impact-plan",
 ];
 
 /// 변이 토큰 (§6.2 명시 목록 + 자주 쓰이는 쓰기 계열)
@@ -243,6 +676,12 @@ const MUTATING_TOKENS: &[&str] = &[
 
 /// 허용 명령별 금지 플래그 (B1) — 토큰이 플래그와 동일하거나 `플래그=` 접두면 deny.
 /// `-c`는 git에서만 위험(rg -c 카운트·wc -c 바이트 수는 무해)하므로 명령별 스코프.
+/// HARNESS-D1: cargo·ruff·pytest·vitest·tsc·npx·pnpm 계열의 쓰기 플래그를 추가했다
+/// (`--fix`·`--allow-dirty`·`-u` 스냅샷 갱신·`--outDir` 방출·`-y` 즉시 설치 등).
+/// HARNESS-D1 R2(P1-1): `pnpm` arm 추가 — 화이트리스트의 `pnpm exec vitest run`은
+/// base 토큰이 `vitest`가 아니라 `pnpm`이라 vitest arm을 우회하므로, pnpm 스코프에서
+/// vitest·쓰기 계열 플래그(`-u`·`--update`·`--outputFile`·`--outDir`·`--outFile`·
+/// `--fix`·`-o`·`--output`·`-w`·`--write`)를 직접 차단한다.
 fn dangerous_flags(base: &str) -> &'static [&'static str] {
     match base {
         "git" => &[
@@ -255,16 +694,44 @@ fn dangerous_flags(base: &str) -> &'static [&'static str] {
             "--experimental-loader",
         ],
         "ls" | "cat" | "wc" | "head" | "tail" => &["-o", "--output"],
+        "cargo" => &["--fix", "--allow-dirty", "--allow-staged", "--config"],
+        "ruff" => &["--fix", "--unsafe-fixes", "--fix-only", "-o", "--output-file"],
+        "pytest" => &["-o", "--basetemp"],
+        "vitest" => &["-u", "--update", "--outputFile"],
+        "tsc" => &["--outDir", "--outFile", "--declarationDir"],
+        // npx는 tsc·vitest 허용 계열의 union + npx 고유(-p 패키지 설치·-y 즉시 확인)
+        "npx" => &[
+            "-u", "--update", "--outputFile", "--outDir", "--outFile", "-p", "--package", "-y",
+            "--yes",
+        ],
+        // pnpm — `pnpm exec vitest run` 뒤에 붙는 쓰기 플래그를 base 스코프에서 차단
+        "pnpm" => &[
+            "-u", "--update", "--outputFile", "--outDir", "--outFile", "--fix", "-o", "--output",
+            "-w", "--write",
+        ],
         _ => &[],
     }
 }
 
+/// 금지 플래그 판정 — 2글자 짧은 플래그(`-o`·`-c`·`-r`·`-e`·`-p`·`-u`)는 접착 변형
+/// (`-o/tmp/x`·`-ccore.editor=evil`·`-e1+1`)까지 차단한다(토큰이 해당 접두로 시작하면 deny).
+/// 긴 플래그는 동등·`=` 접두만 본다(예: `--output-format`은 `--output`과 다른 플래그).
 fn has_dangerous_flag(base: &str, tokens: &[&str]) -> bool {
     let flags = dangerous_flags(base);
     if flags.is_empty() {
         return false;
     }
-    tokens.iter().any(|t| flags.iter().any(|f| *t == *f || t.starts_with(&format!("{}=", f))))
+    tokens.iter().any(|t| {
+        flags.iter().any(|f| {
+            if *t == *f {
+                return true;
+            }
+            if f.len() == 2 {
+                return t.starts_with(f);
+            }
+            t.starts_with(&format!("{f}="))
+        })
+    })
 }
 
 // ---------- 정규식 (지연 컴파일·무예외) ----------
@@ -290,7 +757,13 @@ fn re_forbidden_cmd_subst() -> &'static regex::Regex {
 fn re_git_readonly() -> &'static regex::Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^git\s+(status|diff|log)(\s|$)").unwrap())
+    // branch는 --show-current/--list만 허용 — bare `git branch`(생성)·`git branch -D`(삭제)는 차단
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^git\s+(status|diff|log|show|rev-parse|ls-files|blame|merge-base|branch\s+--(show-current|list))(\s|$)",
+        )
+        .unwrap()
+    })
 }
 
 fn re_node_test() -> &'static regex::Regex {
@@ -390,10 +863,18 @@ impl GuardDecision {
     }
 }
 
+/// npx 좁은 허용 — `npx tsc --noEmit`·`npx vitest run` 두 계열만(정확히 일치하거나 뒤에 공백).
+/// 나머지 `npx …`는 전부 MUTATING_TOKENS(`npx`)에서 차단된다.
+fn is_npx_readonly_allowed(trimmed: &str) -> bool {
+    ["npx tsc --noEmit", "npx vitest run"].iter().any(|p| {
+        trimmed == *p || trimmed.starts_with(&format!("{p} "))
+    })
+}
+
 /// `run_command`·셸 실행 도구용 읽기전용 판정 (§6.2, B1): ① 개행·CR·널바이트는
 /// 무조건 즉시 deny(별도 reason), ② 화이트리스트 접두사 매칭 AND 파이프/리다이렉션/
 /// 백그라운드/명령 치환/변이 토큰 부재, ③ 허용 명령이라도 쓰기·외부실행 플래그
-/// (`--output`·`--pre`·`--import` 등) 포함 시 deny일 때만 allow한다.
+/// (`--output`·`--pre`·`--import` 등) 포함 시 deny, ④ tsc는 `--noEmit` 토큰 필수일 때만 allow한다.
 fn readonly_command_verdict(cmd: &str) -> (bool, Option<&'static str>) {
     if re_control_chars().is_match(cmd) {
         return (false, Some(DENY_MULTILINE_REASON));
@@ -408,7 +889,8 @@ fn readonly_command_verdict(cmd: &str) -> (bool, Option<&'static str>) {
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let first = tokens[0];
     let base = first.rsplit('/').next().unwrap_or(first);
-    if MUTATING_TOKENS.contains(&base) {
+    // npx 좁은 우회는 MUTATING_TOKENS 검사보다 먼저 — 딱 두 계열만 변이 토큰 검사를 통과한다
+    if !is_npx_readonly_allowed(trimmed) && MUTATING_TOKENS.contains(&base) {
         return (false, Some(DENY_NOT_WHITELISTED_REASON));
     }
     if base == "git" && !re_git_readonly().is_match(trimmed) {
@@ -424,6 +906,11 @@ fn readonly_command_verdict(cmd: &str) -> (bool, Option<&'static str>) {
         return (false, Some(DENY_NOT_WHITELISTED_REASON));
     }
     if has_dangerous_flag(base, &tokens[1..]) {
+        return (false, Some(DENY_NOT_WHITELISTED_REASON));
+    }
+    // tsc 계열은 --noEmit 필수(방출 없는 검사 전용) — 화이트리스트 접두가 이미 강제하지만 이중 방어
+    let tsc_like = base == "tsc" || (base == "npx" && trimmed.contains(" tsc "));
+    if tsc_like && !tokens.contains(&"--noEmit") {
         return (false, Some(DENY_NOT_WHITELISTED_REASON));
     }
     (true, None)
@@ -617,7 +1104,9 @@ fn guard_logic(
         }
     }
 
-    // 머지 게이트(완료 관문 집행): advisor pass 없는 병합·발행 명령 차단.
+    // 머지 게이트(완료 관문 집행): 유효한 Merge Seal 없는 병합·발행 명령 차단.
+    // 봉인 검증은 명령 인식형 — `gh pr merge <num>`은 PR 번호 결속, main/master push는
+    // HEAD 결속(봉인된 head_sha와 현재 HEAD 불일치면 차단).
     if merge_gate {
         if let (Some(n), Some(tc)) = (name, tool_call) {
             if SHELL_EXEC_TOOL_NAMES.contains(&n) {
@@ -632,10 +1121,11 @@ fn guard_logic(
                             .get("cwd")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
-                        if !has_fresh_advisor_pass(cwd) {
-                            return Some(GuardDecision::deny(
-                                "merge gate: 최근 advisor pass 없음 — 완료 관문 자문(advisor-g3) 판정 후 재시도 (해제: HERDR_MERGE_GATE 미설정)",
-                            ));
+                        let now = now_ms().max(0) as u64;
+                        if let Err(err) = verify_merge_seal_for_command(cwd, raw_str, now) {
+                            return Some(GuardDecision::deny(format!(
+                                "[Guard] merge gate: 유효한 advisor pass(Merge Seal) 없음 — {err}\nFix: advisor-g3 완료 관문으로 .herdr/verify/advisor-pass-<fork>.json을 발급한 뒤 재시도 (해제: HERDR_MERGE_GATE 미설정)"
+                            )));
                         }
                     }
                 }
@@ -942,7 +1432,7 @@ fn collect_inner(stdin_json: &str, env: &HookEnv) -> Result<(), String> {
     // 훅 busy_timeout=250ms — 3s 훅 타임아웃 내 즉시 폴백(§3.2/N1)
     let db_path = ["DGATE_DB_PATH", "DECISION_ORCHESTRATOR_DB_PATH", "GEMINI_TRICK_DB_PATH"]
         .iter()
-        .find_map(|k| env.get(k).map(|v| v).filter(|v| !v.trim().is_empty()));
+        .find_map(|k| env.get(k).filter(|v| !v.trim().is_empty()));
     let db = open_db_safe(
         db_path.as_deref(),
         OpenDbOptions {
@@ -1173,6 +1663,171 @@ mod tests {
             let d = run_guard(&run_cmd_json(cmd), &env);
             assert!(d.is_allow(), "cmd={:?} reason={:?}", cmd, d.reason);
         }
+    }
+
+    #[test]
+    fn guard_readonly_allows_expanded_whitelist() {
+        let env = ro_env();
+        for cmd in [
+            "git show HEAD",
+            "git rev-parse --git-common-dir",
+            "git ls-files",
+            "git blame src/a.rs",
+            "git merge-base HEAD origin/main",
+            "git branch --show-current",
+            "git branch --list",
+            "cargo test -p dgate-core",
+            "cargo check",
+            "cargo clippy --all-targets",
+            "vitest run",
+            "npx vitest run",
+            "pnpm exec vitest run",
+            "tsc --noEmit",
+            "tsc --noEmit --strict",
+            "npx tsc --noEmit",
+            "npx tsc --noEmit --strict",
+            "pytest",
+            "ruff check .",
+            "go test ./...",
+            "pnpm check:fast",
+            "pnpm check:impact-plan",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(d.is_allow(), "cmd={:?} reason={:?}", cmd, d.reason);
+        }
+    }
+
+    #[test]
+    fn guard_readonly_denies_bare_and_mutating_git_branch() {
+        let env = ro_env();
+        // bare `git branch`(생성)·삭제·체크아웃·스태시 — 전부 차단
+        for cmd in [
+            "git branch",
+            "git branch new-branch",
+            "git branch -D feat/x",
+            "git checkout feat/x",
+            "git stash",
+            "git clean -fd",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(!d.is_allow(), "cmd={:?}", cmd);
+            assert_eq!(d.reason.as_deref(), Some(DENY_NOT_WHITELISTED_REASON), "cmd={:?}", cmd);
+        }
+    }
+
+    #[test]
+    fn guard_readonly_npx_narrow_bypass_only() {
+        let env = ro_env();
+        // 좁은 npx 우회 — 딱 두 계열만 통과
+        assert!(run_guard(&run_cmd_json("npx tsc --noEmit"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("npx tsc --noEmit --strict"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("npx vitest run"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("npx vitest run src/a.test.ts"), &env).is_allow());
+        // 나머지 npx/npm — 전부 차단(패키지 설치·임의 실행)
+        for cmd in [
+            "npx",
+            "npx eslint .",
+            "npx create-react-app x",
+            "npx http-server",
+            "npm install",
+            "npm run build",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(!d.is_allow(), "cmd={:?}", cmd);
+            assert_eq!(d.reason.as_deref(), Some(DENY_NOT_WHITELISTED_REASON), "cmd={:?}", cmd);
+        }
+    }
+
+    #[test]
+    fn guard_readonly_denies_new_dangerous_flags_on_runner_commands() {
+        let env = ro_env();
+        for cmd in [
+            // cargo — 자동 수정·오염 상태 허용·설정 주입
+            "cargo clippy --fix",
+            "cargo fix",
+            "cargo test --allow-dirty",
+            "cargo check --allow-staged",
+            "cargo test --config net.git-fetch-with-cli=true",
+            // ruff — 자동 수정·출력 리다이렉트
+            "ruff check --fix .",
+            "ruff check --unsafe-fixes .",
+            "ruff check --fix-only .",
+            "ruff check -o /tmp/report.json .",
+            "ruff check --output-file /tmp/r.json .",
+            // pytest — ini 오버라이드·베이스 임시 디렉터리
+            "pytest -o cache_dir=/tmp/evil",
+            "pytest --basetemp /tmp/evil",
+            // vitest — 스냅샷 갱신·출력 파일
+            "vitest run -u",
+            "vitest run --update",
+            "vitest run --outputFile /tmp/o.json",
+            "npx vitest run -u",
+            // tsc/npx — 방출 디렉터리·패키지 즉시 설치
+            "tsc --noEmit --outDir dist",
+            "npx tsc --noEmit --outDir dist",
+            "npx tsc --noEmit -p evil-pkg",
+            "npx tsc --noEmit -y",
+            // npx vitest 계열 위험 플래그
+            "npx vitest run --update",
+            "npx vitest run --outputFile /tmp/o.json",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(!d.is_allow(), "cmd={:?}", cmd);
+            assert_eq!(d.reason.as_deref(), Some(DENY_NOT_WHITELISTED_REASON), "cmd={:?}", cmd);
+        }
+    }
+
+    #[test]
+    fn guard_readonly_denies_pnpm_exec_vitest_write_flags() {
+        let env = ro_env();
+        // P1-1 — `pnpm exec vitest run`의 base 토큰은 `pnpm`이라 vitest arm을 우회할 수
+        // 있었다. pnpm arm이 쓰기 플래그를 직접 차단한다(스냅샷 갱신·출력 파일·방출·수정).
+        for cmd in [
+            "pnpm exec vitest run -u",
+            "pnpm exec vitest run --update",
+            "pnpm exec vitest run --outputFile=x",
+            "pnpm exec vitest run --outputFile /tmp/o.json",
+            "pnpm exec vitest run --outDir dist",
+            "pnpm exec vitest run --outFile dist/x.js",
+            "pnpm exec vitest run --fix",
+            "pnpm exec vitest run -o /tmp/o.json",
+            "pnpm exec vitest run --output /tmp/o.json",
+            "pnpm exec vitest run -w",
+            "pnpm exec vitest run --write",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(!d.is_allow(), "cmd={:?}", cmd);
+            assert_eq!(d.reason.as_deref(), Some(DENY_NOT_WHITELISTED_REASON), "cmd={:?}", cmd);
+        }
+        // 안전한 실행 인자·체크 스크립트 플래그는 여전히 허용
+        assert!(run_guard(&run_cmd_json("pnpm exec vitest run foo.test.ts"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("pnpm check:fast --json"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("pnpm check:impact-plan"), &env).is_allow());
+    }
+
+    #[test]
+    fn guard_readonly_denies_short_flag_glue_variants() {
+        let env = ro_env();
+        // 2글자 짧은 플래그 접착 — `-o/tmp/x`·`-ccore.editor=evil`·`-e1+1`·`-o/tmp/evil`
+        for cmd in [
+            "git log -o/tmp/x",
+            "git log -ccore.editor=evil",
+            "git log --output=/tmp/x",
+            "node --test -e1+1",
+            "node --test -rprocess.binding",
+            "pytest -o/tmp/evil",
+            "ruff check -o/tmp/report.json .",
+        ] {
+            let d = run_guard(&run_cmd_json(cmd), &env);
+            assert!(!d.is_allow(), "cmd={:?}", cmd);
+            assert_eq!(d.reason.as_deref(), Some(DENY_NOT_WHITELISTED_REASON), "cmd={:?}", cmd);
+        }
+        // 무해한 유사 토큰은 여전히 통과(긴 플래그와 짧은 플래그는 다르다)
+        assert!(run_guard(&run_cmd_json("git log --oneline"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("rg -c pattern file"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("wc -c file"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("pytest -k unit"), &env).is_allow());
+        assert!(run_guard(&run_cmd_json("go test -run TestX ./..."), &env).is_allow());
     }
 
     #[test]
