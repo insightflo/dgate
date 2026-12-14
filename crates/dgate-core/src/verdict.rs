@@ -63,6 +63,16 @@ pub struct MergeDanger {
     pub blast_radius: String,
 }
 
+/// 기계 실행 EvidenceBundle에 대한 verdict 내 참조 — Verifier의 자기보고가 아니라
+/// 실제 파일·SHA-256·HEAD·diff 지문과 1:1 결속된다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceBundleRef {
+    pub path: String,
+    pub sha256: String,
+    pub head_sha: String,
+    pub diff_fingerprint: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerdictDocument {
     pub schema_version: i64,
@@ -86,6 +96,12 @@ pub struct VerdictDocument {
     /// 선택 — verdict를 생산한 verifier 모델명(예: `vendor/model-pro`). sublead backprop 이종 검증에 사용.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_model: Option<String>,
+    /// 선택 — 기계 실행 EvidenceBundle 참조. pass verdict가 생성 번들과 결속될 때 필수다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_bundle_ref: Option<EvidenceBundleRef>,
+    /// 선택 힌트 — VerificationFailureClass 9종 snake_case 중 하나만 허용.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
 }
 
 /// 검증 결과 — `valid: false`면 반드시 `effective_decision: Human`(fail-closed)
@@ -142,6 +158,231 @@ fn is_string_array(v: Option<&Value>) -> bool {
     }
 }
 
+fn is_lower_hex_exact(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn is_hex_prefix(s: &str, min_len: usize) -> bool {
+    s.len() >= min_len && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// EvidenceBundleRef.path의 상대경로 불변식 — 절대경로·`..`·NUL·백슬래시 우회를 거부한다.
+fn valid_bundle_relative_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+fn parse_evidence_bundle_ref(
+    raw: &Value,
+    opts: &ValidateVerdictOptions,
+    target_head: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<EvidenceBundleRef> {
+    let obj = match raw.as_object() {
+        Some(o) => o,
+        None => {
+            errors.push("evidence_bundle_ref가 객체가 아닙니다".to_string());
+            return None;
+        }
+    };
+    let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if !valid_bundle_relative_path(path) {
+        errors.push("evidence_bundle_ref.path가 안전한 비공백 상대경로가 아닙니다".to_string());
+    }
+    let sha256 = obj.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+    if !is_lower_hex_exact(sha256, 64) {
+        errors.push("evidence_bundle_ref.sha256이 64자리 소문자 hex가 아닙니다".to_string());
+    }
+    let diff_fingerprint = obj
+        .get("diff_fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !is_lower_hex_exact(diff_fingerprint, 64) {
+        errors.push(
+            "evidence_bundle_ref.diff_fingerprint가 64자리 소문자 hex가 아닙니다".to_string(),
+        );
+    }
+    let head_sha = obj.get("head_sha").and_then(|v| v.as_str()).unwrap_or("");
+    if !is_hex_prefix(head_sha, MIN_HEAD_PREFIX_LENGTH) {
+        errors.push("evidence_bundle_ref.head_sha가 7자리 이상 hex가 아닙니다".to_string());
+    } else {
+        if let Some(target) = target_head.filter(|h| !h.trim().is_empty()) {
+            if !head_matches(head_sha, target) {
+                errors.push(
+                    "evidence_bundle_ref.head_sha가 verdict target_head와 일치하지 않습니다"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(expected) = opts
+            .expected_head
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            if !head_matches(head_sha, expected) {
+                errors.push(
+                    "evidence_bundle_ref.head_sha가 expected_head와 일치하지 않습니다".to_string(),
+                );
+            }
+        }
+    }
+    if errors.is_empty() {
+        Some(EvidenceBundleRef {
+            path: path.to_string(),
+            sha256: sha256.to_string(),
+            head_sha: head_sha.to_string(),
+            diff_fingerprint: diff_fingerprint.to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+/// verdict 파일이 속한 `.herdr`를 직접 포함하는 저장소/워크트리 루트를 추론한다.
+fn infer_evidence_repo_root(verdict_file: &Path) -> PathBuf {
+    for anc in verdict_file.ancestors() {
+        if anc.join(".herdr").is_dir() {
+            if anc.as_os_str().is_empty() {
+                return PathBuf::from(".");
+            }
+            return anc.to_path_buf();
+        }
+    }
+    verdict_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn bundle_value<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Option<&'a Value> {
+    obj.get(camel).or_else(|| obj.get(snake))
+}
+
+fn validate_evidence_bundle_file(
+    verdict_file: &Path,
+    evidence: &EvidenceBundleRef,
+    opts: &ValidateVerdictOptions,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let repo_root = infer_evidence_repo_root(verdict_file);
+    let canonical_root = match std::fs::canonicalize(&repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            errors.push(format!(
+                "evidence bundle 저장소 루트 canonicalize 실패 {}: {e}",
+                repo_root.display()
+            ));
+            return errors;
+        }
+    };
+    let resolved = repo_root.join(&evidence.path);
+    let canonical_resolved = match std::fs::canonicalize(&resolved) {
+        Ok(p) => p,
+        Err(e) => {
+            errors.push(format!(
+                "evidence bundle 파일을 찾을 수 없습니다 {}: {e}",
+                resolved.display()
+            ));
+            return errors;
+        }
+    };
+    if !canonical_resolved.starts_with(&canonical_root) {
+        errors.push("evidence bundle 경로가 저장소 루트를 탈출합니다".to_string());
+        return errors;
+    }
+    let meta = match std::fs::metadata(&canonical_resolved) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("evidence bundle metadata 읽기 실패: {e}"));
+            return errors;
+        }
+    };
+    const EVIDENCE_BUNDLE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+    if meta.len() > EVIDENCE_BUNDLE_MAX_BYTES {
+        errors.push(format!(
+            "evidence bundle 크기 초과: {}바이트 > 최대 {}바이트",
+            meta.len(),
+            EVIDENCE_BUNDLE_MAX_BYTES
+        ));
+        return errors;
+    }
+    let bytes = match std::fs::read(&canonical_resolved) {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(format!("evidence bundle 읽기 실패: {e}"));
+            return errors;
+        }
+    };
+    let actual_sha = crate::hook::sha256_hex(&bytes);
+    if actual_sha != evidence.sha256 {
+        errors.push("evidence bundle sha256 불일치".to_string());
+    }
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("evidence bundle JSON 파싱 실패: {e}"));
+            return errors;
+        }
+    };
+    let obj = match parsed.as_object() {
+        Some(o) => o,
+        None => {
+            errors.push("evidence bundle이 JSON 객체가 아닙니다".to_string());
+            return errors;
+        }
+    };
+    let schema = bundle_value(obj, "schemaVersion", "schema_version").and_then(Value::as_i64);
+    if schema != Some(1) {
+        errors.push("evidence bundle schemaVersion이 1이 아닙니다".to_string());
+    }
+    let verdict = bundle_value(obj, "verdict", "verdict").and_then(Value::as_str);
+    if verdict != Some("pass") {
+        errors.push("evidence bundle verdict가 pass가 아닙니다".to_string());
+    }
+    let clean =
+        bundle_value(obj, "workingTreeClean", "working_tree_clean").and_then(Value::as_bool);
+    if clean != Some(true) {
+        errors.push("evidence bundle workingTreeClean이 true가 아닙니다".to_string());
+    }
+    let head = bundle_value(obj, "headSha", "head_sha").and_then(Value::as_str);
+    match head {
+        Some(h) if head_matches(h, &evidence.head_sha) => {
+            if let Some(expected) = opts
+                .expected_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+            {
+                if !head_matches(h, expected) {
+                    errors.push(
+                        "evidence bundle headSha가 expected_head와 일치하지 않습니다".to_string(),
+                    );
+                }
+            }
+        }
+        _ => errors.push(
+            "evidence bundle headSha가 evidence_bundle_ref.head_sha와 일치하지 않습니다"
+                .to_string(),
+        ),
+    }
+    let fingerprint =
+        bundle_value(obj, "diffFingerprint", "diff_fingerprint").and_then(Value::as_str);
+    if fingerprint != Some(evidence.diff_fingerprint.as_str()) {
+        errors.push("evidence bundle diffFingerprint가 evidence_bundle_ref.diff_fingerprint와 일치하지 않습니다".to_string());
+    }
+    errors
+}
+
 /// HEAD 결속 규칙: 문서 `target_head`가 `expected_head`와 동일하거나, 한쪽이 다른 쪽의
 /// 7자 이상 prefix면 일치로 본다(git 약칭 표기 허용). 그 외는 전부 불일치(Stale).
 fn head_matches(doc_head: &str, expected_head: &str) -> bool {
@@ -159,7 +400,10 @@ fn head_matches(doc_head: &str, expected_head: &str) -> bool {
 /// 불변식 1·2·3을 파싱된 JSON 값에 적용한다. 모든 위반은 누적돼 한 번에 보고되고,
 /// 위반이 1건이라도 있으면 `{ valid: false, effective_decision: Human }`으로
 /// 폴백한다 — 절대 pass로 넘어가지 않는다.
-pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> VerdictValidationResult {
+pub fn validate_verdict_data(
+    raw: &Value,
+    opts: &ValidateVerdictOptions,
+) -> VerdictValidationResult {
     let mut errors: Vec<String> = Vec::new();
 
     // --- 불변식 1: 최소 구조·스키마 (Fail-Closed) ---
@@ -188,10 +432,16 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
     let reason_raw = doc.get("reason").and_then(|v| v.as_str());
     match reason_raw {
         None => errors.push("reason가 빈 문자열이거나 누락됐습니다".to_string()),
-        Some(r) if r.trim().is_empty() => errors.push("reason가 빈 문자열이거나 누락됐습니다".to_string()),
+        Some(r) if r.trim().is_empty() => {
+            errors.push("reason가 빈 문자열이거나 누락됐습니다".to_string())
+        }
         Some(r) => {
             if r.chars().count() > MAX_REASON_LENGTH {
-                errors.push(format!("reason가 {}자를 초과했습니다: {}자", MAX_REASON_LENGTH, r.chars().count()));
+                errors.push(format!(
+                    "reason가 {}자를 초과했습니다: {}자",
+                    MAX_REASON_LENGTH,
+                    r.chars().count()
+                ));
             }
         }
     }
@@ -239,7 +489,10 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
                             ));
                         }
                     }
-                    _ => errors.push(format!("findings[{}].title이 빈 문자열이거나 누락됐습니다", i)),
+                    _ => errors.push(format!(
+                        "findings[{}].title이 빈 문자열이거나 누락됐습니다",
+                        i
+                    )),
                 }
                 if finding.get("evidence").and_then(|v| v.as_str()).is_none() {
                     errors.push(format!("findings[{}].evidence가 문자열이 아닙니다", i));
@@ -269,6 +522,39 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
         }
     }
 
+    // --- failure_class / evidence_bundle_ref 스키마(선택) ---
+    const FAILURE_CLASSES: [&str; 9] = [
+        "compile_error",
+        "type_error",
+        "lint_rule",
+        "test_fail",
+        "contract_break",
+        "scope_violation",
+        "spec_gap",
+        "env_flake",
+        "stale_verdict",
+    ];
+    let failure_class = doc
+        .get("failure_class")
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(raw_fc) = doc.get("failure_class").filter(|v| !v.is_null()) {
+        match raw_fc.as_str() {
+            Some(fc) if FAILURE_CLASSES.contains(&fc) => {}
+            _ => errors.push(format!(
+                "failure_class가 허용 값 9종이 아닙니다: {}",
+                stringify_jsonish(Some(raw_fc))
+            )),
+        }
+    }
+
+    let target_head_str = doc.get("target_head").and_then(|v| v.as_str());
+    let evidence_bundle_ref = doc
+        .get("evidence_bundle_ref")
+        .filter(|v| !v.is_null())
+        .and_then(|raw| parse_evidence_bundle_ref(raw, opts, target_head_str, &mut errors));
+
     // --- merge_danger 스키마(선택): mattpocock/skills `pr` Merge Danger 어휘 흡수 ---
     // 누락·null은 부재 취급(백워드 호환), 존재하면 door(one-way|two-way)·
     // blast_radius(비공백 500자 이하)를 검증해 위반은 불변식 1 구조 위반으로 fail-closed한다.
@@ -288,8 +574,12 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
                 let blast = md.get("blast_radius").and_then(|v| v.as_str());
                 let blast_non_empty = blast.is_some_and(|b| !b.trim().is_empty());
                 if !blast_non_empty {
-                    errors.push("merge_danger.blast_radius가 빈 문자열이거나 누락됐습니다".to_string());
-                } else if let Some(b) = blast.filter(|b| b.chars().count() > MAX_BLAST_RADIUS_LENGTH) {
+                    errors.push(
+                        "merge_danger.blast_radius가 빈 문자열이거나 누락됐습니다".to_string(),
+                    );
+                } else if let Some(b) =
+                    blast.filter(|b| b.chars().count() > MAX_BLAST_RADIUS_LENGTH)
+                {
                     errors.push(format!(
                         "merge_danger.blast_radius가 {}자를 초과했습니다: {}자",
                         MAX_BLAST_RADIUS_LENGTH,
@@ -297,8 +587,14 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
                     ));
                 }
                 if let (Some(d), Some(b)) = (door, blast) {
-                    if door_ok && !b.trim().is_empty() && b.chars().count() <= MAX_BLAST_RADIUS_LENGTH {
-                        merge_danger = Some(MergeDanger { door: d.to_string(), blast_radius: b.to_string() });
+                    if door_ok
+                        && !b.trim().is_empty()
+                        && b.chars().count() <= MAX_BLAST_RADIUS_LENGTH
+                    {
+                        merge_danger = Some(MergeDanger {
+                            door: d.to_string(),
+                            blast_radius: b.to_string(),
+                        });
                     }
                 }
             }
@@ -320,25 +616,35 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let doc_head = doc.get("target_head").and_then(|v| v.as_str()).map(str::trim);
+        let doc_head = doc
+            .get("target_head")
+            .and_then(|v| v.as_str())
+            .map(str::trim);
         match doc_head {
             Some(h) if !h.is_empty() => {
                 if !head_matches(h, expected) {
                     errors.push(format!(
                         "target_head 불일치 (Stale Verdict): 문서={}, 예상={}",
-                        doc.get("target_head").and_then(|v| v.as_str()).unwrap_or(""),
+                        doc.get("target_head")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
                         expected
                     ));
                 }
             }
-            _ => errors.push("expectedHead가 지정됐는데 target_head가 없습니다 (Stale Verdict 거부)".to_string()),
+            _ => errors.push(
+                "expectedHead가 지정됐는데 target_head가 없습니다 (Stale Verdict 거부)".to_string(),
+            ),
         }
     }
 
     // --- 불변식 3: 모순 판정 차단 ---
     if let Some(d) = known_decision {
         if d == VerdictDecision::Pass {
-            let blocking = findings.iter().filter(|f| f.severity == "P0" || f.severity == "P1").count();
+            let blocking = findings
+                .iter()
+                .filter(|f| f.severity == "P0" || f.severity == "P1")
+                .count();
             if blocking > 0 {
                 errors.push(format!(
                     "pass 판정에 P0/P1 finding이 {}건 존재합니다 (P2/info만 허용)",
@@ -360,7 +666,10 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
             }
         }
         if d == VerdictDecision::Human {
-            let ar = doc.get("action_required").and_then(|v| v.as_str()).map(str::trim);
+            let ar = doc
+                .get("action_required")
+                .and_then(|v| v.as_str())
+                .map(str::trim);
             if ar.filter(|s| !s.is_empty()).is_none() {
                 errors.push("human 판정에 action_required가 비어 있거나 누락됐습니다".to_string());
             }
@@ -377,19 +686,33 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
         fork_id: fork_id.unwrap_or_default().to_string(),
         decision: decision_raw.unwrap_or_default().to_string(),
         reason: reason_raw.unwrap_or_default().to_string(),
-        target_head: doc.get("target_head").and_then(|v| v.as_str()).map(str::to_string),
-        action_required: doc.get("action_required").and_then(|v| v.as_str()).map(str::to_string),
+        target_head: doc
+            .get("target_head")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        action_required: doc
+            .get("action_required")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         findings,
         checked_commands: doc
             .get("checked_commands")
             .filter(|v| is_string_array(Some(v)))
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()),
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect()
+            }),
         artifacts: doc
             .get("artifacts")
             .filter(|v| is_string_array(Some(v)))
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()),
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect()
+            }),
         merge_danger,
         producer_model: doc
             .get("producer_model")
@@ -397,10 +720,13 @@ pub fn validate_verdict_data(raw: &Value, opts: &ValidateVerdictOptions) -> Verd
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        evidence_bundle_ref,
+        failure_class,
     };
     VerdictValidationResult {
         valid: true,
-        effective_decision: VerdictDecision::parse(&document.decision).unwrap_or(VerdictDecision::Human),
+        effective_decision: VerdictDecision::parse(&document.decision)
+            .unwrap_or(VerdictDecision::Human),
         errors: Vec::new(),
         document: Some(document),
     }
@@ -422,10 +748,18 @@ pub fn validate_verdict_file_with_max(
 ) -> VerdictValidationResult {
     let meta = match std::fs::metadata(file_path) {
         Ok(m) => m,
-        Err(_) => return fail_closed(vec![format!("verdict 파일을 찾을 수 없습니다: {}", file_path.display())]),
+        Err(_) => {
+            return fail_closed(vec![format!(
+                "verdict 파일을 찾을 수 없습니다: {}",
+                file_path.display()
+            )])
+        }
     };
     if !meta.is_file() {
-        return fail_closed(vec![format!("verdict 경로가 파일이 아닙니다: {}", file_path.display())]);
+        return fail_closed(vec![format!(
+            "verdict 경로가 파일이 아닙니다: {}",
+            file_path.display()
+        )]);
     }
     if meta.len() > max_bytes {
         return fail_closed(vec![format!(
@@ -438,10 +772,25 @@ pub fn validate_verdict_file_with_max(
         Ok(s) => s,
         Err(e) => return fail_closed(vec![format!("verdict 파일 읽기 실패: {}", e)]),
     };
-    match serde_json::from_str::<Value>(&raw) {
+    let mut result = match serde_json::from_str::<Value>(&raw) {
         Ok(parsed) => validate_verdict_data(&parsed, opts),
-        Err(e) => fail_closed(vec![format!("verdict JSON 파싱 실패: {}", e)]),
+        Err(e) => return fail_closed(vec![format!("verdict JSON 파싱 실패: {}", e)]),
+    };
+    if result.valid {
+        if let Some(evidence) = result
+            .document
+            .as_ref()
+            .and_then(|doc| doc.evidence_bundle_ref.as_ref())
+        {
+            let mut evidence_errors = validate_evidence_bundle_file(file_path, evidence, opts);
+            if !evidence_errors.is_empty() {
+                result.valid = false;
+                result.effective_decision = VerdictDecision::Human;
+                result.errors.append(&mut evidence_errors);
+            }
+        }
     }
+    result
 }
 
 /// strict dispatch 모드 게이트(집행 장치) — `dg backprop --verdict-file`이 유효한
@@ -489,8 +838,7 @@ pub fn normalize_model_family(model: Option<&str>) -> Option<String> {
     }
     let last_seg = trimmed
         .split(['/', ':'])
-        .filter(|s| !s.is_empty())
-        .next_back()
+        .rfind(|s| !s.is_empty())
         .unwrap_or(trimmed.as_str());
     let head = last_seg
         .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
@@ -529,7 +877,11 @@ pub fn sublead_backprop_violation(input: &SubleadBackpropCheck<'_>) -> Option<St
         );
     }
     if fork_conv.is_empty() || fork_conv != caller_conv {
-        let shown = if fork_conv.is_empty() { "none" } else { fork_conv };
+        let shown = if fork_conv.is_empty() {
+            "none"
+        } else {
+            fork_conv
+        };
         return Some(format!(
             "sublead backprop 거부: 대상 fork의 conversation_id({shown})가 호출자({caller_conv})와 일치하지 않습니다"
         ));
@@ -561,7 +913,10 @@ pub fn sublead_backprop_violation(input: &SubleadBackpropCheck<'_>) -> Option<St
 
 /// Verdict SSOT 경로 — 입·출력 계약이 `.herdr/verify/`에 쌍으로 결속된다
 pub fn resolve_verdict_path(repo_dir: &Path, fork_id: &str) -> PathBuf {
-    repo_dir.join(".herdr").join("verify").join(format!("{}-verdict.json", fork_id))
+    repo_dir
+        .join(".herdr")
+        .join("verify")
+        .join(format!("{}-verdict.json", fork_id))
 }
 
 /// retro 실패 도구 표본 — DB 집계에서 상위 N건을 뽑아 전달한다
@@ -633,13 +988,19 @@ pub fn build_retro_markdown(input: &RetroInput) -> String {
     if let Some(label) = input.project_label.filter(|l| !l.trim().is_empty()) {
         lines.push(format!("- 프로젝트: {}", clean(&to_single_line(label))));
     }
-    lines.push(format!("- 라우트 / 도구 클래스: {} / {}", input.route, input.tool_class));
+    lines.push(format!(
+        "- 라우트 / 도구 클래스: {} / {}",
+        input.route, input.tool_class
+    ));
     lines.push(String::new());
     lines.push("## 요약".to_string());
     lines.push(String::new());
     lines.push("| 항목 | 값 |".to_string());
     lines.push("| --- | --- |".to_string());
-    lines.push(format!("| 상태 | {} |", escape_table_cell(&clean(&to_single_line(input.status)))));
+    lines.push(format!(
+        "| 상태 | {} |",
+        escape_table_cell(&clean(&to_single_line(input.status)))
+    ));
     let cause_cell = match input.cause.filter(|c| !c.trim().is_empty()) {
         Some(c) => escape_table_cell(&clean(&to_single_line(c))),
         None => "-".to_string(),
@@ -647,11 +1008,17 @@ pub fn build_retro_markdown(input: &RetroInput) -> String {
     lines.push(format!("| 원인 | {} |", cause_cell));
     lines.push(format!(
         "| 시도 횟수 | {} |",
-        input.attempts.map(|a| a.to_string()).unwrap_or_else(|| "-".to_string())
+        input
+            .attempts
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "-".to_string())
     ));
     lines.push(format!(
         "| 재작업 횟수 | {} |",
-        input.rework_count.map(|a| a.to_string()).unwrap_or_else(|| "-".to_string())
+        input
+            .rework_count
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "-".to_string())
     ));
     if let Some(reason) = input.reason.filter(|r| !r.trim().is_empty()) {
         lines.push(String::new());
@@ -668,7 +1035,10 @@ pub fn build_retro_markdown(input: &RetroInput) -> String {
         lines.push("| --- | --- | --- | --- |".to_string());
         for (index, tool) in top.iter().enumerate() {
             let last_error = match tool.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
-                Some(e) => escape_table_cell(&truncate_chars(&clean(&to_single_line(e)), RETRO_SNIPPET_MAX_CHARS)),
+                Some(e) => escape_table_cell(&truncate_chars(
+                    &clean(&to_single_line(e)),
+                    RETRO_SNIPPET_MAX_CHARS,
+                )),
                 None => "-".to_string(),
             };
             lines.push(format!(
@@ -770,7 +1140,10 @@ mod tests {
         let r = validate_verdict_data(&doc, &opts());
         assert!(!r.valid);
         assert_eq!(r.effective_decision, VerdictDecision::Human);
-        assert!(r.errors.iter().any(|e| e.contains("schema_version가 1이 아닙니다")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("schema_version가 1이 아닙니다")));
         assert!(r.errors.iter().any(|e| e.contains("알 수 없는 decision")));
     }
 
@@ -786,13 +1159,19 @@ mod tests {
         doc2["reason"] = json!("r".repeat(4001));
         let r2 = validate_verdict_data(&doc2, &opts());
         assert!(!r2.valid);
-        assert!(r2.errors.iter().any(|e| e.contains("reason가 4000자를 초과")));
+        assert!(r2
+            .errors
+            .iter()
+            .any(|e| e.contains("reason가 4000자를 초과")));
 
         let mut doc3 = valid_pass_doc();
         doc3["action_required"] = json!("a".repeat(4001));
         let r3 = validate_verdict_data(&doc3, &opts());
         assert!(!r3.valid);
-        assert!(r3.errors.iter().any(|e| e.contains("action_required가 4000자를 초과")));
+        assert!(r3
+            .errors
+            .iter()
+            .any(|e| e.contains("action_required가 4000자를 초과")));
     }
 
     #[test]
@@ -804,21 +1183,39 @@ mod tests {
         ]);
         let r = validate_verdict_data(&doc, &opts());
         assert!(!r.valid);
-        assert!(r.errors.iter().any(|e| e.contains("findings[0].severity가 허용 값")));
-        assert!(r.errors.iter().any(|e| e.contains("findings[0].title이 빈 문자열")));
-        assert!(r.errors.iter().any(|e| e.contains("findings[0].evidence가 문자열")));
-        assert!(r.errors.iter().any(|e| e.contains("findings[1]가 객체가 아닙니다")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("findings[0].severity가 허용 값")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("findings[0].title이 빈 문자열")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("findings[0].evidence가 문자열")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("findings[1]가 객체가 아닙니다")));
 
         let mut doc2 = valid_pass_doc();
         doc2["findings"] = json!("nope");
         let r2 = validate_verdict_data(&doc2, &opts());
-        assert!(r2.errors.iter().any(|e| e.contains("findings가 배열이 아닙니다")));
+        assert!(r2
+            .errors
+            .iter()
+            .any(|e| e.contains("findings가 배열이 아닙니다")));
 
         let mut doc3 = valid_pass_doc();
         doc3["checked_commands"] = json!([1, 2]);
         doc3["artifacts"] = json!(null);
         let r3 = validate_verdict_data(&doc3, &opts());
-        assert!(r3.errors.iter().any(|e| e.contains("checked_commands가 문자열 배열")));
+        assert!(r3
+            .errors
+            .iter()
+            .any(|e| e.contains("checked_commands가 문자열 배열")));
         assert!(!r3.errors.iter().any(|e| e.contains("artifacts"))); // null은 undefined 취급
     }
 
@@ -828,7 +1225,10 @@ mod tests {
         doc["fork_id"] = json!("fk_other99999999");
         let r = validate_verdict_data(&doc, &opts());
         assert!(!r.valid);
-        assert!(r.errors.iter().any(|e| e.contains("fork_id 불일치(Replay 의심)")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("fork_id 불일치(Replay 의심)")));
     }
 
     #[test]
@@ -854,7 +1254,10 @@ mod tests {
         };
         let r = validate_verdict_data(&doc, &o);
         assert!(!r.valid);
-        assert!(r.errors.iter().any(|e| e.contains("target_head 불일치 (Stale Verdict)")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("target_head 불일치 (Stale Verdict)")));
         // 3) 6자 prefix는 모호 → 거부
         let mut doc2 = valid_pass_doc();
         doc2["target_head"] = json!(&full[..6]);
@@ -865,7 +1268,10 @@ mod tests {
         doc3.as_object_mut().unwrap().remove("target_head");
         let r3 = validate_verdict_data(&doc3, &o);
         assert!(!r3.valid);
-        assert!(r3.errors.iter().any(|e| e.contains("target_head가 없습니다")));
+        assert!(r3
+            .errors
+            .iter()
+            .any(|e| e.contains("target_head가 없습니다")));
     }
 
     #[test]
@@ -876,7 +1282,10 @@ mod tests {
             let r = validate_verdict_data(&doc, &opts());
             assert!(!r.valid, "pass+{} must fail", sev);
             assert_eq!(r.effective_decision, VerdictDecision::Human);
-            assert!(r.errors.iter().any(|e| e.contains("pass 판정에 P0/P1 finding이 1건")));
+            assert!(r
+                .errors
+                .iter()
+                .any(|e| e.contains("pass 판정에 P0/P1 finding이 1건")));
         }
         // P2/info는 통과
         for sev in ["P2", "info"] {
@@ -904,12 +1313,16 @@ mod tests {
             doc2["findings"] = json!([{ "severity": "P0", "title": "t", "evidence": "  " }]);
             let r2 = validate_verdict_data(&doc2, &opts());
             assert!(!r2.valid);
-            assert!(r2.errors.iter().any(|e| e.contains("비공백 evidence가 1건도 없습니다")));
+            assert!(r2
+                .errors
+                .iter()
+                .any(|e| e.contains("비공백 evidence가 1건도 없습니다")));
 
             // 비공백 evidence 1건 → 유효
             let mut doc3 = valid_pass_doc();
             doc3["decision"] = json!(decision);
-            doc3["findings"] = json!([{ "severity": "P0", "title": "t", "evidence": " src/a.ts " }]);
+            doc3["findings"] =
+                json!([{ "severity": "P0", "title": "t", "evidence": " src/a.ts " }]);
             let r3 = validate_verdict_data(&doc3, &opts());
             assert!(r3.valid);
         }
@@ -921,7 +1334,10 @@ mod tests {
         doc["decision"] = json!("human");
         let r = validate_verdict_data(&doc, &opts());
         assert!(!r.valid);
-        assert!(r.errors.iter().any(|e| e.contains("human 판정에 action_required")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("human 판정에 action_required")));
 
         doc["action_required"] = json!("사람이 결정해야 합니다");
         let r2 = validate_verdict_data(&doc, &opts());
@@ -942,7 +1358,8 @@ mod tests {
     #[test]
     fn merge_danger_valid_is_preserved_and_absent_is_backward_compatible() {
         let mut doc = valid_pass_doc();
-        doc["merge_danger"] = json!({ "door": "two-way", "blast_radius": "engine.rs verdict 검증 경로 전체" });
+        doc["merge_danger"] =
+            json!({ "door": "two-way", "blast_radius": "engine.rs verdict 검증 경로 전체" });
         let r = validate_verdict_data(&doc, &opts());
         assert!(r.valid, "{:?}", r.errors);
         let md = r.document.unwrap().merge_danger.expect("merge_danger 보존");
@@ -989,7 +1406,10 @@ mod tests {
         long["merge_danger"] = json!({ "door": "one-way", "blast_radius": "b".repeat(501) });
         let r = validate_verdict_data(&long, &opts());
         assert!(!r.valid);
-        assert!(r.errors.iter().any(|e| e.contains("blast_radius가 500자를 초과")));
+        assert!(r
+            .errors
+            .iter()
+            .any(|e| e.contains("blast_radius가 500자를 초과")));
         let mut edge = valid_pass_doc();
         edge["merge_danger"] = json!({ "door": "one-way", "blast_radius": "b".repeat(500) });
         assert!(validate_verdict_data(&edge, &opts()).valid);
@@ -1016,9 +1436,18 @@ mod tests {
 
     #[test]
     fn sublead_backprop_ownership_and_heterogeneous_model_rules() {
-        assert_eq!(normalize_model_family(Some("custom-provider/vendor/glm-5.3")).as_deref(), Some("glm"));
-        assert_eq!(normalize_model_family(Some("devin/swe-2-max")).as_deref(), Some("swe"));
-        assert_eq!(normalize_model_family(Some("Claude Opus 5.5")).as_deref(), Some("claude"));
+        assert_eq!(
+            normalize_model_family(Some("custom-provider/vendor/glm-5.3")).as_deref(),
+            Some("glm")
+        );
+        assert_eq!(
+            normalize_model_family(Some("devin/swe-2-max")).as_deref(),
+            Some("swe")
+        );
+        assert_eq!(
+            normalize_model_family(Some("Claude Opus 5.5")).as_deref(),
+            Some("claude")
+        );
 
         // 비-sublead는 회귀 0(항상 통과)
         assert!(sublead_backprop_violation(&SubleadBackpropCheck {
@@ -1230,11 +1659,80 @@ mod tests {
     }
 
     #[test]
-    fn resolve_git_head_returns_repo_head() {
-        let cwd = std::env::current_dir().unwrap();
-        let head = resolve_git_head(&cwd);
-        assert!(head.is_some());
-        assert!(head.unwrap().len() >= 40);
-        assert!(resolve_git_head(&temp_dir("no-repo-here")).is_none());
+    fn evidence_bundle_ref_schema_and_machine_validation() {
+        let tmp = temp_dir("evidence-bundle");
+        let root = tmp.join("repo");
+        let verify = root.join(".herdr/verify");
+        std::fs::create_dir_all(&verify).unwrap();
+        let head = "abc1234def";
+        let fingerprint = "f".repeat(64);
+        let bundle = json!({
+            "schemaVersion": 1,
+            "verdict": "pass",
+            "workingTreeClean": true,
+            "headSha": head,
+            "diffFingerprint": fingerprint,
+        });
+        let bundle_path = verify.join("evidence-bundle-fk_abc123def456.json");
+        std::fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+        let sha = crate::hook::sha256_hex(&std::fs::read(&bundle_path).unwrap());
+        let rel = ".herdr/verify/evidence-bundle-fk_abc123def456.json";
+        let mut doc = valid_pass_doc();
+        doc["target_head"] = json!(head);
+        doc["failure_class"] = json!("test_fail");
+        doc["evidence_bundle_ref"] = json!({
+            "path": rel,
+            "sha256": sha,
+            "head_sha": head,
+            "diff_fingerprint": fingerprint,
+        });
+        let verdict_path = verify.join("fk_abc123def456-verdict.json");
+        std::fs::write(&verdict_path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let opts = ValidateVerdictOptions {
+            expected_fork_id: "fk_abc123def456".to_string(),
+            expected_head: Some(head.to_string()),
+        };
+        let ok = validate_verdict_file(&verdict_path, &opts);
+        assert!(ok.valid, "{:?}", ok.errors);
+        assert_eq!(
+            ok.document.as_ref().unwrap().failure_class.as_deref(),
+            Some("test_fail")
+        );
+
+        // 1바이트 변조 → sha256 불일치 fail-closed(Human)
+        std::fs::write(
+            &bundle_path,
+            serde_json::to_vec_pretty(&json!({
+                "schemaVersion": 1,
+                "verdict": "pass",
+                "workingTreeClean": true,
+                "headSha": head,
+                "diffFingerprint": fingerprint,
+                "extra": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bad = validate_verdict_file(&verdict_path, &opts);
+        assert!(!bad.valid);
+        assert_eq!(bad.effective_decision, VerdictDecision::Human);
+        assert!(
+            bad.errors.iter().any(|e| e.contains("sha256 불일치")),
+            "{:?}",
+            bad.errors
+        );
+
+        // 알 수 없는 failure_class는 스키마 오류로 fail-closed
+        let mut unknown = doc.clone();
+        unknown["failure_class"] = json!("mystery");
+        std::fs::write(&verdict_path, serde_json::to_string(&unknown).unwrap()).unwrap();
+        let bad_class = validate_verdict_file(&verdict_path, &opts);
+        assert!(!bad_class.valid);
+        assert!(
+            bad_class.errors.iter().any(|e| e.contains("failure_class")),
+            "{:?}",
+            bad_class.errors
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

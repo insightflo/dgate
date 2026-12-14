@@ -940,11 +940,22 @@ fn test_09_pipeline_init_step_status_lifecycle() {
     let state_file = state_dir.join("fk_pipe1.json");
     assert!(state_file.exists(), "상태 파일 생성");
 
-    // ---------- coder-ok → 이종 모델 → SpawnVerifier ----------
+    // ---------- coder-ok → Scope/FastGate → 통과 시 SpawnVerifier ----------
     let step = dg_json(
         &[
             "pipeline", "step", "--fork", "fk_pipe1", "--event", "coder-ok",
             "--head", "abc1234def", "--state-dir", &sd,
+        ],
+        &envs,
+    );
+    assert_eq!(step["phase"], "scope_and_fast_gate_running");
+    assert_eq!(step["next_action"]["kind"], "run_scope_and_fast_gate");
+    assert_eq!(step["next_action"]["attempt"], 0);
+
+    let step = dg_json(
+        &[
+            "pipeline", "step", "--fork", "fk_pipe1", "--event", "scope-fast-gate-ok",
+            "--head", "abc1234def", "--skipped=1", "--state-dir", &sd,
         ],
         &envs,
     );
@@ -1000,7 +1011,7 @@ fn test_09_pipeline_init_step_status_lifecycle() {
     assert_eq!(status["state"]["pr_number"], 42);
     assert_eq!(
         status["state"]["history"].as_array().unwrap().len(),
-        4, // init + coder_exited + verdict_received + advisor_g3_result
+        5, // init + coder_exited + scope_fast_gate_completed + verdict_received + advisor_g3_result
     );
 
     // ---------- 재작업 루프 → 에스컬레이션 exit 3 ----------
@@ -1198,6 +1209,13 @@ fn test_12_stats_savings_and_phase1_attribution_e2e() {
         ],
         &envs,
     );
+    let _p_gate_step = dg_json(
+        &[
+            "pipeline", "step", "--fork", &root_fork, "--event", "scope-fast-gate-ok",
+            "--head", "abc1234", "--skipped=1", "--state-dir", &sd, "--db", &dbs,
+        ],
+        &envs,
+    );
 
     // 3) dg wrap accepts --role / --label / --parent-fork and stamps metadata_json
     let wrap_args = vec![
@@ -1221,7 +1239,7 @@ fn test_12_stats_savings_and_phase1_attribution_e2e() {
             .unwrap();
         let root_meta: Value = serde_json::from_str(&root_meta_s).unwrap();
         assert_eq!(root_meta["task_kind"], "single_edit");
-        assert_eq!(root_meta["pipeline"]["zero_token_transitions"], 2);
+        assert_eq!(root_meta["pipeline"]["zero_token_transitions"], 3);
         assert_eq!(root_meta["pipeline"]["explore_skip_reason"], "anchors_present");
         assert_eq!(root_meta["pipeline"]["phase"], "verifier_running");
 
@@ -1250,7 +1268,7 @@ fn test_12_stats_savings_and_phase1_attribution_e2e() {
     assert_eq!(sav["savings"]["verdict"], "insufficient_data");
     let levers = sav["savings"]["levers"].as_array().unwrap();
     let pipe_lever = levers.iter().find(|l| l["lever"] == "pipeline_zero_token").unwrap();
-    assert_eq!(pipe_lever["event_count"], 2);
+    assert_eq!(pipe_lever["event_count"], 3);
     assert_eq!(pipe_lever["baseline"]["basis"], "insufficient_data");
 
     // 6) `--sublead-wake-tokens 10000` uses UserOverride
@@ -1261,7 +1279,7 @@ fn test_12_stats_savings_and_phase1_attribution_e2e() {
     let levers_ov = sav_ov["savings"]["levers"].as_array().unwrap();
     let pipe_ov = levers_ov.iter().find(|l| l["lever"] == "pipeline_zero_token").unwrap();
     assert_eq!(pipe_ov["baseline"]["basis"], "user_override");
-    assert_eq!(pipe_ov["estimated_all_tokens"], 20_000);
+    assert_eq!(pipe_ov["estimated_all_tokens"], 30_000);
     assert_eq!(sha256_file(&db), hash_before, "stats --savings 실행 후 DB sha256 불변");
 
     // 7) Invalid `--sublead-wake-tokens -1` → exit 2
@@ -1269,6 +1287,438 @@ fn test_12_stats_savings_and_phase1_attribution_e2e() {
     assert_eq!(bad.status, 2, "음수 --sublead-wake-tokens → exit 2");
     let bad2 = dg(&["stats", "--savings", "--sublead-wake-tokens", "abc", "--json"], &envs);
     assert_eq!(bad2.status, 2, "비정수 --sublead-wake-tokens → exit 2");
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+
+fn write_redesign_artifact(path: &Path, proposed_files: &[&str], requires_scope_expansion: bool) {
+    std::fs::write(
+        path,
+        serde_json::json!({
+            "schema_version": 1,
+            "root_cause_hypothesis": "cached dependency key is stale",
+            "rejected_approach": "patch the same cache lookup again",
+            "new_approach": "rebuild the cache key from the locked input digest",
+            "proposed_files": proposed_files,
+            "requires_scope_expansion": requires_scope_expansion,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn pipeline_init_for_redesign(base: &Path, state_dir: &str, fork: &str, max_reworks: &str) {
+    let brief = base.join(format!("{fork}-brief.md"));
+    std::fs::write(&brief, "# brief\n\n## Spec\n- `crates/dgate-cli/src/main.rs:10-20` 수정\n").unwrap();
+    let max_reworks_flag = max_reworks.to_string();
+    let args = vec![
+        "pipeline".to_string(),
+        "init".to_string(),
+        "--fork".to_string(),
+        fork.to_string(),
+        "--brief".to_string(),
+        brief.display().to_string(),
+        "--branch".to_string(),
+        format!("feat/{fork}"),
+        "--scope".to_string(),
+        "crates/**".to_string(),
+        "--max-reworks".to_string(),
+        max_reworks_flag,
+        "--coder-model".to_string(),
+        "codex-gpt5".to_string(),
+        "--verifier-model".to_string(),
+        "glm-5.3".to_string(),
+        "--state-dir".to_string(),
+        state_dir.to_string(),
+    ];
+    let init = dg_json(&strs(&args), &[]);
+    assert_eq!(init["phase"], "coder_running");
+}
+
+fn pipeline_step_json(fork: &str, event: &str, state_dir: &str, extra: &[&str]) -> Value {
+    let mut args = vec![
+        "pipeline".to_string(),
+        "step".to_string(),
+        "--fork".to_string(),
+        fork.to_string(),
+        "--event".to_string(),
+        event.to_string(),
+        "--state-dir".to_string(),
+        state_dir.to_string(),
+    ];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    dg_json(&strs(&args), &[])
+}
+
+fn reach_hypothesis_redesign(fork: &str, state_dir: &str, signature: &str) {
+    let first_gate = pipeline_step_json(fork, "coder-ok", state_dir, &["--head", "aaaaaaa"]);
+    assert_eq!(first_gate["phase"], "scope_and_fast_gate_running");
+    let first_fail = pipeline_step_json(
+        fork,
+        "scope-fast-gate-fail",
+        state_dir,
+        &[
+            "--failure-class",
+            "test_fail",
+            "--failure-signature",
+            signature,
+            "--reason",
+            "same fast gate failure",
+        ],
+    );
+    assert_eq!(first_fail["phase"], "rework_pending");
+    assert_eq!(first_fail["attempt"], 1);
+
+    let second_gate = pipeline_step_json(fork, "coder-ok", state_dir, &["--head", "bbbbbbb"]);
+    assert_eq!(second_gate["phase"], "scope_and_fast_gate_running");
+    let second_fail = pipeline_step_json(
+        fork,
+        "scope-fast-gate-fail",
+        state_dir,
+        &[
+            "--failure-class",
+            "test_fail",
+            "--failure-signature",
+            signature,
+            "--reason",
+            "same fast gate failure",
+        ],
+    );
+    assert_eq!(second_fail["phase"], "hypothesis_redesign_running");
+    assert_eq!(second_fail["next_action"]["kind"], "spawn_hypothesis_redesign");
+    assert_eq!(second_fail["next_action"]["failure_signature"], signature);
+}
+
+#[test]
+fn test_13_backprop_verdict_bundle_coupling_fail_closed() {
+    let base = temp_base("verdict-bundle");
+    let repo = init_repo(&base);
+    let verify_dir = repo.join(".herdr/verify");
+    std::fs::create_dir_all(&verify_dir).unwrap();
+    let db = base.join("vb.db");
+    let dbs = db.display().to_string();
+    let xstate = base.join("xstate").display().to_string();
+    let envs = [("DGATE_DB_PATH", dbs.as_str()), ("XDG_STATE_HOME", xstate.as_str())];
+    let repo_s = repo.display().to_string();
+    let head = "abc1234def".repeat(4);
+    let other_head = "0123456789abcdef0123456789abcdef01234567";
+    let fingerprint = "b".repeat(64);
+
+    let write_bundle = |path: &Path, verdict: &str, bundle_head: &str| {
+        std::fs::write(
+            path,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "verdict": verdict,
+                "workingTreeClean": true,
+                "headSha": bundle_head,
+                "diffFingerprint": fingerprint,
+                "commands": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let write_verdict = |path: &Path, fork: &str, bundle_rel: &str, sha256: &str| {
+        std::fs::write(
+            path,
+            serde_json::json!({
+                "schema_version": 1,
+                "fork_id": fork,
+                "target_head": head,
+                "decision": "pass",
+                "reason": "machine evidence coupled verdict",
+                "findings": [],
+                "evidence_bundle_ref": {
+                    "path": bundle_rel,
+                    "sha256": sha256,
+                    "head_sha": head,
+                    "diff_fingerprint": fingerprint,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let new_fork = || {
+        let gate = dg_json(
+            &["gate", "--route", "file_select", "--tool-class", "file_edit", "--project", &repo_s],
+            &envs,
+        );
+        gate["fork_id"].as_str().unwrap().to_string()
+    };
+
+    // 정상 결합 — 실제 번들 bytes·sha256·headSha·diffFingerprint가 모두 일치하면 PASS.
+    let rel = ".herdr/verify/bundle-ok.json";
+    let bundle = repo.join(rel);
+    write_bundle(&bundle, "pass", &head);
+    let sha = sha256_file(&bundle);
+    let fork = new_fork();
+    let verdict_path = verify_dir.join("v-ok.json");
+    write_verdict(&verdict_path, &fork, rel, &sha);
+    let r = dg(
+        &[
+            "backprop", "--fork", &fork, "--verdict-file", &verdict_path.display().to_string(),
+            "--expected-head", &head, "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(r.status, 0, "정상 evidence bundle 결합 → exit 0 (stderr={})", r.stderr);
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["effective_decision"], "pass");
+
+    // (a) 번들 바이트 1바이트 변조 — verdict가 가리키는 sha256과 불일치해 fail-closed.
+    let rel = ".herdr/verify/bundle-tampered.json";
+    let bundle = repo.join(rel);
+    write_bundle(&bundle, "pass", &head);
+    let sha = sha256_file(&bundle);
+    let fork = new_fork();
+    let verdict_path = verify_dir.join("v-tampered.json");
+    write_verdict(&verdict_path, &fork, rel, &sha);
+    let mut bytes = std::fs::read(&bundle).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&bundle, bytes).unwrap();
+    let r = dg(
+        &[
+            "backprop", "--fork", &fork, "--verdict-file", &verdict_path.display().to_string(),
+            "--expected-head", &head, "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(r.status, 3, "번들 sha256 변조 → fail-closed exit 3");
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["effective_decision"], "human");
+    assert!(parsed["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("sha256 불일치")));
+
+    // (b) 번들 자체 verdict가 blocked — pass 결합으로 위장할 수 없다.
+    let rel = ".herdr/verify/bundle-blocked.json";
+    let bundle = repo.join(rel);
+    write_bundle(&bundle, "blocked", &head);
+    let sha = sha256_file(&bundle);
+    let fork = new_fork();
+    let verdict_path = verify_dir.join("v-blocked.json");
+    write_verdict(&verdict_path, &fork, rel, &sha);
+    let r = dg(
+        &[
+            "backprop", "--fork", &fork, "--verdict-file", &verdict_path.display().to_string(),
+            "--expected-head", &head, "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(r.status, 3, "blocked evidence bundle → fail-closed exit 3");
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["effective_decision"], "human");
+    assert!(parsed["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("verdict가 pass가 아닙니다")));
+
+    // (c) 번들 headSha 불일치 — verdict의 evidence_bundle_ref.head_sha와 기계 번들이 갈라지면 거부.
+    let rel = ".herdr/verify/bundle-head-mismatch.json";
+    let bundle = repo.join(rel);
+    write_bundle(&bundle, "pass", other_head);
+    let sha = sha256_file(&bundle);
+    let fork = new_fork();
+    let verdict_path = verify_dir.join("v-head-mismatch.json");
+    write_verdict(&verdict_path, &fork, rel, &sha);
+    let r = dg(
+        &[
+            "backprop", "--fork", &fork, "--verdict-file", &verdict_path.display().to_string(),
+            "--expected-head", &head, "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(r.status, 3, "evidence bundle headSha 불일치 → fail-closed exit 3");
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["effective_decision"], "human");
+    assert!(parsed["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("headSha")));
+
+    // pipeline verdict 결합 — 생성된 last_evidence_bundle과 다른/누락된 ref도 pass로 인정하지 않는다.
+    let pipe_state_dir = base.join("pipes-coupling");
+    let pipe_sd = pipe_state_dir.display().to_string();
+    let coupled_rel = ".herdr/verify/bundle-coupled.json";
+    let coupled_bundle = repo.join(coupled_rel);
+    write_bundle(&coupled_bundle, "pass", &head);
+    let start_verifier_with_bundle = |fork: &str| {
+        pipeline_init_for_redesign(&base, &pipe_sd, fork, "2");
+        let gate = pipeline_step_json(fork, "coder-ok", &pipe_sd, &["--head", head.as_str()]);
+        assert_eq!(gate["phase"], "scope_and_fast_gate_running");
+        let args = vec![
+            "pipeline".to_string(),
+            "step".to_string(),
+            "--fork".to_string(),
+            fork.to_string(),
+            "--event".to_string(),
+            "scope-fast-gate-ok".to_string(),
+            "--head".to_string(),
+            head.clone(),
+            "--bundle-file".to_string(),
+            coupled_rel.to_string(),
+            "--state-dir".to_string(),
+            pipe_sd.clone(),
+            "--json".to_string(),
+        ];
+        let r = dg_with_env(&strs(&args), &[], None, Some(&repo));
+        assert_eq!(r.status, 0, "scope-fast-gate-ok --bundle-file → verifier_running (stderr={})", r.stderr);
+        let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+        assert_eq!(parsed["phase"], "verifier_running");
+    };
+
+    start_verifier_with_bundle("fk_missing_bundle_ref");
+    let missing_ref = verify_dir.join("v-missing-ref.json");
+    std::fs::write(
+        &missing_ref,
+        serde_json::json!({
+            "schema_version": 1,
+            "fork_id": "fk_missing_bundle_ref",
+            "target_head": head,
+            "decision": "pass",
+            "reason": "pass without the required evidence reference",
+            "findings": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r = dg(
+        &[
+            "pipeline", "step", "--fork", "fk_missing_bundle_ref", "--event", "verdict",
+            "--verdict-file", &missing_ref.display().to_string(), "--state-dir", &pipe_sd, "--json",
+        ],
+        &[],
+    );
+    assert_eq!(r.status, 3, "evidence_bundle_ref 누락 pass → fail-closed exit 3");
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["phase"], "escalated");
+    assert!(parsed["verdict_errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exact match")));
+
+    start_verifier_with_bundle("fk_mismatched_bundle_ref");
+    let alternate_rel = ".herdr/verify/bundle-alternate.json";
+    let alternate_bundle = repo.join(alternate_rel);
+    write_bundle(&alternate_bundle, "pass", &head);
+    let mut alternate_bytes = std::fs::read(&alternate_bundle).unwrap();
+    alternate_bytes.push(b'\n');
+    std::fs::write(&alternate_bundle, alternate_bytes).unwrap();
+    let alternate_sha = sha256_file(&alternate_bundle);
+    let mismatched_ref = verify_dir.join("v-mismatched-ref.json");
+    write_verdict(&mismatched_ref, "fk_mismatched_bundle_ref", alternate_rel, &alternate_sha);
+    let r = dg(
+        &[
+            "pipeline", "step", "--fork", "fk_mismatched_bundle_ref", "--event", "verdict",
+            "--verdict-file", &mismatched_ref.display().to_string(), "--state-dir", &pipe_sd, "--json",
+        ],
+        &[],
+    );
+    assert_eq!(r.status, 3, "다른 valid bundle로 바꿔친 ref → fail-closed exit 3");
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["phase"], "escalated");
+    assert!(parsed["verdict_errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exact match")));
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn test_14_pipeline_scope_fast_gate_redesign_and_out_of_scope_artifact() {
+    let base = temp_base("pipeline-redesign-scope");
+    let state_dir = base.join("pipes");
+    let sd = state_dir.display().to_string();
+    let fork = "fk_redesign_scope";
+    let signature = "same-scope-fast-gate-signature";
+    pipeline_init_for_redesign(&base, &sd, fork, "2");
+    reach_hypothesis_redesign(fork, &sd, signature);
+
+    let artifact = base.join("redesign-out-of-scope.json");
+    write_redesign_artifact(&artifact, &["docs/outside-scope.md"], false);
+    let artifact_s = artifact.display().to_string();
+    let r = dg(
+        &[
+            "pipeline", "step", "--fork", fork, "--event", "redesign-ok",
+            "--artifact-file", &artifact_s, "--state-dir", &sd, "--json",
+        ],
+        &[],
+    );
+    assert_eq!(r.status, 3, "범위 외 redesign artifact → escalated exit 3 (stderr={})", r.stderr);
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["phase"], "escalated");
+    assert_eq!(parsed["next_action"]["kind"], "wake_sublead_escalation");
+    assert!(parsed["escalation_reason"].as_str().unwrap().contains("redesign_scope_check_failed"));
+    assert!(parsed["escalation_reason"].as_str().unwrap().contains("out_of_scope"));
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn test_15_pipeline_post_redesign_caps_and_repeat_same_cause() {
+    let base = temp_base("pipeline-redesign-caps");
+    let state_dir = base.join("pipes");
+    let sd = state_dir.display().to_string();
+    let signature = "repeatable-fast-gate-signature";
+    let new_signature = "independent-fast-gate-signature";
+
+    // 기본 max_reworks=2 경로 — 유효한 범위 내 redesign 후 새 원인 1회 실패만으로 hard cap.
+    let fork = "fk_post_cap";
+    pipeline_init_for_redesign(&base, &sd, fork, "2");
+    reach_hypothesis_redesign(fork, &sd, signature);
+    let artifact = base.join("redesign-valid-cap.json");
+    write_redesign_artifact(&artifact, &["crates/dgate-cli/src/main.rs"], false);
+    let artifact_s = artifact.display().to_string();
+    let redesigned = pipeline_step_json(fork, "redesign-ok", &sd, &["--artifact-file", &artifact_s]);
+    assert_eq!(redesigned["phase"], "rework_pending");
+    assert_eq!(redesigned["attempt"], 2);
+    assert_eq!(redesigned["next_action"]["kind"], "spawn_coder");
+
+    let gate = pipeline_step_json(fork, "coder-ok", &sd, &["--head", "ccccccc"]);
+    assert_eq!(gate["phase"], "scope_and_fast_gate_running");
+    let mut args = vec![
+        "pipeline".to_string(), "step".to_string(), "--fork".to_string(), fork.to_string(),
+        "--event".to_string(), "scope-fast-gate-fail".to_string(),
+        "--failure-class".to_string(), "test_fail".to_string(),
+        "--failure-signature".to_string(), new_signature.to_string(),
+        "--state-dir".to_string(), sd.clone(), "--json".to_string(),
+    ];
+    let r = dg(&strs(&args), &[]);
+    assert_eq!(r.status, 3, "post-redesign cap → exit 3 (stderr={})", r.stderr);
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["phase"], "escalated");
+    assert!(parsed["escalation_reason"].as_str().unwrap().starts_with("post_redesign_rework_cap_exceeded"));
+
+    // max_reworks=3 경로 — redesign 후 동일 서명이 2회 다시 연속되면 repeat_same_cause hard stop.
+    let fork = "fk_repeat_same";
+    pipeline_init_for_redesign(&base, &sd, fork, "3");
+    reach_hypothesis_redesign(fork, &sd, signature);
+    let artifact = base.join("redesign-valid-repeat.json");
+    write_redesign_artifact(&artifact, &["crates/dgate-cli/src/main.rs"], false);
+    let artifact_s = artifact.display().to_string();
+    let redesigned = pipeline_step_json(fork, "redesign-ok", &sd, &["--artifact-file", &artifact_s]);
+    assert_eq!(redesigned["phase"], "rework_pending");
+    assert_eq!(redesigned["attempt"], 2);
+
+    let gate = pipeline_step_json(fork, "coder-ok", &sd, &["--head", "ddddddd"]);
+    assert_eq!(gate["phase"], "scope_and_fast_gate_running");
+    let first_repeat = pipeline_step_json(
+        fork,
+        "scope-fast-gate-fail",
+        &sd,
+        &["--failure-class", "test_fail", "--failure-signature", signature, "--reason", "same failure returns"],
+    );
+    assert_eq!(first_repeat["phase"], "rework_pending");
+    assert_eq!(first_repeat["attempt"], 3);
+
+    let gate = pipeline_step_json(fork, "coder-ok", &sd, &["--head", "eeeeeee"]);
+    assert_eq!(gate["phase"], "scope_and_fast_gate_running");
+    args = vec![
+        "pipeline".to_string(), "step".to_string(), "--fork".to_string(), fork.to_string(),
+        "--event".to_string(), "scope-fast-gate-fail".to_string(),
+        "--failure-class".to_string(), "test_fail".to_string(),
+        "--failure-signature".to_string(), signature.to_string(),
+        "--state-dir".to_string(), sd, "--json".to_string(),
+    ];
+    let r = dg(&strs(&args), &[]);
+    assert_eq!(r.status, 3, "repeat same cause after redesign → exit 3 (stderr={})", r.stderr);
+    let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(parsed["phase"], "escalated");
+    assert!(parsed["escalation_reason"].as_str().unwrap().starts_with("repeat_same_cause_after_redesign"));
 
     std::fs::remove_dir_all(&base).unwrap();
 }

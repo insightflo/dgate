@@ -8,6 +8,7 @@
 //! - 0: 정상 전이(status 포함) / 1: 상태 파일 입출력·실행기 오류
 //! - 2: 사용법 오류(필수 플래그 누락·알 수 없는 이벤트/서브커맨드·상태 파일 부재)
 //! - 3: 파이프라인이 `Escalated`에 도달(fail-closed — sublead 단발 기동 필요 신호)
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
@@ -17,11 +18,14 @@ use crate::args::{bool_flag, optional_flag, parse_int_flag, require_flag, Parsed
 use crate::util::eprint_line;
 use crate::util::prelude::*;
 use dgate_core::pipeline::{
-    self, check_scope_glob, PipelineAction, PipelineEvent, PipelineInit, PipelinePhase,
-    PipelineState,
+    self, canonical_failure_signature, check_scope_glob, FastGateConfig, FastGateStatus,
+    HypothesisRedesignArtifact, PipelineAction, PipelineEvent, PipelineInit, PipelinePhase,
+    PipelineState, VerificationFailureClass,
 };
 use dgate_core::roster;
-use dgate_core::verdict::{self, ValidateVerdictOptions};
+use dgate_core::verdict::{
+    self, EvidenceBundleRef, ValidateVerdictOptions, VerdictValidationResult,
+};
 
 pub fn cmd_pipeline(sub: Option<&str>, args: &ParsedArgs, json: bool) -> CmdResult {
     match sub {
@@ -63,6 +67,14 @@ fn mirror_pipeline_state_to_db(db_path: Option<&str>, state: &PipelineState) {
     pipe_obj.insert("run_id".into(), json!(state.run_id));
     pipe_obj.insert("phase".into(), json!(state.phase.as_str()));
     pipe_obj.insert("attempt".into(), json!(state.attempt));
+    pipe_obj.insert("redesign_count".into(), json!(state.redesign_count));
+    pipe_obj.insert("max_redesigns".into(), json!(state.max_redesigns));
+    if let Some(sig) = &state.last_failure_signature {
+        pipe_obj.insert("last_failure_signature".into(), json!(sig));
+    }
+    if let Some(bundle) = &state.last_evidence_bundle {
+        pipe_obj.insert("last_evidence_bundle".into(), json!(bundle));
+    }
     pipe_obj.insert(
         "zero_token_transitions".into(),
         json!(state.zero_token_transitions(None, None)),
@@ -206,12 +218,35 @@ fn cmd_init(args: &ParsedArgs, json: bool) -> CmdResult {
     Ok(0)
 }
 
+fn parse_failure_class_flag(
+    args: &ParsedArgs,
+) -> Result<Option<VerificationFailureClass>, DgError> {
+    match optional_flag(args, "failure-class") {
+        Some(raw) => VerificationFailureClass::parse(&raw).map(Some).ok_or_else(|| {
+            DgError::Usage(UsageError(format!(
+                "invalid --failure-class \"{raw}\" (allowed: compile_error|type_error|lint_rule|test_fail|contract_break|scope_violation|spec_gap|env_flake|stale_verdict)"
+            )))
+        }),
+        None => Ok(None),
+    }
+}
+
+fn parse_redesign_artifact_file(path: &str) -> Result<HypothesisRedesignArtifact, DgError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        DgError::Usage(UsageError(format!("--artifact-file 읽기 실패 {path}: {e}")))
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        DgError::Usage(UsageError(format!(
+            "--artifact-file JSON 파싱 실패 {path}: {e}"
+        )))
+    })
+}
+
 fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
     let fork_id = require_flag(args, "fork")?;
     let event_name = require_flag(args, "event")?;
     let dir = state_dir(args);
-    let state = pipeline::load_state(&dir, &fork_id)
-        .map_err(|e| DgError::Usage(UsageError(e)))?;
+    let state = pipeline::load_state(&dir, &fork_id).map_err(|e| DgError::Usage(UsageError(e)))?;
 
     let head = optional_flag(args, "head");
     let reason = optional_flag(args, "reason");
@@ -238,6 +273,70 @@ fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
             head_sha: head.clone(),
             stalled: bool_flag(args, "stalled"),
         },
+        "scope-fast-gate-ok" | "scope-fast-gate-fail" => {
+            let passed = event_name == "scope-fast-gate-ok";
+            let failure_class = parse_failure_class_flag(args)?;
+            let evidence_bundle = match optional_flag(args, "bundle-file") {
+                Some(bundle_file) => {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    let rel = bundle_file.clone();
+                    Some(evidence_bundle_ref_from_file(&cwd, &rel).map_err(|e| {
+                        DgError::Usage(UsageError(format!("--bundle-file 검증 실패: {e}")))
+                    })?)
+                }
+                None => None,
+            };
+            let fast_gate_status = if !passed {
+                FastGateStatus::Failed
+            } else if bool_flag(args, "skipped") {
+                FastGateStatus::SkippedNotConfigured
+            } else {
+                FastGateStatus::Passed
+            };
+            let signature = optional_flag(args, "failure-signature").or_else(|| {
+                failure_class.map(|class| {
+                    canonical_signature_for(
+                        class,
+                        "scope_fast_gate",
+                        reason.as_deref().unwrap_or("scope fast gate failure"),
+                    )
+                })
+            });
+            PipelineEvent::ScopeAndFastGateCompleted {
+                passed,
+                head_sha: head.clone(),
+                fast_gate_status,
+                evidence_bundle,
+                failure_class,
+                failure_signature: signature,
+                summary: reason.clone(),
+            }
+        }
+        "redesign-ok" | "redesign-fail" => {
+            let passed = event_name == "redesign-ok";
+            let artifact_path = optional_flag(args, "artifact-file");
+            let artifact = if passed {
+                artifact_path
+                    .as_deref()
+                    .map(parse_redesign_artifact_file)
+                    .transpose()?
+            } else {
+                None
+            };
+            let max_changed_files = match optional_flag(args, "max-changed-files") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    DgError::Usage(UsageError(format!("--max-changed-files must be an integer: {raw}")))
+                })?),
+                None => None,
+            };
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed,
+                artifact_path,
+                artifact,
+                max_changed_files,
+                reason: reason.clone(),
+            }
+        }
         "verdict" => {
             let vf = require_flag(args, "verdict-file")?;
             // fail-closed — 무효 verdict는 effective_decision=Human → 즉시 에스컬레이션.
@@ -249,10 +348,15 @@ fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
                     expected_head: head.clone().or_else(|| state.head_sha.clone()),
                 },
             );
-            verdict_errors = v.errors.clone();
+            let (decision, coupled_errors) = enforce_verdict_bundle_coupling(&v, &state);
+            verdict_errors = coupled_errors;
+            let (failure_class, failure_signature, failure_target) = verdict_failure_parts(&v);
             PipelineEvent::VerdictReceived {
-                decision: v.effective_decision,
+                decision,
                 verdict_path: vf,
+                failure_class,
+                failure_signature,
+                failure_target,
             }
         }
         "g3-pass" => {
@@ -275,7 +379,7 @@ fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
         },
         other => {
             return Err(DgError::Usage(UsageError(format!(
-                "invalid --event \"{other}\" (allowed: explore-ok|explore-fail|coder-ok|coder-fail|verdict|g3-pass|g3-fail)"
+                "invalid --event \"{other}\" (allowed: explore-ok|explore-fail|coder-ok|coder-fail|scope-fast-gate-ok|scope-fast-gate-fail|redesign-ok|redesign-fail|verdict|g3-pass|g3-fail)"
             ))))
         }
     };
@@ -352,8 +456,7 @@ fn cmd_step(args: &ParsedArgs, json: bool) -> CmdResult {
 fn cmd_status(args: &ParsedArgs, json: bool) -> CmdResult {
     let fork_id = require_flag(args, "fork")?;
     let dir = state_dir(args);
-    let state = pipeline::load_state(&dir, &fork_id)
-        .map_err(|e| DgError::Usage(UsageError(e)))?;
+    let state = pipeline::load_state(&dir, &fork_id).map_err(|e| DgError::Usage(UsageError(e)))?;
 
     emit(
         json,
@@ -406,6 +509,13 @@ pub trait PipelineExecutor {
         action: &PipelineAction,
         state: &PipelineState,
     ) -> Result<Option<PipelineEvent>, String>;
+
+    /// coder 기동 직전 HEAD — 크래시 재개 시 ScopeGate 비교 기준을 상태 파일에 영속화하기 위한 훅.
+    /// Mock/테스트 실행기는 None을 반환해 추가 파일 쓰기를 유발하지 않는다.
+    fn pre_coder_head(&self, state: &PipelineState) -> Option<String> {
+        let _ = state;
+        None
+    }
 }
 
 /// 실제 실행기 설정 — hc/dg 실행 파일과 프로젝트 루트(verdict·gh 기준 디렉터리).
@@ -466,6 +576,159 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// SHA-유사 토큰(7자 이상 hex)을 인과적 실패 대상에서 제거한다 — 매 시도 바뀌는
+/// 커밋 해시 때문에 무관한 실패가 다른 서명으로 흩어지는 것을 막는다.
+fn strip_sha_like_tokens(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|token| {
+            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            !(trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn canonical_signature_for(
+    class: VerificationFailureClass,
+    check_id: &str,
+    target: &str,
+) -> String {
+    canonical_failure_signature(class, check_id, &strip_sha_like_tokens(target))
+}
+
+/// verdict 문서 reason/첫 finding title을 인과적 실패 대상으로 정규화한다.
+/// 절대 매 시도 동일한 verdict_path를 서명 입력으로 쓰지 않는다.
+fn verdict_failure_parts(
+    validation: &VerdictValidationResult,
+) -> (
+    Option<VerificationFailureClass>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(doc) = validation.document.as_ref() else {
+        return (None, None, None);
+    };
+    let class = doc
+        .failure_class
+        .as_deref()
+        .and_then(VerificationFailureClass::parse);
+    let target = if !doc.reason.trim().is_empty() {
+        doc.reason.clone()
+    } else {
+        doc.findings
+            .first()
+            .map(|f| f.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "unknown verifier failure".to_string())
+    };
+    let signature = class.map(|c| canonical_signature_for(c, "verifier", &target));
+    (class, signature, Some(strip_sha_like_tokens(&target)))
+}
+
+/// 생성된 EvidenceBundle과 Verifier의 pass verdict를 exact-match로 결합한다.
+/// `state.last_evidence_bundle`가 있는데 verdict가 그대로 참조하지 않으면 pass를
+/// 절대 신뢰하지 않고 fail-closed Human으로 강제한다.
+fn enforce_verdict_bundle_coupling(
+    validation: &VerdictValidationResult,
+    state: &PipelineState,
+) -> (dgate_core::verdict::VerdictDecision, Vec<String>) {
+    let mut errors = validation.errors.clone();
+    let mut decision = validation.effective_decision;
+    if validation.valid
+        && decision == dgate_core::verdict::VerdictDecision::Pass
+        && state.last_evidence_bundle.is_some()
+    {
+        let actual = validation
+            .document
+            .as_ref()
+            .and_then(|doc| doc.evidence_bundle_ref.as_ref());
+        if actual != state.last_evidence_bundle.as_ref() {
+            decision = dgate_core::verdict::VerdictDecision::Human;
+            errors.push(
+                "evidence_bundle_ref가 생성된 last_evidence_bundle과 exact match하지 않습니다"
+                    .to_string(),
+            );
+        }
+    }
+    (decision, errors)
+}
+
+fn json_string_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Option<&'a str> {
+    obj.get(camel)
+        .or_else(|| obj.get(snake))
+        .and_then(Value::as_str)
+}
+
+fn json_bool_field(obj: &serde_json::Map<String, Value>, camel: &str, snake: &str) -> Option<bool> {
+    obj.get(camel)
+        .or_else(|| obj.get(snake))
+        .and_then(Value::as_bool)
+}
+
+/// EvidenceBundle JSON 파일을 읽어 참조를 계산한다. path는 verdict와 동일 저장소
+/// 루트 기준 상대경로여야 하며 sha256은 실제 파일 바이트에서 재계산한다.
+fn evidence_bundle_ref_from_file(
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<EvidenceBundleRef, String> {
+    if rel_path.trim().is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "evidence bundle path가 안전한 상대경로가 아닙니다: {rel_path}"
+        ));
+    }
+    let path = repo_root.join(rel_path);
+    let canonical_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| format!("repo root canonicalize 실패 {}: {e}", repo_root.display()))?;
+    let canonical_path = std::fs::canonicalize(&path)
+        .map_err(|e| format!("evidence bundle 파일 없음 {}: {e}", path.display()))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err("evidence bundle path가 저장소 루트를 탈출합니다".to_string());
+    }
+    let bytes = std::fs::read(&canonical_path).map_err(|e| {
+        format!(
+            "evidence bundle 읽기 실패 {}: {e}",
+            canonical_path.display()
+        )
+    })?;
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("evidence bundle JSON 파싱 실패: {e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "evidence bundle이 JSON 객체가 아닙니다".to_string())?;
+    let schema = obj
+        .get("schemaVersion")
+        .or_else(|| obj.get("schema_version"))
+        .and_then(Value::as_i64);
+    if schema != Some(1) {
+        return Err("evidence bundle schemaVersion이 1이 아닙니다".to_string());
+    }
+    let verdict_status = json_string_field(obj, "verdict", "verdict").unwrap_or("");
+    let clean = json_bool_field(obj, "workingTreeClean", "working_tree_clean") == Some(true);
+    if verdict_status != "pass" || !clean {
+        return Err(format!(
+            "evidence bundle이 pass/clean이 아닙니다(verdict={verdict_status}, clean={clean})"
+        ));
+    }
+    let head_sha = json_string_field(obj, "headSha", "head_sha")
+        .ok_or_else(|| "evidence bundle headSha 누락".to_string())?;
+    let diff_fingerprint = json_string_field(obj, "diffFingerprint", "diff_fingerprint")
+        .ok_or_else(|| "evidence bundle diffFingerprint 누락".to_string())?;
+    Ok(EvidenceBundleRef {
+        path: rel_path.to_string(),
+        sha256: dgate_core::hook::sha256_hex(&bytes),
+        head_sha: head_sha.to_string(),
+        diff_fingerprint: diff_fingerprint.to_string(),
+    })
+}
+
 /// 현재 위상 → 실행할 결정적 액션 재구성.
 /// `rework_pending`은 마지막 전이의 액션 라벨로 `dg backprop` 경유 여부를 복원한다
 /// (전이 시 이미 계산된 액션을 재실행하는 것이지 새 판정이 아님 — 0토큰).
@@ -501,10 +764,35 @@ fn action_for_phase(state: &PipelineState) -> Result<PipelineAction, String> {
                 })
             }
         }
+        PipelinePhase::ScopeAndFastGateRunning => Ok(PipelineAction::RunScopeAndFastGate {
+            fork_id: state.fork_id.clone(),
+            attempt: state.attempt,
+        }),
         PipelinePhase::VerifierRunning => Ok(PipelineAction::SpawnVerifier {
             fork_id: state.fork_id.clone(),
             head_sha: state.head_sha.clone(),
             verifier_model: state.verifier_model.clone(),
+        }),
+        PipelinePhase::HypothesisRedesignRunning => Ok(PipelineAction::SpawnHypothesisRedesign {
+            fork_id: state.fork_id.clone(),
+            attempt: state.attempt,
+            failure_signature: state.last_failure_signature.clone().unwrap_or_else(|| {
+                canonical_signature_for(
+                    state
+                        .last_failure_class
+                        .unwrap_or(VerificationFailureClass::TestFail),
+                    "recovery",
+                    "unknown verification failure",
+                )
+            }),
+            failure_class: state
+                .last_failure_class
+                .unwrap_or(VerificationFailureClass::TestFail),
+            evidence_bundle_path: state
+                .last_evidence_bundle
+                .as_ref()
+                .map(|bundle| bundle.path.clone()),
+            summary: None,
         }),
         PipelinePhase::AdvisorG3Running => Ok(PipelineAction::SpawnAdvisorG3 {
             fork_id: state.fork_id.clone(),
@@ -588,16 +876,33 @@ fn coder_prompt(
          완료 시 변경 요약을 최종 메시지로 출력하라",
         state.brief_path
     );
-    if let Some(cm) = state.context_map_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(cm) = state
+        .context_map_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         p.push_str(&format!(
             " — 사전 탐색 Context Pack({cm})을 먼저 읽고 기록된 파일·줄번호 앵커부터 바로 구현에 착수하라(불필요한 전체 레포 재탐색 금지)"
         ));
     }
     if let Some(vp) = verdict_path {
-        p.push_str(&format!(" — 이전 검증 verdict {vp} 의 finding을 모두 해소하라"));
+        p.push_str(&format!(
+            " — 이전 검증 verdict {vp} 의 finding을 모두 해소하라"
+        ));
     }
     if let Some(fb) = feedback.filter(|f| !f.trim().is_empty()) {
         p.push_str(&format!(" — 재작업 사유: {fb}"));
+        if fb.starts_with("hypothesis redesign:") {
+            p.push_str(
+                " — 위 feedback은 AdvisorG2 가설 재설계다. rejected approach를 반복하지 말고                  new approach와 허용 files 목록을 최우선으로 적용하라",
+            );
+        }
+    }
+    if let Some(bundle) = state.last_evidence_bundle.as_ref() {
+        p.push_str(&format!(
+            " — 생성된 EvidenceBundle {} (sha256 {}, head_sha {}, diff_fingerprint {})의 증빙 범위를 참조하고              무관한 파일로 변경을 확대하지 마라",
+            bundle.path, bundle.sha256, bundle.head_sha, bundle.diff_fingerprint
+        ));
     }
     if attempt > 0 {
         p.push_str(&format!(" (rework #{attempt})"));
@@ -631,7 +936,7 @@ fn coder_inner_argv(
 
 fn verifier_prompt(state: &PipelineState, verdict_path: &Path) -> String {
     let head = state.head_sha.as_deref().unwrap_or("현재 HEAD");
-    format!(
+    let mut prompt = format!(
         "fork {fk} 구현(HEAD {head})을 브리프 {brief}의 Standards/Spec 두 축과 Merge Danger으로 \
          검증하라. verdict JSON(schema_version 1, fork_id \"{fk}\", target_head \"{head}\", \
          decision pass|rework|fail|human, reason, findings, merge_danger)을 {vp} 에 기록하라 \
@@ -641,7 +946,20 @@ fn verifier_prompt(state: &PipelineState, verdict_path: &Path) -> String {
         head = head,
         brief = state.brief_path,
         vp = verdict_path.display(),
-    )
+    );
+    if let Some(bundle) = state.last_evidence_bundle.as_ref() {
+        prompt.push_str(&format!(
+            ". 로컬 fast gate가 생성한 EvidenceBundle {path}를 반드시 읽어 검증하고, pass 판정이라면 \
+             verdict JSON의 evidence_bundle_ref에 다음 값을 sha256까지 정확히 복사하라: \
+             {{\"path\":\"{path}\",\"sha256\":\"{sha}\",\"head_sha\":\"{head_sha}\",\"diff_fingerprint\":\"{fp}\"}}. \
+             다른 번들이나 한 글자라도 다른 sha256을 참조한 pass는 무효다",
+            path = bundle.path,
+            sha = bundle.sha256,
+            head_sha = bundle.head_sha,
+            fp = bundle.diff_fingerprint,
+        ));
+    }
+    prompt
 }
 
 /// 검증자 내부 argv — spec 계약: `pi [--provider <roster_provider>] --model <verifier_model>
@@ -650,7 +968,11 @@ fn verifier_prompt(state: &PipelineState, verdict_path: &Path) -> String {
 /// HARNESS-D1: 로스터 검증 슬롯이 Claude/Codex로 설정되면 `build_worker_command`로
 /// 조립하고 클린룸 플래그를 주입한다. 기본 Pi 경로는 기존 argv를 비트 단위로
 /// 유지한다(Pi 클린룸 플래그는 이미 전부 포함 — 주입 결과 불변).
-fn verifier_inner_argv(cfg: &ExecConfig, state: &PipelineState, verdict_path: &Path) -> Vec<String> {
+fn verifier_inner_argv(
+    cfg: &ExecConfig,
+    state: &PipelineState,
+    verdict_path: &Path,
+) -> Vec<String> {
     let prompt = verifier_prompt(state, verdict_path);
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
     let (_name, profile, _fb) =
@@ -720,8 +1042,7 @@ fn advisor_prompt(state: &PipelineState) -> String {
 /// 슬롯이 없으면 기본 `pi` 폴백으로 내린다. HARNESS-D1: 어느 경로든 클린룸 플래그
 /// (Pi는 `--no-skills` 포함, Claude는 도구 차단, Codex는 read-only+문서 0바이트)를
 /// 트레일링 프롬프트 앞에 주입한다.
-fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
-    let prompt = advisor_prompt(state);
+fn advisor_inner_argv_with_prompt(cfg: &ExecConfig, prompt: String) -> Vec<String> {
     let loaded = roster::load_roster_config_quiet(None, Some(&cfg.repo_dir));
     let (_name, profile, _fb) =
         roster::resolve_roster_profile(&loaded.config, &loaded.config.default_profile);
@@ -751,6 +1072,10 @@ fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
             apply_clean_room_flags(roster::WorkerCliKind::Pi, "advisor", a)
         }
     }
+}
+
+fn advisor_inner_argv(cfg: &ExecConfig, state: &PipelineState) -> Vec<String> {
+    advisor_inner_argv_with_prompt(cfg, advisor_prompt(state))
 }
 
 // ---------- 클린룸 리뷰어 격리 (HARNESS-D1) ----------
@@ -788,7 +1113,8 @@ fn codex_config_path(codex_home: Option<&Path>) -> Result<PathBuf, String> {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .ok_or_else(|| {
-                    "[Guard] codex_route_guard: HOME/USERPROFILE 환경변수를 확인할 수 없음".to_string()
+                    "[Guard] codex_route_guard: HOME/USERPROFILE 환경변수를 확인할 수 없음"
+                        .to_string()
                 })?;
             Ok(Path::new(&home).join(".codex").join("config.toml"))
         }
@@ -1096,12 +1422,37 @@ fn coder_commands(
     // 재사용 오류(`fork not open`)를 막기 위해 새 스텝 fork를 자동 발급하되 `--parent-fork`로 연결한다.
     let step_fork = (attempt == 0).then_some(state.fork_id.as_str());
     let parent_fork = (attempt > 0).then_some(state.fork_id.as_str());
-    let spawn = wrap_spawn_argv(cfg, &sess, "coder", "file_edit", step_fork, parent_fork, None, &inner);
+    let spawn = wrap_spawn_argv(
+        cfg,
+        &sess,
+        "coder",
+        "file_edit",
+        step_fork,
+        parent_fork,
+        None,
+        &inner,
+    );
     vec![
         hc_run_argv(cfg, &sess, &cwd, &spawn),
-        vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
-        vec![cfg.hc_bin.clone(), "get".to_string(), sess.clone(), "--json".to_string()],
-        vec!["git".to_string(), "-C".to_string(), cwd.display().to_string(), "rev-parse".to_string(), "HEAD".to_string()],
+        vec![
+            cfg.hc_bin.clone(),
+            "wait".to_string(),
+            sess.clone(),
+            "--json".to_string(),
+        ],
+        vec![
+            cfg.hc_bin.clone(),
+            "get".to_string(),
+            sess.clone(),
+            "--json".to_string(),
+        ],
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            cwd.display().to_string(),
+            "rev-parse".to_string(),
+            "HEAD".to_string(),
+        ],
         vec![cfg.hc_bin.clone(), "rm".to_string(), sess],
     ]
 }
@@ -1137,7 +1488,12 @@ fn plan_commands(
             }
             vec![
                 hc_run_argv(cfg, &sess, &cwd, &spawn),
-                vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
+                vec![
+                    cfg.hc_bin.clone(),
+                    "wait".to_string(),
+                    sess.clone(),
+                    "--json".to_string(),
+                ],
                 vec![
                     cfg.hc_bin.clone(),
                     "read".to_string(),
@@ -1178,6 +1534,78 @@ fn plan_commands(
             ));
             cmds
         }
+        PipelineAction::RunScopeAndFastGate { .. } => {
+            // ScopeGate는 CLI 내부 git 검사다. 외부 fast gate가 설정돼 있으면 그 argv를
+            // 그대로 노출하고, 미설정이면 외부 명령 0건(SkippedNotConfigured)을 표시한다.
+            let rel_bundle = format!(".herdr/verify/evidence-bundle-{}.json", state.fork_id);
+            let out_path = cfg.repo_dir.join(&rel_bundle);
+            match load_fast_gate_config(&cfg.repo_dir) {
+                Ok(Some(fast_cfg)) => vec![substitute_fast_gate_argv(
+                    &fast_cfg.bundle_cmd,
+                    &state.fork_id,
+                    &out_path,
+                )],
+                _ if cfg.repo_dir.join("scripts/ci-evidence-bundle.mjs").exists() => vec![vec![
+                    "node".to_string(),
+                    "scripts/ci-evidence-bundle.mjs".to_string(),
+                    "--out".to_string(),
+                    rel_bundle,
+                    "--json".to_string(),
+                ]],
+                _ if cfg.repo_dir.join("scripts/ci-fast-gate.mjs").exists() => vec![vec![
+                    "node".to_string(),
+                    "scripts/ci-fast-gate.mjs".to_string(),
+                    "--json".to_string(),
+                ]],
+                _ => Vec::new(),
+            }
+        }
+        PipelineAction::SpawnHypothesisRedesign {
+            fork_id,
+            failure_signature,
+            failure_class,
+            evidence_bundle_path,
+            summary,
+            ..
+        } => {
+            let sess = session_name("redesign", fork_id, Some(state.redesign_count.into()));
+            let prompt = redesign_prompt(
+                state,
+                failure_signature,
+                *failure_class,
+                evidence_bundle_path.as_deref(),
+                summary.as_deref(),
+                "<runtime git/mistology context>",
+            );
+            let inner = advisor_inner_argv_with_prompt(cfg, prompt);
+            let spawn = wrap_spawn_argv(
+                cfg,
+                &sess,
+                "advisor",
+                "file_read",
+                None,
+                Some(state.fork_id.as_str()),
+                None,
+                &inner,
+            );
+            vec![
+                hc_run_argv(cfg, &sess, &cwd, &spawn),
+                vec![
+                    cfg.hc_bin.clone(),
+                    "wait".to_string(),
+                    sess.clone(),
+                    "--json".to_string(),
+                ],
+                vec![
+                    cfg.hc_bin.clone(),
+                    "read".to_string(),
+                    sess.clone(),
+                    "--lines".to_string(),
+                    ADVISOR_READ_LINES.to_string(),
+                ],
+                vec![cfg.hc_bin.clone(), "rm".to_string(), sess],
+            ]
+        }
         PipelineAction::SpawnVerifier { fork_id, .. } => {
             let sess = session_name("verifier", fork_id, Some(state.attempt));
             let vp = verdict::resolve_verdict_path(&cfg.repo_dir, fork_id);
@@ -1196,8 +1624,18 @@ fn plan_commands(
             );
             vec![
                 hc_run_argv(cfg, &sess, &cwd, &spawn),
-                vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
-                vec![cfg.hc_bin.clone(), "get".to_string(), sess.clone(), "--json".to_string()],
+                vec![
+                    cfg.hc_bin.clone(),
+                    "wait".to_string(),
+                    sess.clone(),
+                    "--json".to_string(),
+                ],
+                vec![
+                    cfg.hc_bin.clone(),
+                    "get".to_string(),
+                    sess.clone(),
+                    "--json".to_string(),
+                ],
                 vec![cfg.hc_bin.clone(), "rm".to_string(), sess],
             ]
         }
@@ -1216,7 +1654,12 @@ fn plan_commands(
             );
             vec![
                 hc_run_argv(cfg, &sess, &cwd, &spawn),
-                vec![cfg.hc_bin.clone(), "wait".to_string(), sess.clone(), "--json".to_string()],
+                vec![
+                    cfg.hc_bin.clone(),
+                    "wait".to_string(),
+                    sess.clone(),
+                    "--json".to_string(),
+                ],
                 vec![
                     cfg.hc_bin.clone(),
                     "read".to_string(),
@@ -1259,7 +1702,10 @@ fn plan_commands(
 
 /// `hc get <t> --json` — 터미널 없음·실패는 None(스폰 필요 신호로 사용).
 fn hc_get(hc: &str, term: &str) -> Option<Value> {
-    let out = ProcCommand::new(hc).args(["get", term, "--json"]).output().ok()?;
+    let out = ProcCommand::new(hc)
+        .args(["get", term, "--json"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1389,14 +1835,21 @@ fn advisor_marker(screen: &str) -> (bool, String) {
                 .next()
                 .unwrap_or("")
                 .trim();
-            let reason = if reason.is_empty() { "(사유 없음)" } else { reason };
+            let reason = if reason.is_empty() {
+                "(사유 없음)"
+            } else {
+                reason
+            };
             last = Some((false, format!("advisor challenge: {reason}")));
         }
     }
     match last {
         Some((true, _)) => (true, String::new()),
         Some((false, reason)) => (false, reason),
-        None => (false, "advisor 마커 없음([advisor:pass] 미검출)".to_string()),
+        None => (
+            false,
+            "advisor 마커 없음([advisor:pass] 미검출)".to_string(),
+        ),
     }
 }
 
@@ -1472,7 +1925,9 @@ fn git_verify_ref(cwd: &Path, r: &str) -> Result<Option<String>, String> {
         .arg(cwd)
         .args(["rev-parse", "--verify", "--quiet", r])
         .output()
-        .map_err(|e| scope_gate_git_fail("git rev-parse --verify", &format!("git 실행 불가: {e}")))?;
+        .map_err(|e| {
+            scope_gate_git_fail("git rev-parse --verify", &format!("git 실행 불가: {e}"))
+        })?;
     match out.status.code() {
         Some(0) => {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1602,8 +2057,11 @@ fn enforce_scope_gate_and_commit(
     let committed_paths: Vec<String> = match &base {
         Some(b) => {
             let step = format!("git diff --name-only {b}..HEAD");
-            let names =
-                git_output_fail_closed(cwd, &["diff", "--name-only", &format!("{b}..HEAD")], &step)?;
+            let names = git_output_fail_closed(
+                cwd,
+                &["diff", "--name-only", &format!("{b}..HEAD")],
+                &step,
+            )?;
             names
                 .lines()
                 .map(str::trim)
@@ -1633,7 +2091,9 @@ fn enforce_scope_gate_and_commit(
             let step = format!("git diff --binary {b}");
             git_output_fail_closed(cwd, &["diff", "--binary", b], &step)?
         }
-        None => git_output_fail_closed(cwd, &["diff", "--binary", "HEAD"], "git diff --binary HEAD")?,
+        None => {
+            git_output_fail_closed(cwd, &["diff", "--binary", "HEAD"], "git diff --binary HEAD")?
+        }
     };
     let mut added_diff_lines = parse_added_diff_lines(&diff_raw);
     for (xy, p) in &entries {
@@ -1682,7 +2142,10 @@ fn enforce_scope_gate_and_commit(
             String::from_utf8_lossy(&add.stderr).trim()
         ));
     }
-    let msg = format!("chore(pipeline): scope-gated commit {} attempt {}", state.fork_id, state.attempt);
+    let msg = format!(
+        "chore(pipeline): scope-gated commit {} attempt {}",
+        state.fork_id, state.attempt
+    );
     let commit = ProcCommand::new("git")
         .args(["-C", &cwd_s, "commit", "-m", &msg])
         .output()
@@ -1696,15 +2159,441 @@ fn enforce_scope_gate_and_commit(
     Ok(git_output(cwd, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()))
 }
 
+// ---------- Scope/FastGate·EvidenceBundle 실행 (HARNESS-D2a) ----------
+
+/// 타임아웃을 적용한 로컬 명령 실행 — stdout/stderr를 모두 수집하고 시간 초과 시
+/// 자식을 kill한다. plan_cmd/bundle_cmd는 사용자 저장소가 명시적으로 등록한 명령이다.
+fn run_local_command(
+    argv: &[String],
+    cwd: &Path,
+    timeout_secs: Option<u64>,
+) -> Result<(bool, String, String), String> {
+    let Some(program) = argv.first() else {
+        return Err("fast gate command가 비어 있습니다".to_string());
+    };
+    let mut child = ProcCommand::new(program)
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("fast gate command 실행 불가 {program}: {e}"))?;
+    let deadline = timeout_secs
+        .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs.max(1)));
+    loop {
+        if let Some(_status) = child
+            .try_wait()
+            .map_err(|e| format!("fast gate command 대기 실패: {e}"))?
+        {
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("fast gate command 출력 수집 실패: {e}"))?;
+            return Ok((
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            let _ = child.kill();
+            let output = child.wait_with_output().ok();
+            let stderr = output
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                .unwrap_or_default();
+            return Err(format!(
+                "fast gate command timeout({}초): {stderr}",
+                timeout_secs.unwrap_or(0)
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn load_fast_gate_config(repo_dir: &Path) -> Result<Option<FastGateConfig>, String> {
+    let path = repo_dir.join(".herdr/fast-gate.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("[Guard] fast_gate_config 읽기 실패 {}: {e}", path.display()))?;
+    let cfg: FastGateConfig = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "[Guard] fast_gate_config JSON 파싱 실패 {}: {e}",
+            path.display()
+        )
+    })?;
+    if cfg.schema_version != 1 || cfg.bundle_cmd.is_empty() {
+        return Err(
+            "[Guard] fast_gate_config schema_version!=1 또는 bundle_cmd 비어 있음".to_string(),
+        );
+    }
+    Ok(Some(cfg))
+}
+
+fn substitute_fast_gate_argv(argv: &[String], fork_id: &str, out_path: &Path) -> Vec<String> {
+    let out = out_path.display().to_string();
+    let mut has_out = false;
+    let mapped: Vec<String> = argv
+        .iter()
+        .map(|token| {
+            if token.contains("{out}") {
+                has_out = true;
+            }
+            token.replace("{out}", &out).replace("{fork_id}", fork_id)
+        })
+        .collect();
+    if has_out {
+        mapped
+    } else {
+        let mut with_out = mapped;
+        with_out.push("--out".to_string());
+        with_out.push(out);
+        with_out
+    }
+}
+
+fn command_summary(stdout: &str, stderr: &str) -> String {
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    text.trim().chars().take(500).collect()
+}
+
+/// 저장소 fast gate/evidence bundle을 감지해 실행한다. 아무 설정도 없으면 통과로
+/// 위장하지 않고 `SkippedNotConfigured`를 정직하게 반환한다.
+fn execute_fast_gate(
+    cfg: &ExecConfig,
+    state: &PipelineState,
+    head_sha: Option<&str>,
+) -> (
+    FastGateStatus,
+    Option<EvidenceBundleRef>,
+    Option<String>,
+    Option<VerificationFailureClass>,
+    Option<String>,
+) {
+    let repo = &cfg.repo_dir;
+    let rel_bundle = format!(".herdr/verify/evidence-bundle-{}.json", state.fork_id);
+    let out_path = repo.join(&rel_bundle);
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let configured = match load_fast_gate_config(repo) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let sig = canonical_signature_for(
+                VerificationFailureClass::TestFail,
+                "fast_gate_config",
+                &err,
+            );
+            return (
+                FastGateStatus::Failed,
+                None,
+                Some(err),
+                Some(VerificationFailureClass::TestFail),
+                Some(sig),
+            );
+        }
+    };
+
+    let mut bundle_cmd: Option<Vec<String>> = None;
+    let mut fast_only_cmd: Option<Vec<String>> = None;
+    let timeout_secs;
+    if let Some(fast_cfg) = configured {
+        timeout_secs = fast_cfg.timeout_secs;
+        if let Some(plan_cmd) = fast_cfg.plan_cmd.as_ref().filter(|cmd| !cmd.is_empty()) {
+            let argv = substitute_fast_gate_argv(plan_cmd, &state.fork_id, &out_path);
+            match run_local_command(&argv, repo, timeout_secs) {
+                Ok((true, _, _)) => {}
+                Ok((false, stdout, stderr)) => {
+                    let summary = command_summary(&stdout, &stderr);
+                    let sig = canonical_signature_for(
+                        VerificationFailureClass::TestFail,
+                        "fast_gate_plan",
+                        &summary,
+                    );
+                    return (
+                        FastGateStatus::Failed,
+                        None,
+                        Some(summary),
+                        Some(VerificationFailureClass::TestFail),
+                        Some(sig),
+                    );
+                }
+                Err(err) => {
+                    let sig = canonical_signature_for(
+                        VerificationFailureClass::EnvFlake,
+                        "fast_gate_plan",
+                        &err,
+                    );
+                    return (
+                        FastGateStatus::Failed,
+                        None,
+                        Some(err),
+                        Some(VerificationFailureClass::EnvFlake),
+                        Some(sig),
+                    );
+                }
+            }
+        }
+        bundle_cmd = Some(substitute_fast_gate_argv(
+            &fast_cfg.bundle_cmd,
+            &state.fork_id,
+            &out_path,
+        ));
+    } else {
+        timeout_secs = None;
+        let evidence_script = repo.join("scripts/ci-evidence-bundle.mjs");
+        let fast_script = repo.join("scripts/ci-fast-gate.mjs");
+        if evidence_script.exists() {
+            bundle_cmd = Some(vec![
+                "node".to_string(),
+                "scripts/ci-evidence-bundle.mjs".to_string(),
+                "--out".to_string(),
+                rel_bundle.clone(),
+                "--json".to_string(),
+            ]);
+        } else if fast_script.exists() {
+            fast_only_cmd = Some(vec![
+                "node".to_string(),
+                "scripts/ci-fast-gate.mjs".to_string(),
+                "--json".to_string(),
+            ]);
+        }
+    }
+
+    if let Some(argv) = bundle_cmd {
+        let run = run_local_command(&argv, repo, timeout_secs);
+        return match run {
+            Ok((true, _, _)) => match evidence_bundle_ref_from_file(repo, &rel_bundle) {
+                Ok(bundle) => {
+                    if let Some(expected_head) = head_sha.filter(|h| !h.trim().is_empty()) {
+                        if !crate::commands::pipeline::verdict_head_matches_public(
+                            expected_head,
+                            &bundle.head_sha,
+                        ) {
+                            let summary = format!(
+                                "evidence bundle head_sha {}가 현재 HEAD {expected_head}와 불일치",
+                                bundle.head_sha
+                            );
+                            let sig = canonical_signature_for(
+                                VerificationFailureClass::StaleVerdict,
+                                "evidence_bundle_head",
+                                &summary,
+                            );
+                            return (
+                                FastGateStatus::Failed,
+                                Some(bundle),
+                                Some(summary),
+                                Some(VerificationFailureClass::StaleVerdict),
+                                Some(sig),
+                            );
+                        }
+                    }
+                    (FastGateStatus::Passed, Some(bundle), None, None, None)
+                }
+                Err(err) => {
+                    let sig = canonical_signature_for(
+                        VerificationFailureClass::TestFail,
+                        "evidence_bundle",
+                        &err,
+                    );
+                    (
+                        FastGateStatus::Failed,
+                        None,
+                        Some(err),
+                        Some(VerificationFailureClass::TestFail),
+                        Some(sig),
+                    )
+                }
+            },
+            Ok((false, stdout, stderr)) => {
+                let summary = command_summary(&stdout, &stderr);
+                let sig = canonical_signature_for(
+                    VerificationFailureClass::TestFail,
+                    "evidence_bundle_cmd",
+                    &summary,
+                );
+                (
+                    FastGateStatus::Failed,
+                    None,
+                    Some(summary),
+                    Some(VerificationFailureClass::TestFail),
+                    Some(sig),
+                )
+            }
+            Err(err) => {
+                let sig = canonical_signature_for(
+                    VerificationFailureClass::EnvFlake,
+                    "evidence_bundle_cmd",
+                    &err,
+                );
+                (
+                    FastGateStatus::Failed,
+                    None,
+                    Some(err),
+                    Some(VerificationFailureClass::EnvFlake),
+                    Some(sig),
+                )
+            }
+        };
+    }
+
+    if let Some(argv) = fast_only_cmd {
+        let run = run_local_command(&argv, repo, timeout_secs);
+        return match run {
+            Ok((true, stdout, _)) => (
+                FastGateStatus::Passed,
+                None,
+                Some(command_summary(&stdout, "")),
+                None,
+                None,
+            ),
+            Ok((false, stdout, stderr)) => {
+                let summary = command_summary(&stdout, &stderr);
+                let sig = canonical_signature_for(
+                    VerificationFailureClass::TestFail,
+                    "fast_gate",
+                    &summary,
+                );
+                (
+                    FastGateStatus::Failed,
+                    None,
+                    Some(summary),
+                    Some(VerificationFailureClass::TestFail),
+                    Some(sig),
+                )
+            }
+            Err(err) => {
+                let sig =
+                    canonical_signature_for(VerificationFailureClass::EnvFlake, "fast_gate", &err);
+                (
+                    FastGateStatus::Failed,
+                    None,
+                    Some(err),
+                    Some(VerificationFailureClass::EnvFlake),
+                    Some(sig),
+                )
+            }
+        };
+    }
+
+    (FastGateStatus::SkippedNotConfigured, None, None, None, None)
+}
+
+/// EvidenceBundle 생성 스크립트 계약에는 7자 이상 prefix 일치 규칙을 적용한다.
+/// verdict.rs 내부 head_matches와 같은 약칭 허용 의미를 외부 스크립트 비교에 사용한다.
+pub fn verdict_head_matches_public(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let (shorter, longer) = if expected.len() <= actual.len() {
+        (expected, actual)
+    } else {
+        (actual, expected)
+    };
+    shorter.len() >= 7 && longer.starts_with(shorter)
+}
+
+// ---------- HypothesisRedesign(AdvisorG2) ----------
+
+fn redesign_prompt(
+    state: &PipelineState,
+    failure_signature: &str,
+    failure_class: VerificationFailureClass,
+    evidence_bundle_path: Option<&str>,
+    summary: Option<&str>,
+    context: &str,
+) -> String {
+    format!(
+        "AdvisorG2 가설 재설계 — fork {fk}의 동일 원인 검증 실패가 2회 연속 발생했다. \
+         기존 접근을 반복하지 말고 root-cause 가설을 바꿔라. failure_class={class}, \
+         failure_signature={sig}, evidence_bundle={bundle}, failure_summary={summary}. \
+         읽기 전용 컨텍스트:\n{context}\n\n반드시 하나의 JSON 객체만 출력하라: \
+         {{\"schema_version\":1,\"root_cause_hypothesis\":\"...\",\"rejected_approach\":\"...\",\
+         \"new_approach\":\"...\",\"proposed_files\":[\"...\"],\"requires_scope_expansion\":false}}. \
+         proposed_files는 최대 5개, 현재 scope {scope:?} 안이어야 한다.",
+        fk = state.fork_id,
+        class = failure_class.as_str(),
+        sig = failure_signature,
+        bundle = evidence_bundle_path.unwrap_or("(none)"),
+        summary = summary.unwrap_or("(none)"),
+        context = context,
+        scope = state.scope_glob,
+    )
+}
+
+fn extract_json_object(text: &str) -> Option<Value> {
+    let bytes = text.as_bytes();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, b) in bytes.iter().enumerate() {
+        let ch = *b as char;
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = start {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text[st..=i]) {
+                            return Some(v);
+                        }
+                    }
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn read_redesign_max_changed_files(repo_dir: &Path) -> usize {
+    dgate_core::limits::load_for_cwd(repo_dir, None)
+        .limits
+        .max_changed_files
+        .clamp(1, pipeline::DEFAULT_MAX_CHANGED_FILES)
+}
+
 /// 실제 실행기 — hc+`dg wrap` 워커 스폰·대기·결과 수집. 모든 외부 명령은
 /// `plan_commands`와 동일한 argv로 실행된다(dry-run 출력 = 실제 실행 명령).
 pub struct RealPipelineExecutor {
     pub cfg: ExecConfig,
+    coder_base_heads: BTreeMap<String, Option<String>>,
 }
 
 impl RealPipelineExecutor {
     pub fn new(cfg: ExecConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            coder_base_heads: BTreeMap::new(),
+        }
+    }
+
+    fn resolve_pre_coder_head(&self, state: &PipelineState) -> Option<String> {
+        verdict::resolve_git_head(&worker_cwd(&self.cfg, state))
     }
 
     /// 경량 읽기전용 explore 세션 실행 → 출력 캡처 → `.herdr/context/<fork_id>-map.md` 저장 → ExploreExited.
@@ -1737,7 +2626,9 @@ impl RealPipelineExecutor {
         let info = match hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv) {
             Ok(i) => i,
             Err(e) => {
-                eprint_line(&format!("[pipeline run] explore 스폰/대기 실패(fail-open): {e}"));
+                eprint_line(&format!(
+                    "[pipeline run] explore 스폰/대기 실패(fail-open): {e}"
+                ));
                 hc_rm(&self.cfg.hc_bin, &sess);
                 return Ok(Some(PipelineEvent::ExploreExited {
                     exit_code: 1,
@@ -1768,7 +2659,9 @@ impl RealPipelineExecutor {
             match std::fs::write(&full_path, content) {
                 Ok(()) => Some(context_map_path.to_string()),
                 Err(e) => {
-                    eprint_line(&format!("[pipeline run] context map 저장 실패(fail-open): {e}"));
+                    eprint_line(&format!(
+                        "[pipeline run] context map 저장 실패(fail-open): {e}"
+                    ));
                     None
                 }
             }
@@ -1787,7 +2680,7 @@ impl RealPipelineExecutor {
     /// 코더 기동 전 HEAD(pre_head)를 기록해 종료 후 스코프 게이트의 커밋 비교 기준으로 쓴다.
     /// 게이트 차단 시 커밋 0회 + exit 1로 재작업/에스컬레이션 경로로 fail-closed한다.
     fn run_coder(
-        &self,
+        &mut self,
         state: &PipelineState,
         attempt: u32,
         feedback: Option<&str>,
@@ -1808,43 +2701,176 @@ impl RealPipelineExecutor {
             None,
             &inner,
         );
-        // HARNESS-D1 — 코더가 만든 커밋만 base..HEAD로 잡기 위한 기동 전 HEAD 스냅숏
+        // HARNESS-D2a — 코더 프로세스 실행과 ScopeGate/FastGate 판정을 분리한다.
+        // 여기서는 기동 전 HEAD만 기록하고, 게이트는 RunScopeAndFastGate 액션에서 실행한다.
         let pre_head = verdict::resolve_git_head(&cwd);
+        self.coder_base_heads
+            .insert(format!("{}:{}", state.fork_id, attempt), pre_head);
         let info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
         let mut event = coder_event_from_session(&self.cfg.hc_bin, &sess, &info);
-        if let PipelineEvent::CoderExited {
-            exit_code,
-            stalled,
-            head_sha,
-        } = &mut event
-        {
-            if *exit_code == 0 && !*stalled {
-                // 맹목적 `git add -A` 안전망 대신 ScopeGate 프리커밋 — 통과 시에만
-                // 명시적 경로 스테이징+커밋, 차단 시 exit 1(fail-closed)
-                match enforce_scope_gate_and_commit(
-                    &cwd,
-                    &self.cfg.repo_dir,
-                    state,
-                    pre_head.as_deref(),
-                ) {
-                    Ok(Some(new_head)) => *head_sha = Some(new_head),
-                    Ok(None) => {
-                        if head_sha.is_none() {
-                            *head_sha = verdict::resolve_git_head(&cwd);
-                        }
-                    }
-                    Err(guard_message) => {
-                        eprint_line(&format!("[pipeline run] {guard_message}"));
-                        *exit_code = 1;
-                        *head_sha = verdict::resolve_git_head(&cwd);
-                    }
-                }
-            } else if head_sha.is_none() {
+        if let PipelineEvent::CoderExited { head_sha, .. } = &mut event {
+            if head_sha.is_none() {
                 *head_sha = verdict::resolve_git_head(&cwd);
             }
         }
         hc_rm(&self.cfg.hc_bin, &sess);
         Ok(Some(event))
+    }
+
+    /// ScopeGate + 저장소 fast gate/evidence bundle 실행 — verifier 스폰 전 로컬 hard gate.
+    /// ScopeGate 차단은 ScopeViolation으로 분류하고, fast gate 미설정은 절대 통과로
+    /// 위장하지 않고 SkippedNotConfigured를 이벤트에 담는다.
+    fn run_scope_and_fast_gate(
+        &mut self,
+        state: &PipelineState,
+        attempt: u32,
+    ) -> Result<Option<PipelineEvent>, String> {
+        let cwd = worker_cwd(&self.cfg, state);
+        let key = format!("{}:{}", state.fork_id, attempt);
+        let pre_head = self
+            .coder_base_heads
+            .get(&key)
+            .cloned()
+            .flatten()
+            .or_else(|| state.coder_base_head.clone());
+        let mut head_sha = state.head_sha.clone();
+        match enforce_scope_gate_and_commit(&cwd, &self.cfg.repo_dir, state, pre_head.as_deref()) {
+            Ok(Some(new_head)) => head_sha = Some(new_head),
+            Ok(None) => {
+                if head_sha.is_none() {
+                    head_sha = verdict::resolve_git_head(&cwd);
+                }
+            }
+            Err(guard_message) => {
+                let signature = canonical_signature_for(
+                    VerificationFailureClass::ScopeViolation,
+                    "scope_gate",
+                    &guard_message,
+                );
+                return Ok(Some(PipelineEvent::ScopeAndFastGateCompleted {
+                    passed: false,
+                    head_sha: verdict::resolve_git_head(&cwd).or(head_sha),
+                    fast_gate_status: FastGateStatus::Failed,
+                    evidence_bundle: None,
+                    failure_class: Some(VerificationFailureClass::ScopeViolation),
+                    failure_signature: Some(signature),
+                    summary: Some(guard_message),
+                }));
+            }
+        }
+
+        let (status, evidence_bundle, summary, failure_class, failure_signature) =
+            execute_fast_gate(&self.cfg, state, head_sha.as_deref());
+        let passed = !matches!(status, FastGateStatus::Failed);
+        Ok(Some(PipelineEvent::ScopeAndFastGateCompleted {
+            passed,
+            head_sha,
+            fast_gate_status: status,
+            evidence_bundle,
+            failure_class,
+            failure_signature,
+            summary,
+        }))
+    }
+
+    /// AdvisorG2 가설 재설계 실행 — 출력 JSON을 artifact로 정규화 저장하고 상태머신이
+    /// ScopeCheck 재진입을 하도록 HypothesisRedesignCompleted를 반환한다.
+    fn run_hypothesis_redesign(
+        &self,
+        state: &PipelineState,
+        failure_signature: &str,
+        failure_class: VerificationFailureClass,
+        evidence_bundle_path: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<Option<PipelineEvent>, String> {
+        let sess = session_name(
+            "redesign",
+            &state.fork_id,
+            Some(state.redesign_count.into()),
+        );
+        let cwd = worker_cwd(&self.cfg, state);
+        let diff_stat = git_output(&cwd, &["diff", "--stat"]).unwrap_or_default();
+        let query = summary.unwrap_or(failure_class.as_str());
+        let mistology = ProcCommand::new("mistology")
+            .args(["search", query])
+            .current_dir(&self.cfg.repo_dir)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        let context = format!(
+            "git diff --stat:
+{}
+
+mistology search(best-effort):
+{}",
+            diff_stat.trim(),
+            mistology.trim()
+        );
+        let prompt = redesign_prompt(
+            state,
+            failure_signature,
+            failure_class,
+            evidence_bundle_path,
+            summary,
+            &context,
+        );
+        let inner = advisor_inner_argv_with_prompt(&self.cfg, prompt);
+        if argv_uses_codex(&inner) {
+            codex_route_guard(std::env::var_os("CODEX_HOME").as_deref().map(Path::new))?;
+        }
+        let argv = wrap_spawn_argv(
+            &self.cfg,
+            &sess,
+            "advisor",
+            "file_read",
+            None,
+            Some(state.fork_id.as_str()),
+            None,
+            &inner,
+        );
+        let _info = hc_run_to_exit(&self.cfg.hc_bin, &sess, &cwd, &argv)?;
+        let screen = hc_read(&self.cfg.hc_bin, &sess, ADVISOR_READ_LINES);
+        hc_rm(&self.cfg.hc_bin, &sess);
+        let max_changed_files = Some(read_redesign_max_changed_files(&self.cfg.repo_dir));
+        let artifact_path = format!(
+            ".herdr/verify/redesign-{}-r{}.json",
+            state.fork_id,
+            state.redesign_count.saturating_add(1)
+        );
+        let parsed = extract_json_object(&screen)
+            .and_then(|value| serde_json::from_value::<HypothesisRedesignArtifact>(value).ok());
+        match parsed {
+            Some(artifact) => {
+                let full_path = self.cfg.repo_dir.join(&artifact_path);
+                if let Some(parent) = full_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let raw = serde_json::to_string_pretty(&artifact)
+                    .map_err(|e| format!("redesign artifact 직렬화 실패: {e}"))?;
+                std::fs::write(&full_path, raw).map_err(|e| {
+                    format!("redesign artifact 저장 실패 {}: {e}", full_path.display())
+                })?;
+                Ok(Some(PipelineEvent::HypothesisRedesignCompleted {
+                    passed: true,
+                    artifact_path: Some(artifact_path),
+                    artifact: Some(artifact),
+                    max_changed_files,
+                    reason: None,
+                }))
+            }
+            None => Ok(Some(PipelineEvent::HypothesisRedesignCompleted {
+                passed: false,
+                artifact_path: None,
+                artifact: None,
+                max_changed_files,
+                reason: Some(
+                    "AdvisorG2 출력에서 HypothesisRedesignArtifact JSON을 파싱하지 못했습니다"
+                        .to_string(),
+                ),
+            })),
+        }
     }
 
     /// verifier 세션 실행 → VerdictReceived. verdict 판정은 `validate_verdict_file`의
@@ -1883,7 +2909,10 @@ impl RealPipelineExecutor {
         );
         // PASS 판정도 decision.db에 자동 역귀속(closed_by='verifier', neon_verdict='pass')해
         // 교차검증 실적이 누락되지 않게 보장한다(rework는 BackpropAndRespawnCoder에서 처리).
-        if matches!(v.effective_decision, dgate_core::verdict::VerdictDecision::Pass) {
+        if matches!(
+            v.effective_decision,
+            dgate_core::verdict::VerdictDecision::Pass
+        ) {
             let mut bp_args = vec![
                 "backprop".to_string(),
                 "--fork".to_string(),
@@ -1900,9 +2929,19 @@ impl RealPipelineExecutor {
                 .current_dir(&self.cfg.repo_dir)
                 .output();
         }
+        let (decision, coupled_errors) = enforce_verdict_bundle_coupling(&v, state);
+        for err in coupled_errors.iter().filter(|e| !v.errors.contains(e)) {
+            eprint_line(&format!(
+                "[pipeline run] verdict evidence bundle coupling: {err}"
+            ));
+        }
+        let (failure_class, failure_signature, failure_target) = verdict_failure_parts(&v);
         Ok(Some(PipelineEvent::VerdictReceived {
-            decision: v.effective_decision,
+            decision,
             verdict_path: vp.display().to_string(),
+            failure_class,
+            failure_signature,
+            failure_target,
         }))
     }
 
@@ -2068,6 +3107,10 @@ impl RealPipelineExecutor {
 }
 
 impl PipelineExecutor for RealPipelineExecutor {
+    fn pre_coder_head(&self, state: &PipelineState) -> Option<String> {
+        self.resolve_pre_coder_head(state)
+    }
+
     fn execute(
         &mut self,
         action: &PipelineAction,
@@ -2109,6 +3152,22 @@ impl PipelineExecutor for RealPipelineExecutor {
                 }
                 self.run_coder(state, *attempt, Some("verdict rework"), Some(verdict_path))
             }
+            PipelineAction::RunScopeAndFastGate { attempt, .. } => {
+                self.run_scope_and_fast_gate(state, *attempt)
+            }
+            PipelineAction::SpawnHypothesisRedesign {
+                failure_signature,
+                failure_class,
+                evidence_bundle_path,
+                summary,
+                ..
+            } => self.run_hypothesis_redesign(
+                state,
+                failure_signature,
+                *failure_class,
+                evidence_bundle_path.as_deref(),
+                summary.as_deref(),
+            ),
             PipelineAction::SpawnVerifier { .. } => self.run_verifier(state),
             PipelineAction::SpawnAdvisorG3 { .. } => self.run_advisor_g3(state),
             PipelineAction::EmitReadyPr { .. } | PipelineAction::None => Ok(None),
@@ -2145,7 +3204,11 @@ pub fn run_pipeline(
     loop {
         if state.phase.is_terminal() {
             return Ok(RunOutcome {
-                exit_code: if state.phase == PipelinePhase::ReadyPr { 0 } else { 3 },
+                exit_code: if state.phase == PipelinePhase::ReadyPr {
+                    0
+                } else {
+                    3
+                },
                 steps,
                 final_phase: state.phase,
                 ready_pr_signal: signal,
@@ -2169,15 +3232,32 @@ pub fn run_pipeline(
             });
         }
         let action = action_for_phase(&state)?;
-        let event = executor
-            .execute(&action, &state)?
-            .ok_or_else(|| format!("executor가 액션 {}의 이벤트를 반환하지 않음", action.label()))?;
+        if matches!(
+            action,
+            PipelineAction::SpawnCoder { .. } | PipelineAction::BackpropAndRespawnCoder { .. }
+        ) {
+            if let Some(head) = executor.pre_coder_head(&state) {
+                if state.coder_base_head.as_deref() != Some(head.as_str()) {
+                    state.coder_base_head = Some(head);
+                    pipeline::save_state(state_dir, &state)?;
+                }
+            }
+        }
+        let event = executor.execute(&action, &state)?.ok_or_else(|| {
+            format!(
+                "executor가 액션 {}의 이벤트를 반환하지 않음",
+                action.label()
+            )
+        })?;
         let (next, out_action) = pipeline::advance_pipeline(state, event);
         pipeline::save_state(state_dir, &next)?;
         steps += 1;
         state = next;
         match &out_action {
-            PipelineAction::EmitReadyPr { pr_number, head_sha } => {
+            PipelineAction::EmitReadyPr {
+                pr_number,
+                head_sha,
+            } => {
                 signal = Some(format!(
                     "READY_PR={} HEAD={} G3=PASS",
                     pr_number,
@@ -2198,8 +3278,7 @@ pub fn run_pipeline(
 fn cmd_run(args: &ParsedArgs, json: bool) -> CmdResult {
     let fork_id = require_flag(args, "fork")?;
     let dir = state_dir(args);
-    let state =
-        pipeline::load_state(&dir, &fork_id).map_err(|e| DgError::Usage(UsageError(e)))?;
+    let state = pipeline::load_state(&dir, &fork_id).map_err(|e| DgError::Usage(UsageError(e)))?;
     let max_steps = parse_int_flag(args, "max-steps", RUN_DEFAULT_MAX_STEPS)?;
     if max_steps < 1 {
         return Err(DgError::Usage(UsageError(
@@ -2375,6 +3454,21 @@ mod run_tests {
         PipelineEvent::VerdictReceived {
             decision: d,
             verdict_path: ".herdr/verify/fk_r-verdict.json".to_string(),
+            failure_class: None,
+            failure_signature: None,
+            failure_target: Some(format!("verdict {} failure", d.as_str())),
+        }
+    }
+
+    fn scope_ok() -> PipelineEvent {
+        PipelineEvent::ScopeAndFastGateCompleted {
+            passed: true,
+            head_sha: Some("abc1234".to_string()),
+            fast_gate_status: FastGateStatus::SkippedNotConfigured,
+            evidence_bundle: None,
+            failure_class: None,
+            failure_signature: None,
+            summary: None,
         }
     }
 
@@ -2385,6 +3479,7 @@ mod run_tests {
         let state = init_state("fk_r", 2);
         let mut mock = MockExecutor::new(vec![
             coder_ok(),
+            scope_ok(),
             verdict(VerdictDecision::Pass),
             PipelineEvent::AdvisorG3Result {
                 passed: true,
@@ -2401,7 +3496,13 @@ mod run_tests {
         );
         assert_eq!(
             mock.calls,
-            vec!["spawn_coder", "spawn_verifier", "spawn_advisor_g3", "emit_ready_pr"]
+            vec![
+                "spawn_coder",
+                "run_scope_and_fast_gate",
+                "spawn_verifier",
+                "spawn_advisor_g3",
+                "emit_ready_pr",
+            ]
         );
         // 매 스텝 영속화 — 마지막 상태 파일이 ready_pr
         let saved = pipeline::load_state(&dir, "fk_r").unwrap();
@@ -2417,8 +3518,10 @@ mod run_tests {
         let state = init_state("fk_r", 2);
         let mut mock = MockExecutor::new(vec![
             coder_ok(),
+            scope_ok(),
             verdict(VerdictDecision::Rework),
             coder_ok(),
+            scope_ok(),
             verdict(VerdictDecision::Pass),
             PipelineEvent::AdvisorG3Result {
                 passed: true,
@@ -2443,8 +3546,10 @@ mod run_tests {
         let state = init_state("fk_r", 1); // max_reworks=1
         let mut mock = MockExecutor::new(vec![
             coder_ok(),
+            scope_ok(),
             verdict(VerdictDecision::Rework), // attempt 1 → backprop 재스폰
             coder_ok(),
+            scope_ok(),
             verdict(VerdictDecision::Fail), // 예산 소진 → escalate
         ]);
         let outcome = run_pipeline(state, &dir, &mut mock, 20).unwrap();
@@ -2468,17 +3573,28 @@ mod run_tests {
         // coder_running — hc run(dg wrap + devin … </dev/null) + hc wait/get + git rev-parse
         let state = init_state("fk_r", 2);
         let action = action_for_phase(&state).unwrap();
-        assert!(matches!(action, PipelineAction::SpawnCoder { attempt: 0, .. }));
+        assert!(matches!(
+            action,
+            PipelineAction::SpawnCoder { attempt: 0, .. }
+        ));
         let cmds = plan_commands(&action, &state, &cfg);
-        let joined = cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
+        let joined = cmds
+            .iter()
+            .map(|c| c.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(cmds.iter().any(|c| c[0] == "hc" && c[1] == "run"));
-        assert!(joined.contains("dg wrap") || joined.contains("dg\" wrap") || joined.contains(" wrap "));
+        assert!(
+            joined.contains("dg wrap") || joined.contains("dg\" wrap") || joined.contains(" wrap ")
+        );
         let stdin_redir = if cfg!(windows) { "< NUL" } else { "</dev/null" };
         assert!(joined.contains("devin") && joined.contains(stdin_redir));
         assert!(joined.contains("로컬 git commit까지 완료하라"));
         assert!(!joined.contains("git commit/push는 금지"));
         assert!(cmds.iter().any(|c| c[0] == "hc" && c[1] == "wait"));
-        assert!(cmds.iter().any(|c| c[0] == "git" && c.join(" ").contains("rev-parse")));
+        assert!(cmds
+            .iter()
+            .any(|c| c[0] == "git" && c.join(" ").contains("rev-parse")));
 
         // verifier_running — dg wrap --role verifier + pi --model <verifier_model>
         let mut s2 = state.clone();
@@ -2493,7 +3609,11 @@ mod run_tests {
         });
         let action = action_for_phase(&s2).unwrap();
         let cmds = plan_commands(&action, &s2, &cfg);
-        let joined = cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
+        let joined = cmds
+            .iter()
+            .map(|c| c.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined.contains("--role verifier"));
         assert!(joined.contains("--tool-class file_read"));
         assert!(!joined.contains("--fork fk_r"));
@@ -2511,12 +3631,18 @@ mod run_tests {
         s3.phase = PipelinePhase::AdvisorG3Running;
         let action = action_for_phase(&s3).unwrap();
         let cmds = plan_commands(&action, &s3, &cfg);
-        let joined = cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
+        let joined = cmds
+            .iter()
+            .map(|c| c.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined.contains("--role advisor"));
         assert!(joined.contains("--tool-class file_read"));
         assert!(!joined.contains("--fork fk_r"));
         assert!(joined.contains("--parent-fork fk_r"));
-        assert!(cmds.iter().any(|c| c[0] == "gh" && c.join(" ").contains("pr create")));
+        assert!(cmds
+            .iter()
+            .any(|c| c[0] == "gh" && c.join(" ").contains("pr create")));
 
         // backprop 경유 rework_pending — dg backprop --verdict-file 선행, rework 코더는 닫힌 루트 --fork 미재사용
         let mut s4 = state.clone();
@@ -2532,7 +3658,10 @@ mod run_tests {
             ts_ms: None,
         });
         let action = action_for_phase(&s4).unwrap();
-        assert!(matches!(action, PipelineAction::BackpropAndRespawnCoder { attempt: 1, .. }));
+        assert!(matches!(
+            action,
+            PipelineAction::BackpropAndRespawnCoder { attempt: 1, .. }
+        ));
         let cmds = plan_commands(&action, &s4, &cfg);
         assert_eq!(cmds[0][0], "dg");
         assert_eq!(cmds[0][1], "backprop");
@@ -2549,7 +3678,12 @@ mod run_tests {
             "coder-fk_abc123-a0"
         );
         let long = session_name("verifier", "FK_Upper.Case/Slug", Some(2));
-        assert!(long.len() <= 32 && long.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
+        assert!(
+            long.len() <= 32
+                && long
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        );
 
         let (pass, _) = advisor_marker("log… [advisor:pass] done");
         assert!(pass);
@@ -2601,7 +3735,18 @@ mod run_tests {
         assert!(w.join(" ").contains("< NUL"));
         // 내부 워커 argv는 뒤쪽에 그대로 이어진다(공백 인자는 Rust 인용으로 묶인다).
         let pos = w.iter().position(|a| a == "devin").unwrap();
-        assert_eq!(&w[pos..], ["devin", "--permission-mode", "dangerous", "-p", "브리프 파일 x.md 를 읽고 구현하라", "<", "NUL"]);
+        assert_eq!(
+            &w[pos..],
+            [
+                "devin",
+                "--permission-mode",
+                "dangerous",
+                "-p",
+                "브리프 파일 x.md 를 읽고 구현하라",
+                "<",
+                "NUL"
+            ]
+        );
     }
 
     // cmd /C 메타문자 이스케이프 — 공백·인용 없는 인자만 `^`로 보호하고,
@@ -2662,13 +3807,17 @@ mod run_tests {
         // 프롬프트 에코(두 마커를 동시에 나열한 지시문)는 판정이 아니다
         let echo = "판정은 마커 하나만 출력하라: [advisor:pass] 또는 [advisor:challenge:<이유>]";
         let (none, reason) = advisor_marker(echo);
-        assert!(!none && reason.contains("마커 없음"), "에코만 있으면 미검출: {reason}");
+        assert!(
+            !none && reason.contains("마커 없음"),
+            "에코만 있으면 미검출: {reason}"
+        );
         // 에코 뒤 실제 마커 — pass 승리
         let (pass, _) = advisor_marker(&format!("{echo}\n…검토…\n[advisor:pass]"));
         assert!(pass);
         // 에코+pass 뒤 늦은 challenge — 마지막 유효 마커 우선
-        let (fail, reason) =
-            advisor_marker(&format!("{echo}\n[advisor:pass]\n[advisor:challenge: P0 문제]"));
+        let (fail, reason) = advisor_marker(&format!(
+            "{echo}\n[advisor:pass]\n[advisor:challenge: P0 문제]"
+        ));
         assert!(!fail && reason.contains("P0 문제"));
         // challenge 뒤 늦은 pass도 마지막 우선
         let (pass2, _) = advisor_marker("[advisor:challenge: 이슈]\n[advisor:pass]");
@@ -2701,7 +3850,10 @@ mod run_tests {
             ]
         );
         // 이미 전부 있으면 멱등(중복 주입 없음)
-        assert_eq!(apply_clean_room_flags(WorkerCliKind::Pi, "verifier", out.clone()), out);
+        assert_eq!(
+            apply_clean_room_flags(WorkerCliKind::Pi, "verifier", out.clone()),
+            out
+        );
 
         // 트레일링 위치 인자(= 프롬프트) 경로 — build_worker_command 산출 형태
         let pi_tail = vec![
@@ -2727,12 +3879,11 @@ mod run_tests {
         ];
         let out3 = apply_clean_room_flags(WorkerCliKind::Claude, "advisor", claude);
         let p = out3.iter().position(|a| a == "-p").unwrap();
-        assert!(out3[..p].windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "user"));
-        assert!(
-            out3[..p]
-                .windows(2)
-                .any(|w| w[0] == "--disallowedTools" && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch")
-        );
+        assert!(out3[..p]
+            .windows(2)
+            .any(|w| w[0] == "--setting-sources" && w[1] == "user"));
+        assert!(out3[..p].windows(2).any(|w| w[0] == "--disallowedTools"
+            && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"));
         assert_eq!(out3.last().unwrap(), "PROMPT");
         // verifier는 도구 차단 없음(설정 소스만)
         let claude2 = vec!["claude".to_string(), "-p".into(), "PROMPT".into()];
@@ -2751,8 +3902,12 @@ mod run_tests {
         let out5 = apply_clean_room_flags(WorkerCliKind::Codex, "verifier", codex);
         assert_eq!(out5.last().unwrap(), "PROMPT");
         let before5 = &out5[..out5.len() - 1];
-        assert!(before5.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
-        assert!(before5.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
+        assert!(before5
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(before5
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
         assert!(before5.contains(&"--ignore-user-config".to_string()));
         // 이미 `-s read-only` 쌍이 있으면 중복 없음
         let codex2 = vec![
@@ -2775,27 +3930,46 @@ mod run_tests {
         let codex = vec!["codex".to_string(), "exec".into(), "PROMPT".into()];
         let argv = apply_clean_room_flags(WorkerCliKind::Codex, "verifier", codex);
         assert!(
-            argv.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"),
+            argv.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"),
             "(-c, project_doc_max_bytes=0) 인접 쌍 필요: {argv:?}"
         );
-        assert!(argv.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"), "{argv:?}");
         assert!(
-            !argv.iter().any(|a| a.starts_with("-c ") || a.starts_with("-s ")),
+            argv.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.starts_with("-c ") || a.starts_with("-s ")),
             "스페이스 접착 단일 토큰 금지: {argv:?}"
         );
         // 멱등 — 이미 쌍이 있으면 중복 주입 없음
-        assert_eq!(apply_clean_room_flags(WorkerCliKind::Codex, "verifier", argv.clone()), argv);
+        assert_eq!(
+            apply_clean_room_flags(WorkerCliKind::Codex, "verifier", argv.clone()),
+            argv
+        );
 
         // Claude — 설정 소스·advisor 도구 차단 목록도 각각 (플래그, 값) 쌍
         let claude = vec!["claude".to_string(), "-p".into(), "PROMPT".into()];
         let argv2 = apply_clean_room_flags(WorkerCliKind::Claude, "advisor", claude);
-        assert!(argv2.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "user"), "{argv2:?}");
         assert!(
-            argv2.windows(2)
-                .any(|w| w[0] == "--disallowedTools" && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"),
+            argv2
+                .windows(2)
+                .any(|w| w[0] == "--setting-sources" && w[1] == "user"),
             "{argv2:?}"
         );
-        assert!(!argv2.iter().any(|a| a.starts_with("-c ") || a.starts_with("-s ")), "{argv2:?}");
+        assert!(
+            argv2.windows(2).any(|w| w[0] == "--disallowedTools"
+                && w[1] == "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"),
+            "{argv2:?}"
+        );
+        assert!(
+            !argv2
+                .iter()
+                .any(|a| a.starts_with("-c ") || a.starts_with("-s ")),
+            "{argv2:?}"
+        );
     }
 
     #[test]
@@ -2812,10 +3986,18 @@ mod run_tests {
             "경로 해석"
         );
         // 기본 openai → 통과
-        std::fs::write(home.join("config.toml"), "model = \"gpt-5\"\nmodel_provider = \"openai\"\n").unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "model = \"gpt-5\"\nmodel_provider = \"openai\"\n",
+        )
+        .unwrap();
         assert!(codex_route_guard(Some(&home)).is_ok());
         // 주석은 무시
-        std::fs::write(home.join("config.toml"), "# model_provider = \"custom\"\n# [model_providers.x]\n").unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "# model_provider = \"custom\"\n# [model_providers.x]\n",
+        )
+        .unwrap();
         assert!(codex_route_guard(Some(&home)).is_ok());
         // 커스텀 provider → fail-closed
         for bad in [
@@ -2826,12 +4008,18 @@ mod run_tests {
         ] {
             std::fs::write(home.join("config.toml"), bad).unwrap();
             let err = codex_route_guard(Some(&home)).unwrap_err();
-            assert!(err.contains("[Guard] codex_route_guard"), "설정 {bad:?} → 가드 에러: {err}");
+            assert!(
+                err.contains("[Guard] codex_route_guard"),
+                "설정 {bad:?} → 가드 에러: {err}"
+            );
         }
         // 파일이 있는데 읽을 수 없음(경로 충돌) → fail-closed
         let bad_home = dir.join("bad-home");
         std::fs::create_dir_all(bad_home.join("config.toml")).unwrap();
-        assert!(codex_route_guard(Some(&bad_home)).is_err(), "읽기 실패는 폐쇄");
+        assert!(
+            codex_route_guard(Some(&bad_home)).is_err(),
+            "읽기 실패는 폐쇄"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2844,11 +4032,18 @@ mod run_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let fake_home = dir.join("fake-home");
         std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
-        std::fs::write(fake_home.join(".codex/config.toml"), "model_provider = \"custom\"\n").unwrap();
+        std::fs::write(
+            fake_home.join(".codex/config.toml"),
+            "model_provider = \"custom\"\n",
+        )
+        .unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_profile = std::env::var_os("USERPROFILE");
         std::env::set_var("HOME", &fake_home);
-        assert!(codex_route_guard(None).is_err(), "HOME 폴백으로 커스텀 provider 검출");
+        assert!(
+            codex_route_guard(None).is_err(),
+            "HOME 폴백으로 커스텀 provider 검출"
+        );
         assert_eq!(
             codex_config_path(None).unwrap(),
             fake_home.join(".codex/config.toml"),
@@ -2860,8 +4055,15 @@ mod run_tests {
         // USERPROFILE 폴백 — HOME이 없을 때
         std::env::remove_var("HOME");
         std::env::set_var("USERPROFILE", &fake_home);
-        std::fs::write(fake_home.join(".codex/config.toml"), "chatgpt_base_url = \"https://x\"\n").unwrap();
-        assert!(codex_route_guard(None).is_err(), "USERPROFILE 폴백으로 재라우팅 검출");
+        std::fs::write(
+            fake_home.join(".codex/config.toml"),
+            "chatgpt_base_url = \"https://x\"\n",
+        )
+        .unwrap();
+        assert!(
+            codex_route_guard(None).is_err(),
+            "USERPROFILE 폴백으로 재라우팅 검출"
+        );
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
@@ -2875,12 +4077,20 @@ mod run_tests {
 
     #[test]
     fn wrap_inner_command_reviewer_isolation() {
-        let pi_inner = vec!["pi".to_string(), "-p".to_string(), "review prompt".to_string()];
+        let pi_inner = vec![
+            "pi".to_string(),
+            "-p".to_string(),
+            "review prompt".to_string(),
+        ];
         // advisor — HERDR_READONLY + 부모 중첩/프록시 스크럽 + pi 에이전트 디렉터리
         let u = wrap_inner_command(false, "advisor", &pi_inner);
         assert_eq!(u.len(), 3);
         assert!(u[2].contains("HERDR_READONLY=1"), "{}", u[2]);
-        assert!(u[2].contains("-u CLAUDECODE -u OPENAI_BASE_URL"), "{}", u[2]);
+        assert!(
+            u[2].contains("-u CLAUDECODE -u OPENAI_BASE_URL"),
+            "{}",
+            u[2]
+        );
         assert!(u[2].contains("PI_CODING_AGENT_DIR="), "{}", u[2]);
         assert!(u[2].ends_with("</dev/null"));
         assert!(u[2].starts_with("exec env -u CLAUDECODE"));
@@ -2906,7 +4116,10 @@ mod run_tests {
         assert!(w.iter().any(|a| a.contains("PI_CODING_AGENT_DIR=")));
         assert!(w.join(" ").contains("< NUL"));
         let wv = wrap_inner_command(true, "verifier", &pi_inner);
-        assert!(!wv.iter().any(|a| a.contains("HERDR_READONLY")), "verifier는 절대 readonly 아님");
+        assert!(
+            !wv.iter().any(|a| a.contains("HERDR_READONLY")),
+            "verifier는 절대 readonly 아님"
+        );
         assert!(wv.iter().any(|a| a == "CLAUDECODE=&&"));
         // pi가 아닌 verifier 워커(claude)는 PI 디렉터리 없음
         let claude_inner = vec!["claude".to_string(), "-p".to_string(), "x".to_string()];
@@ -2992,7 +4205,11 @@ mod run_tests {
         // 커밋 내용 — src/a.rs만(.herdr 산출물은 git add 대상이 아니다)
         let show = git_output(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
         let committed: Vec<&str> = show.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(committed, vec!["src/a.rs"], "명시적 경로 스테이징: {committed:?}");
+        assert_eq!(
+            committed,
+            vec!["src/a.rs"],
+            "명시적 경로 스테이징: {committed:?}"
+        );
         // 스테이징 잔여는 .herdr 미트래킹뿐
         let st = git_output(&repo, &["status", "--porcelain"]).unwrap();
         assert!(
@@ -3013,7 +4230,8 @@ mod run_tests {
         std::fs::create_dir_all(repo.join("docs")).unwrap();
         std::fs::write(repo.join("docs/x.md"), "notes\n").unwrap();
         let pre_head = verdict::resolve_git_head(&repo);
-        let err = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
+        let err =
+            enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
         assert!(err.starts_with("[Guard] scope_gate blocked"), "{err}");
         assert!(err.contains("\nFix: "), "2행 가드: {err}");
         // git add/commit 0회 — HEAD 불변·파일 미스테이징
@@ -3041,20 +4259,35 @@ mod run_tests {
         .unwrap();
         git_run(&repo, &["add", "src/leak.rs"]);
         git_run(&repo, &["commit", "-q", "-m", "leak"]);
-        let err = enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
-        assert!(err.contains("pattern=github_pat"), "커밋된 비밀 검출: {err}");
+        let err =
+            enforce_scope_gate_and_commit(&repo, &repo, &state, pre_head.as_deref()).unwrap_err();
+        assert!(
+            err.contains("pattern=github_pat"),
+            "커밋된 비밀 검출: {err}"
+        );
         assert!(!err.contains("ghp_0123456789"), "비밀 바이트 미출력: {err}");
         std::fs::remove_dir_all(&repo).ok();
 
         // (b) 미트래킹 파일 본문의 개인 홈 경로 — diff에 없어도 본문 스캔으로 검출
         let repo2 = git_repo("leak2");
         std::fs::create_dir_all(repo2.join("src")).unwrap();
-        std::fs::write(repo2.join("src/notes.txt"), "see /Users/alice/secret/plan.md\n").unwrap();
+        std::fs::write(
+            repo2.join("src/notes.txt"),
+            "see /Users/alice/secret/plan.md\n",
+        )
+        .unwrap();
         let pre2 = verdict::resolve_git_head(&repo2);
-        let err2 =
-            enforce_scope_gate_and_commit(&repo2, &repo2, &sg_state(Some("src/**")), pre2.as_deref())
-                .unwrap_err();
-        assert!(err2.contains("pattern=personal_home_path"), "미트래킹 누출 검출: {err2}");
+        let err2 = enforce_scope_gate_and_commit(
+            &repo2,
+            &repo2,
+            &sg_state(Some("src/**")),
+            pre2.as_deref(),
+        )
+        .unwrap_err();
+        assert!(
+            err2.contains("pattern=personal_home_path"),
+            "미트래킹 누출 검출: {err2}"
+        );
         assert!(!err2.contains("/Users/alice"), "개인 경로 미출력: {err2}");
         std::fs::remove_dir_all(&repo2).ok();
 
@@ -3065,9 +4298,13 @@ mod run_tests {
             std::fs::write(repo3.join(format!("src/m{i}.rs")), "fn m() {}\n").unwrap();
         }
         let pre3 = verdict::resolve_git_head(&repo3);
-        let err3 =
-            enforce_scope_gate_and_commit(&repo3, &repo3, &sg_state(Some("src/**")), pre3.as_deref())
-                .unwrap_err();
+        let err3 = enforce_scope_gate_and_commit(
+            &repo3,
+            &repo3,
+            &sg_state(Some("src/**")),
+            pre3.as_deref(),
+        )
+        .unwrap_err();
         assert!(err3.contains("too_many_changed_files"), "상한 차단: {err3}");
         std::fs::remove_dir_all(&repo3).ok();
     }
@@ -3080,7 +4317,10 @@ mod run_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let err = enforce_scope_gate_and_commit(&dir, &dir, &sg_state(None), None).unwrap_err();
-        assert!(err.starts_with("[Guard] scope_gate git inspection failed"), "{err}");
+        assert!(
+            err.starts_with("[Guard] scope_gate git inspection failed"),
+            "{err}"
+        );
         assert!(err.contains("git rev-parse HEAD"), "{err}");
         assert!(err.contains("\nFix: "), "2행 가드: {err}");
 
@@ -3096,7 +4336,10 @@ mod run_tests {
             Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
         )
         .unwrap_err();
-        assert!(err2.starts_with("[Guard] scope_gate git inspection failed"), "{err2}");
+        assert!(
+            err2.starts_with("[Guard] scope_gate git inspection failed"),
+            "{err2}"
+        );
         assert!(err2.contains("git diff --name-only"), "{err2}");
         assert!(err2.contains("\nFix: "), "2행 가드: {err2}");
         // 실패 시 git add/commit 0회 — HEAD·스테이징 불변
@@ -3158,25 +4401,39 @@ mod run_tests {
         // verifier — claude argv + 클린룸(--setting-sources user), 프롬프트는 -p 뒤 마지막
         let vp = PathBuf::from(".herdr/verify/fk_cli-verdict.json");
         let argv = verifier_inner_argv(&cfg, &state, &vp);
-        let bin = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]).to_string();
+        let bin = argv[0]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&argv[0])
+            .to_string();
         assert_eq!(bin, "claude", "로스터 verifier cli 존중: {argv:?}");
         assert!(argv.iter().any(|a| a == "--setting-sources"), "{argv:?}");
         let sp = argv.iter().position(|a| a == "--setting-sources").unwrap();
         assert_eq!(argv[sp + 1], "user");
         let p = argv.iter().position(|a| a == "-p").unwrap();
         assert_eq!(argv.len(), p + 2, "프롬프트가 -p 뒤 마지막 원소: {argv:?}");
-        assert!(argv[p + 1].contains("검증하라"), "검증 프롬프트: {}", argv[p + 1]);
+        assert!(
+            argv[p + 1].contains("검증하라"),
+            "검증 프롬프트: {}",
+            argv[p + 1]
+        );
         // advisor — codex argv + 클린룸(read-only·문서 0바이트·사용자 설정 무시)
         let aargv = advisor_inner_argv(&cfg, &state);
         assert!(argv_uses_codex(&aargv), "codex 감지: {aargv:?}");
-        assert!(aargv.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
-        assert!(aargv.windows(2).any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
+        assert!(aargv
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(aargv
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"));
         assert!(aargv.iter().any(|a| a == "--ignore-user-config"));
         // 프롬프트는 마지막 위치 인자(클린룸 플래그는 그 앞) — G3 자문 프롬프트 검증
         let last = aargv.last().unwrap();
         assert!(last.contains("G3 자문"), "프롬프트가 마지막: {last}");
         let before_last = &aargv[..aargv.len() - 1];
-        assert!(before_last.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"));
+        assert!(before_last
+            .windows(2)
+            .any(|w| w[0] == "-s" && w[1] == "read-only"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3192,11 +4449,19 @@ mod run_tests {
         state.fork_id = "fk_seal".to_string();
         // verdict 파일 — verdict_sha256 계산 대상
         std::fs::create_dir_all(repo.join(".herdr/verify")).unwrap();
-        std::fs::write(repo.join(".herdr/verify/fk_seal-verdict.json"), "{\"decision\":\"pass\"}").unwrap();
+        std::fs::write(
+            repo.join(".herdr/verify/fk_seal-verdict.json"),
+            "{\"decision\":\"pass\"}",
+        )
+        .unwrap();
         state.last_verdict_path = Some(".herdr/verify/fk_seal-verdict.json".to_string());
         let executor = RealPipelineExecutor::new(cfg);
         let path = executor.issue_merge_seal(&state, &repo, 42).unwrap();
-        assert!(path.to_string_lossy().contains("advisor-pass-fk"), "{}", path.display());
+        assert!(
+            path.to_string_lossy().contains("advisor-pass-fk"),
+            "{}",
+            path.display()
+        );
         let raw = std::fs::read_to_string(&path).unwrap();
         let seal: dgate_core::hook::MergeSeal = serde_json::from_str(&raw).unwrap();
         assert_eq!(seal.schema_version, 2);
@@ -3217,8 +4482,190 @@ mod run_tests {
             .unwrap()
             .as_millis() as u64;
         let cwd = repo.to_str().unwrap();
-        assert!(dgate_core::hook::verify_merge_seal_for_command(Some(cwd), "gh pr merge 42 --squash", now).is_ok());
-        assert!(dgate_core::hook::verify_merge_seal_for_command(Some(cwd), "gh pr merge 43 --squash", now).is_err());
+        assert!(dgate_core::hook::verify_merge_seal_for_command(
+            Some(cwd),
+            "gh pr merge 42 --squash",
+            now
+        )
+        .is_ok());
+        assert!(dgate_core::hook::verify_merge_seal_for_command(
+            Some(cwd),
+            "gh pr merge 43 --squash",
+            now
+        )
+        .is_err());
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    // ---------- HARNESS-D2a: EvidenceBundle 결합·서명 정규화·프롬프트 계약 ----------
+
+    fn d2a_bundle() -> EvidenceBundleRef {
+        EvidenceBundleRef {
+            path: ".herdr/verify/evidence-bundle-fk_d2a.json".to_string(),
+            sha256: "a".repeat(64),
+            head_sha: "abc1234def".to_string(),
+            diff_fingerprint: "d".repeat(64),
+        }
+    }
+
+    fn pass_validation(bundle: Option<EvidenceBundleRef>) -> VerdictValidationResult {
+        VerdictValidationResult {
+            valid: true,
+            effective_decision: VerdictDecision::Pass,
+            errors: Vec::new(),
+            document: Some(dgate_core::verdict::VerdictDocument {
+                schema_version: 1,
+                fork_id: "fk_d2a".to_string(),
+                target_head: Some("abc1234def".to_string()),
+                decision: "pass".to_string(),
+                reason: "pass".to_string(),
+                action_required: None,
+                findings: Vec::new(),
+                checked_commands: None,
+                artifacts: None,
+                merge_danger: None,
+                producer_model: None,
+                evidence_bundle_ref: bundle,
+                failure_class: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn verdict_bundle_coupling_requires_exact_sha256_match() {
+        let bundle = d2a_bundle();
+        let mut state = init_state("fk_d2a", 2);
+        state.last_evidence_bundle = Some(bundle.clone());
+        let (decision, errors) =
+            enforce_verdict_bundle_coupling(&pass_validation(Some(bundle.clone())), &state);
+        assert_eq!(decision, VerdictDecision::Pass);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut tampered = bundle;
+        tampered.sha256.replace_range(0..1, "b");
+        let (decision, errors) =
+            enforce_verdict_bundle_coupling(&pass_validation(Some(tampered)), &state);
+        assert_eq!(
+            decision,
+            VerdictDecision::Human,
+            "sha256 한 글자 차이도 fail-closed"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("exact match")),
+            "{errors:?}"
+        );
+
+        let (decision, errors) = enforce_verdict_bundle_coupling(&pass_validation(None), &state);
+        assert_eq!(
+            decision,
+            VerdictDecision::Human,
+            "번들 참조 누락 pass는 fail-closed"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("exact match")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn failure_signature_strips_sha_like_tokens_without_collapsing_distinct_causes() {
+        let stripped =
+            strip_sha_like_tokens("cache failed at abc1234deadbeef, then deadbee but keep abc123");
+        assert!(!stripped.contains("abc1234deadbeef"), "{stripped}");
+        assert!(!stripped.contains("deadbee"), "{stripped}");
+        assert!(
+            stripped.contains("abc123"),
+            "6자 hex는 SHA-like 상한 밖이므로 유지: {stripped}"
+        );
+
+        let sig_a = canonical_signature_for(
+            VerificationFailureClass::TestFail,
+            "verifier",
+            "cache failed abc1234deadbeef",
+        );
+        let sig_b = canonical_signature_for(
+            VerificationFailureClass::TestFail,
+            "verifier",
+            "cache failed 9999999aaaaaaa",
+        );
+        assert_eq!(sig_a, sig_b, "SHA-like 토큰만 다르면 같은 원인 서명");
+        let sig_c = canonical_signature_for(
+            VerificationFailureClass::TestFail,
+            "verifier",
+            "different failure abc1234deadbeef",
+        );
+        assert_ne!(sig_a, sig_c, "원인이 다르면 서명도 달라야 함");
+    }
+
+    #[test]
+    fn coder_and_verifier_prompts_carry_redesign_and_evidence_bundle_contracts() {
+        let bundle = d2a_bundle();
+        let mut state = init_state("fk_d2a", 2);
+        state.last_evidence_bundle = Some(bundle.clone());
+        let coder = coder_prompt(
+            &state,
+            2,
+            Some(
+                "hypothesis redesign: root
+rejected: old
+new approach: new
+files: src/a.rs",
+            ),
+            None,
+        );
+        assert!(
+            coder.contains("rejected approach를 반복하지 말고"),
+            "{coder}"
+        );
+        assert!(coder.contains(&bundle.sha256), "{coder}");
+        assert!(
+            coder.contains("무관한 파일로 변경을 확대하지 마라"),
+            "{coder}"
+        );
+
+        let verifier = verifier_prompt(&state, Path::new(".herdr/verify/fk_d2a-verdict.json"));
+        assert!(verifier.contains(&bundle.path), "{verifier}");
+        assert!(verifier.contains(&bundle.sha256), "{verifier}");
+        assert!(verifier.contains("evidence_bundle_ref"), "{verifier}");
+        assert!(verifier.contains("정확히 복사하라"), "{verifier}");
+    }
+
+    #[test]
+    fn fast_gate_without_configuration_is_honestly_skipped_not_fake_passed() {
+        let repo = std::env::temp_dir().join(format!("dg-fastgate-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let cfg = ExecConfig {
+            hc_bin: "hc".to_string(),
+            dg_bin: "dg".to_string(),
+            repo_dir: repo.clone(),
+        };
+        let state = init_state("fk_d2a", 2);
+        let (status, bundle, summary, class, sig) = execute_fast_gate(&cfg, &state, None);
+        assert_eq!(status, FastGateStatus::SkippedNotConfigured);
+        assert_eq!(bundle, None);
+        assert_eq!(summary, None);
+        assert_eq!(class, None);
+        assert_eq!(sig, None);
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn real_executor_exposes_pre_coder_head_for_crash_recovery() {
+        let repo = git_repo("prehead");
+        let cfg = ExecConfig {
+            hc_bin: "hc".to_string(),
+            dg_bin: "dg".to_string(),
+            repo_dir: repo.clone(),
+        };
+        let executor = RealPipelineExecutor::new(cfg);
+        let mut state = init_state("fk_pre", 2);
+        state.worktree_path = Some(repo.display().to_string());
+        let expected = verdict::resolve_git_head(&repo).unwrap();
+        assert_eq!(
+            executor.pre_coder_head(&state).as_deref(),
+            Some(expected.as_str())
+        );
         std::fs::remove_dir_all(&repo).ok();
     }
 }
