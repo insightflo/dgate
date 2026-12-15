@@ -21,11 +21,18 @@ pub fn cmd_report(args: &ParsedArgs, json: bool) -> CmdResult {
         .transpose()?;
     let repo_dir = optional_flag(args, "repo").unwrap_or_else(|| ".".to_string());
     let out_path = optional_flag(args, "out");
+    let evidence_log_path = optional_flag(args, "evidence-log").map(std::path::PathBuf::from);
     let db = open_report_db(db_flag(args).as_deref()).map_err(DgError::Fatal)?;
 
     let rep = generate_rule_candidate_report(
         &db,
-        &ReportOptions { project_id: project_id.clone(), days: Some(days), now_ms: None },
+        &ReportOptions {
+            project_id: project_id.clone(),
+            days: Some(days),
+            now_ms: None,
+            evidence_log_path,
+            min_dormant_sessions: None,
+        },
     );
     let rep_value = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
     let md = format_report_markdown(&rep);

@@ -5,11 +5,13 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const DG: &str = env!("CARGO_BIN_EXE_dg");
+static EVIDENCE_LOG_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_base(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -45,6 +47,15 @@ fn dg_with_env(args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>, cwd: O
     cmd.env_remove("DGATE_DB_PATH");
     cmd.env_remove("DECISION_ORCHESTRATOR_DB_PATH");
     cmd.env_remove("GEMINI_TRICK_DB_PATH");
+    cmd.env_remove("DGATE_EVIDENCE_LOG");
+    if !envs.iter().any(|(k, _)| *k == "DGATE_EVIDENCE_LOG") {
+        let seq = EVIDENCE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let log = std::env::temp_dir().join(format!(
+            "dgate-e2e-evidence-{}-{seq}.jsonl",
+            std::process::id()
+        ));
+        cmd.env("DGATE_EVIDENCE_LOG", log);
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -1719,6 +1730,234 @@ fn test_15_pipeline_post_redesign_caps_and_repeat_same_cause() {
     let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
     assert_eq!(parsed["phase"], "escalated");
     assert!(parsed["escalation_reason"].as_str().unwrap().starts_with("repeat_same_cause_after_redesign"));
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn test_16_hook_guard_blocks_outputfile_dot_flags_and_records_evidence_jsonl() {
+    let base = temp_base("hook-evidence");
+    let log = base.join("evidence-counters.jsonl");
+    let log_s = log.display().to_string();
+    let envs = [
+        ("HERDR_READONLY", "1"),
+        ("DGATE_EVIDENCE_LOG", log_s.as_str()),
+        ("HERDR_FORK_ID", "fk-e2e-evidence"),
+    ];
+    let commands = [
+        "vitest run --outputFile.json=x",
+        "pnpm exec vitest run --outputFile.junit=out.xml",
+    ];
+
+    for (idx, shell) in commands.iter().enumerate() {
+        let input = serde_json::json!({
+            "toolCall": {
+                "id": format!("tool-{idx}"),
+                "name": "run_command",
+                "args": {"CommandLine": shell},
+            },
+            "conversationId": format!("conv-{idx}"),
+            "cwd": base.display().to_string(),
+        })
+        .to_string();
+        let r = dg_with_env(&["hook", "--guard"], &envs, Some(&input), None);
+        assert_eq!(r.status, 0, "hook --guard exit 0 for {shell} (stderr={})", r.stderr);
+        let v: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+        assert_eq!(v["decision"], "deny", "dot-notation outputFile must be blocked: {shell}");
+    }
+
+    let raw = std::fs::read_to_string(&log).unwrap();
+    assert!(!raw.contains("--outputFile"), "원문 명령·인자는 evidence ledger에 기록하지 않는다: {raw}");
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let matched = rows
+        .iter()
+        .filter(|v| v["rule_id"] == "readonly_shell_guard" && v["outcome"] == "matched")
+        .count();
+    let blocked = rows
+        .iter()
+        .filter(|v| v["rule_id"] == "readonly_shell_guard" && v["outcome"] == "blocked")
+        .count();
+    assert!(matched >= 2, "두 차단 명령 각각 matched 기록: {rows:?}");
+    assert!(blocked >= 2, "두 차단 명령 각각 blocked 기록: {rows:?}");
+    assert!(rows.iter().all(|v| v["schema_version"] == 1), "schema_version=1 JSONL: {rows:?}");
+    assert!(rows.iter().all(|v| v["session_id"] == "fk-e2e-evidence"), "session id 기록: {rows:?}");
+    assert!(
+        rows.iter().all(|v| v["project_id"].as_str().unwrap_or("").starts_with("proj_")),
+        "lightweight project id 기록: {rows:?}"
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn test_17_report_evidence_counters_dormant_vs_active_and_db_hash_unchanged() {
+    let base = temp_base("report-evidence");
+    let db = base.join("decision.db");
+    let dbs = db.display().to_string();
+    let envs = [("DGATE_DB_PATH", dbs.as_str())];
+    let boot = dg_json(&["route", "--task-kind", "explore_read", "--db", &dbs], &envs);
+    assert!(boot["fork_id"].as_str().unwrap().starts_with("fk_"), "DB 초기화 route 발행: {boot}");
+    let hash_before = sha256_file(&db);
+
+    let log = base.join("evidence-counters.jsonl");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut lines = Vec::new();
+    for i in 0..5 {
+        lines.push(
+            serde_json::json!({
+                "schema_version": 1,
+                "ts_ms": now_ms - 10,
+                "project_id": "proj_e2e",
+                "session_id": format!("dormant-session-{i}"),
+                "rule_id": "dormant_rule_e2e",
+                "outcome": "matched",
+            })
+            .to_string(),
+        );
+    }
+    for (session, outcome, offset) in [
+        ("active-session", "matched", 9_i64),
+        ("active-session", "blocked", 8_i64),
+    ] {
+        lines.push(
+            serde_json::json!({
+                "schema_version": 1,
+                "ts_ms": now_ms - offset,
+                "project_id": "proj_e2e",
+                "session_id": session,
+                "rule_id": "active_rule_e2e",
+                "outcome": outcome,
+            })
+            .to_string(),
+        );
+    }
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let log_s = log.display().to_string();
+
+    let report = dg_json(
+        &["report", "--db", &dbs, "--days", "14", "--evidence-log", &log_s],
+        &envs,
+    );
+    assert_eq!(report["cmd"], "report");
+    let rows = report["report"]["evidence_counters"].as_array().unwrap();
+    let dormant = rows
+        .iter()
+        .find(|row| row["rule_id"] == "dormant_rule_e2e")
+        .unwrap_or_else(|| panic!("dormant row missing: {rows:?}"));
+    assert_eq!(dormant["matched_sessions"], 5);
+    assert_eq!(dormant["actual_use_total"], 0);
+    assert_eq!(dormant["status"], "dormant_prune_candidate");
+    let active = rows
+        .iter()
+        .find(|row| row["rule_id"] == "active_rule_e2e")
+        .unwrap_or_else(|| panic!("active row missing: {rows:?}"));
+    assert_eq!(active["actual_blocked"], 1);
+    assert_eq!(active["actual_use_total"], 1);
+    assert_eq!(active["status"], "active");
+    assert_eq!(sha256_file(&db), hash_before, "dg report 실행 전후 decision.db SHA-256 불변");
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn test_18_worktree_remove_closeout_guard_blocks_nonterminal_and_allows_terminal_pipeline() {
+    let base = temp_base("worktree-closeout");
+    let repo = init_repo(&base);
+    let repo_s = repo.display().to_string();
+    let ckpt_root = base.join("ckpt");
+    let ckpt_s = ckpt_root.display().to_string();
+    let pipelines = repo.join(".herdr").join("pipelines");
+    std::fs::create_dir_all(&pipelines).unwrap();
+
+    let wt_active = add_worktree(&repo, "coder-closeout-active");
+    let wt_active_s = wt_active.display().to_string();
+    let wt_active_canon = std::fs::canonicalize(&wt_active).unwrap();
+    std::fs::write(
+        pipelines.join("active.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_id": "run-closeout-active",
+            "phase": "coder_running",
+            "worktree_path": wt_active_canon,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args = vec![
+        "worktree".to_string(), "remove".to_string(),
+        "--worktree".to_string(), wt_active_s.clone(),
+        "--repo".to_string(), repo_s.clone(),
+        "--run-id".to_string(), "rm-blocked".to_string(),
+        "--checkpoint-root".to_string(), ckpt_s.clone(),
+        "--force".to_string(), "--json".to_string(),
+    ];
+    let r = dg(&strs(&args), &[]);
+    assert_eq!(r.status, 4, "비종료 파이프라인 소유 worktree는 exit 4 (stderr={})", r.stderr);
+    assert!(r.stderr.contains("[Guard] worktree_remove_blocked"), "closeout guard 사유: {}", r.stderr);
+    assert!(r.stderr.contains("coder_running"), "비종료 phase 표기: {}", r.stderr);
+    assert!(wt_active.exists(), "차단된 worktree 보존");
+    assert!(
+        !ckpt_root.join("rm-blocked").exists(),
+        "pre-checkpoint closeout guard는 checkpoint 잔여물을 만들지 않는다"
+    );
+
+    let wt_cwd = add_worktree(&repo, "coder-closeout-cwd");
+    let wt_cwd_s = wt_cwd.display().to_string();
+    let args = vec![
+        "worktree".to_string(), "remove".to_string(),
+        "--worktree".to_string(), wt_cwd_s,
+        "--repo".to_string(), repo_s.clone(),
+        "--run-id".to_string(), "rm-cwd-blocked".to_string(),
+        "--checkpoint-root".to_string(), ckpt_s.clone(),
+        "--force".to_string(), "--json".to_string(),
+    ];
+    let r = dg_with_env(&strs(&args), &[], None, Some(&wt_cwd));
+    assert_eq!(r.status, 4, "shell cwd가 target worktree 안이면 exit 4 (stderr={})", r.stderr);
+    assert!(r.stderr.contains("[Guard] worktree_remove_blocked"), "cwd closeout guard 사유: {}", r.stderr);
+    assert!(r.stderr.contains("shell cwd"), "cwd 차단 사유 표기: {}", r.stderr);
+    assert!(wt_cwd.exists(), "cwd에서 차단된 worktree 보존");
+    assert!(
+        !ckpt_root.join("rm-cwd-blocked").exists(),
+        "cwd closeout guard는 checkpoint 잔여물을 만들지 않는다"
+    );
+
+    for phase in ["ready_pr", "escalated", "failed"] {
+        let name = format!("coder-closeout-{phase}");
+        let wt = add_worktree(&repo, &name);
+        let wt_s = wt.display().to_string();
+        let wt_canon = std::fs::canonicalize(&wt).unwrap();
+        std::fs::write(
+            pipelines.join(format!("{phase}.json")),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_id": format!("run-closeout-{phase}"),
+                "phase": phase,
+                "worktree_path": wt_canon,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run_id = format!("rm-{phase}");
+        let args = vec![
+            "worktree".to_string(), "remove".to_string(),
+            "--worktree".to_string(), wt_s,
+            "--repo".to_string(), repo_s.clone(),
+            "--run-id".to_string(), run_id,
+            "--checkpoint-root".to_string(), ckpt_s.clone(),
+            "--force".to_string(), "--json".to_string(),
+        ];
+        let r = dg(&strs(&args), &[]);
+        assert_eq!(r.status, 0, "terminal phase {phase}는 제거 허용 (stderr={})", r.stderr);
+        let parsed: Value = serde_json::from_str(r.stdout.trim().lines().last().unwrap()).unwrap();
+        assert_eq!(parsed["removed"], true, "terminal phase {phase} removed=true");
+        assert!(!wt.exists(), "terminal phase {phase} worktree 삭제");
+    }
 
     std::fs::remove_dir_all(&base).unwrap();
 }

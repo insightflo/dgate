@@ -15,6 +15,7 @@
 //! - 모든 `error_snippet` 출력은 [`crate::redact::redact_secrets`]를 재적용한다(2차 방어).
 //! - 이 모듈은 읽기전용 연결만 연다 — `settle_orphans` 등 어떤 쓰기도 호출하지 않는다.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,10 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::db::{has_column, has_table, open_db, OpenDbOptions};
+use crate::hook::{
+    resolve_evidence_log_path, EvidenceCounterOutcome, EvidenceCounterRecord, HookEnv,
+    EVIDENCE_COUNTER_SCHEMA_VERSION,
+};
 use crate::engine::FAILURE_CAUSES;
 use crate::redact::redact_secrets;
 
@@ -29,6 +34,7 @@ use crate::redact::redact_secrets;
 pub const DEFAULT_REPORT_DAYS: i64 = 14;
 /// 규칙 후보 상위 노출 한
 pub const TOP_N: i64 = 12;
+pub const DEFAULT_MIN_DORMANT_SESSIONS: usize = 5;
 
 /// `dg report`용 읽기전용 연결 — 쓰기 옵션 자체가 존재하지 않는다
 pub fn open_report_db(db_path: Option<&str>) -> Result<Connection, String> {
@@ -164,6 +170,16 @@ pub struct DecisionApiShadowSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EvidenceCounterSummary {
+    pub rule_id: String,
+    pub matched_sessions: usize,
+    pub actual_blocked: usize,
+    pub actual_applied: usize,
+    pub actual_use_total: usize,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleCandidateReport {
     pub command: &'static str,
     pub schema_version: i64,
@@ -182,6 +198,7 @@ pub struct RuleCandidateReport {
     /// v1 스키마·이벤트 0건이면 None, 마크다운 섹션도 생략
     #[serde(rename = "workerCost")]
     pub worker_cost: Option<WorkerCostSummary>,
+    pub evidence_counters: Vec<EvidenceCounterSummary>,
 }
 
 /// 워커 토큰·비용 요약 — `crate::stats::compute_cost_stats` 결과 중 보고에 필요한 칸만.
@@ -228,6 +245,8 @@ pub struct ReportOptions {
     pub project_id: Option<String>,
     pub days: Option<i64>,
     pub now_ms: Option<i64>,
+    pub evidence_log_path: Option<PathBuf>,
+    pub min_dormant_sessions: Option<usize>,
 }
 
 // ---------- 내부 집계 헬퍼 ----------
@@ -275,6 +294,97 @@ fn now_ms_of(opt: Option<i64>) -> i64 {
 }
 
 // ---------- 4대 규칙 후보 집계 ----------
+
+struct EvidenceCounterAcc {
+    matched_sessions: BTreeSet<String>,
+    actual_blocked: usize,
+    actual_applied: usize,
+}
+
+pub fn aggregate_evidence_counters(
+    path: &Path,
+    project_id: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    min_dormant_sessions: usize,
+) -> Vec<EvidenceCounterSummary> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut by_rule: BTreeMap<String, EvidenceCounterAcc> = BTreeMap::new();
+    let mut _corrupt_lines = 0usize;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<EvidenceCounterRecord>(line) else {
+            _corrupt_lines += 1;
+            continue;
+        };
+        if record.schema_version != EVIDENCE_COUNTER_SCHEMA_VERSION {
+            _corrupt_lines += 1;
+            continue;
+        }
+        if let Some(pid) = project_id {
+            if record.project_id != pid {
+                continue;
+            }
+        }
+        if let Some(from) = from_ms {
+            if record.ts_ms < from {
+                continue;
+            }
+        }
+        if let Some(to) = to_ms {
+            if record.ts_ms > to {
+                continue;
+            }
+        }
+        let acc = by_rule.entry(record.rule_id).or_insert_with(|| EvidenceCounterAcc {
+            matched_sessions: BTreeSet::new(),
+            actual_blocked: 0,
+            actual_applied: 0,
+        });
+        match record.outcome {
+            EvidenceCounterOutcome::Matched => {
+                acc.matched_sessions.insert(record.session_id);
+            }
+            EvidenceCounterOutcome::Blocked => acc.actual_blocked += 1,
+            EvidenceCounterOutcome::Applied => acc.actual_applied += 1,
+        }
+    }
+
+    let mut out: Vec<EvidenceCounterSummary> = by_rule
+        .into_iter()
+        .map(|(rule_id, acc)| {
+            let matched_sessions = acc.matched_sessions.len();
+            let actual_use_total = acc.actual_blocked + acc.actual_applied;
+            let status = if actual_use_total > 0 {
+                "active"
+            } else if matched_sessions >= min_dormant_sessions {
+                "dormant_prune_candidate"
+            } else {
+                "observing"
+            };
+            EvidenceCounterSummary {
+                rule_id,
+                matched_sessions,
+                actual_blocked: acc.actual_blocked,
+                actual_applied: acc.actual_applied,
+                actual_use_total,
+                status: status.to_string(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let rank = |s: &EvidenceCounterSummary| if s.status == "dormant_prune_candidate" { 0 } else { 1 };
+        rank(a)
+            .cmp(&rank(b))
+            .then(b.matched_sessions.cmp(&a.matched_sessions))
+            .then(a.rule_id.cmp(&b.rule_id))
+    });
+    out
+}
 
 pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> RuleCandidateReport {
     let now_ms = now_ms_of(opts.now_ms);
@@ -343,7 +453,8 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
              LIMIT {}",
             ev_where, TOP_N
         );
-        let rows: Vec<(String, String, String, i64, Option<i64>, Option<i64>)> = db
+        type ToolRepetitionQueryRow = (String, String, String, i64, Option<i64>, Option<i64>);
+        let rows: Vec<ToolRepetitionQueryRow> = db
             .prepare(sql.as_str())
             .map(|mut stmt| {
                 stmt.query_map(
@@ -581,7 +692,8 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
                AND json_type(metadata_json, '$.decision_api') = 'object'",
             fork_where
         );
-        let row: (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<f64>) = db
+        type DecisionApiShadowQueryRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<f64>);
+        let row: DecisionApiShadowQueryRow = db
             .query_row(
                 sql.as_str(),
                 rusqlite::params_from_iter(fork_args.iter().map(|p| p.as_ref())),
@@ -652,6 +764,23 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
         None
     };
 
+    let evidence_log_path = opts
+        .evidence_log_path
+        .clone()
+        .or_else(|| resolve_evidence_log_path(&HookEnv::from_process()));
+    let evidence_counters = evidence_log_path
+        .as_deref()
+        .map(|path| {
+            aggregate_evidence_counters(
+                path,
+                project_id.as_deref(),
+                Some(from_ms),
+                Some(now_ms),
+                opts.min_dormant_sessions.unwrap_or(DEFAULT_MIN_DORMANT_SESSIONS),
+            )
+        })
+        .unwrap_or_default();
+
     RuleCandidateReport {
         command: "report",
         schema_version: 1,
@@ -670,6 +799,7 @@ pub fn generate_rule_candidate_report(db: &Connection, opts: &ReportOptions) -> 
         candidates,
         decision_api_shadow,
         worker_cost,
+        evidence_counters,
     }
 }
 
@@ -817,6 +947,27 @@ pub fn format_report_markdown(report: &RuleCandidateReport) -> String {
     lines.push(format!("- 경고 임계 {} / 심각 임계 {}", t.orphan_warn, t.orphan_critical));
     lines.push(String::new());
 
+    lines.push("## Evidence Counters & Dormant Rule Pruning".to_string());
+    if report.evidence_counters.is_empty() {
+        lines.push("기록된 Evidence Counter 없음".to_string());
+    } else {
+        lines.push("- `matched_sessions`는 유지 근거가 아니라 휴면/은퇴 판정에만 사용한다. 유지 근거는 `actual_use_total`뿐이다.".to_string());
+        lines.push("| rule_id | matched_sessions | actual_blocked | actual_applied | actual_use_total | status |".to_string());
+        lines.push("|---------|-----------------:|---------------:|---------------:|-----------------:|--------|".to_string());
+        for row in &report.evidence_counters {
+            lines.push(format!(
+                "| {} | {} | {} | {} | {} | {} |",
+                row.rule_id,
+                row.matched_sessions,
+                row.actual_blocked,
+                row.actual_applied,
+                row.actual_use_total,
+                row.status
+            ));
+        }
+    }
+    lines.push(String::new());
+
     let da = &report.decision_api_shadow;
     if da.total > 0 {
         lines.push("## Decision API Shadow 요약".to_string());
@@ -901,7 +1052,7 @@ fn is_inside(base: &Path, target: &Path) -> bool {
 /// - 허용: `<repo_dir>/.herdr/report/` 내부, 또는 `<repo_dir>` 외부 절대경로(예: /tmp).
 /// - 거부: 그 외 저장소 내부 전 경로(`src/`, `scripts/`, `.agents/`, `.herdr/roles/`,
 ///   `tests/`, `package.json`, `.pi/`, `..` 순회 결과 등).
-/// 부모 디렉터리 realpath로 심볼릭 링크를 통한 우회(`src-link/x.md`)도 막는다.
+///   부모 디렉터리 realpath로 심볼릭 링크를 통한 우회(`src-link/x.md`)도 막는다.
 pub fn validate_report_out_path(out_path: &str, repo_dir: &Path) -> OutPathValidation {
     if out_path.trim().is_empty() {
         return OutPathValidation { allowed: false, resolved_path: None, reason: Some("empty_out_path".to_string()) };
@@ -1221,5 +1372,103 @@ mod tests {
         assert_eq!(parse_cause_from_snippet(Some("no prefix")), None);
         assert_eq!(parse_cause_from_snippet(Some("cause=bogus; x")), None, "미상 enum은 추정 금지");
         assert_eq!(parse_cause_from_snippet(None), None);
+    }
+
+    fn evidence_line(rule_id: &str, session_id: &str, outcome: EvidenceCounterOutcome, ts_ms: i64, project_id: &str) -> String {
+        serde_json::to_string(&EvidenceCounterRecord {
+            schema_version: EVIDENCE_COUNTER_SCHEMA_VERSION,
+            ts_ms,
+            project_id: project_id.to_string(),
+            session_id: session_id.to_string(),
+            rule_id: rule_id.to_string(),
+            outcome,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn evidence_counter_aggregation_fail_open_statuses_filters_and_sorting() {
+        let tmp = temp_dir("evidence-aggr");
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("evidence.jsonl");
+        let now = 1_700_000_000_000i64;
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..5 {
+            lines.push(evidence_line(
+                "dormant_rule",
+                &format!("session-{i}"),
+                EvidenceCounterOutcome::Matched,
+                now - 10,
+                "proj_x",
+            ));
+        }
+        lines.push(evidence_line("active_rule", "session-a", EvidenceCounterOutcome::Matched, now - 10, "proj_x"));
+        lines.push(evidence_line("active_rule", "session-a", EvidenceCounterOutcome::Blocked, now - 9, "proj_x"));
+        lines.push(evidence_line("active_rule", "session-a", EvidenceCounterOutcome::Applied, now - 8, "proj_x"));
+        lines.push(evidence_line("observing_rule", "session-o1", EvidenceCounterOutcome::Matched, now - 7, "proj_x"));
+        lines.push(evidence_line("observing_rule", "session-o2", EvidenceCounterOutcome::Matched, now - 7, "proj_x"));
+        lines.push(evidence_line("other_project", "session-x", EvidenceCounterOutcome::Blocked, now - 7, "proj_other"));
+        lines.push(evidence_line("outside_window", "session-x", EvidenceCounterOutcome::Blocked, now - 10_000, "proj_x"));
+        lines.push("not-json".to_string());
+        lines.push(r#"{"schema_version":999,"ts_ms":1,"project_id":"proj_x","session_id":"s","rule_id":"bad","outcome":"matched"}"#.to_string());
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let rows = aggregate_evidence_counters(&path, Some("proj_x"), Some(now - 1000), Some(now), 5);
+        let dormant = rows.iter().find(|r| r.rule_id == "dormant_rule").unwrap();
+        assert_eq!(dormant.matched_sessions, 5);
+        assert_eq!(dormant.actual_use_total, 0);
+        assert_eq!(dormant.status, "dormant_prune_candidate");
+        assert_eq!(rows[0].rule_id, "dormant_rule", "휴면 후보 우선 정렬: {rows:?}");
+
+        let active = rows.iter().find(|r| r.rule_id == "active_rule").unwrap();
+        assert_eq!(active.actual_blocked, 1);
+        assert_eq!(active.actual_applied, 1);
+        assert_eq!(active.actual_use_total, 2);
+        assert_eq!(active.status, "active");
+
+        let observing = rows.iter().find(|r| r.rule_id == "observing_rule").unwrap();
+        assert_eq!(observing.matched_sessions, 2);
+        assert_eq!(observing.status, "observing");
+        assert!(!rows.iter().any(|r| r.rule_id == "other_project" || r.rule_id == "outside_window"));
+        assert!(aggregate_evidence_counters(&tmp.join("missing.jsonl"), None, None, None, 5).is_empty());
+        let unfiltered = aggregate_evidence_counters(&path, None, None, None, 5);
+        assert!(unfiltered.iter().any(|r| r.rule_id == "other_project"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn report_includes_evidence_counters_in_json_and_markdown() {
+        let tmp = temp_dir("evidence-report");
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("decision.db");
+        {
+            let _w = crate::db::open_db(Some(db_path.to_str().unwrap()), OpenDbOptions::default()).unwrap();
+        }
+        let log = tmp.join("evidence.jsonl");
+        let now = 1_700_000_000_000i64;
+        let mut lines = Vec::new();
+        for i in 0..5 {
+            lines.push(evidence_line("sleepy_rule", &format!("s{i}"), EvidenceCounterOutcome::Matched, now - 10, "proj_x"));
+        }
+        fs::write(&log, lines.join("\n") + "\n").unwrap();
+
+        let db = open_report_db(Some(db_path.to_str().unwrap())).unwrap();
+        let rep = generate_rule_candidate_report(
+            &db,
+            &ReportOptions {
+                now_ms: Some(now),
+                evidence_log_path: Some(log),
+                ..Default::default()
+            },
+        );
+        drop(db);
+        assert_eq!(rep.evidence_counters.len(), 1);
+        assert_eq!(rep.evidence_counters[0].status, "dormant_prune_candidate");
+        let md = format_report_markdown(&rep);
+        assert!(md.contains("## Evidence Counters & Dormant Rule Pruning"));
+        assert!(md.contains("sleepy_rule"));
+        assert!(md.contains("dormant_prune_candidate"));
+        assert!(md.contains("matched_sessions`는 유지 근거가 아니라"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

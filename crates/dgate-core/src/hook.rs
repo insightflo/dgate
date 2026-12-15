@@ -26,6 +26,8 @@
 //!   건드리지 않고 판정을 재현한다.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,73 @@ const DELEGATE_DENY_REASON: &str = "Delegation must use hc CLI in herdr-quad mod
 const FAIL_CLOSED_REASON: &str = "readonly guard: fail-closed";
 const DENY_MULTILINE_REASON: &str = "readonly guard: multiline/control char denied";
 const DENY_NOT_WHITELISTED_REASON: &str = "readonly guard: command not whitelisted";
+
+pub const EVIDENCE_COUNTER_SCHEMA_VERSION: u32 = 1;
+pub const EVIDENCE_LOG_FILE_NAME: &str = "evidence-counters.jsonl";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceCounterOutcome {
+    Matched,
+    Blocked,
+    Applied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceCounterRecord {
+    pub schema_version: u32,
+    pub ts_ms: i64,
+    pub project_id: String,
+    pub session_id: String,
+    pub rule_id: String,
+    pub outcome: EvidenceCounterOutcome,
+}
+
+pub fn resolve_evidence_log_path(env: &HookEnv) -> Option<PathBuf> {
+    if let Some(custom) = env
+        .get("DGATE_EVIDENCE_LOG")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(custom));
+    }
+    if let Some(xdg) = env
+        .get("XDG_STATE_HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(xdg).join("dgate").join(EVIDENCE_LOG_FILE_NAME));
+    }
+    env.get("HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("dgate")
+                .join(EVIDENCE_LOG_FILE_NAME)
+        })
+}
+
+pub fn record_evidence_counter(env: &HookEnv, record: &EvidenceCounterRecord) -> bool {
+    let Some(path) = resolve_evidence_log_path(env) else {
+        return false;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let Ok(mut line) = serde_json::to_string(record) else {
+        return false;
+    };
+    line.push('\n');
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return false;
+    };
+    file.write_all(line.as_bytes()).is_ok()
+}
 
 /// hc 단일 위임 채널 강제 — `HERDR_DELEGATE_MODE=hc` 세션에서 무조건 deny
 const DELEGATE_DENY_TOOLS: [&str; 3] = ["invoke_subagent", "manage_subagents", "swarm"];
@@ -729,6 +798,9 @@ fn has_dangerous_flag(base: &str, tokens: &[&str]) -> bool {
             if f.len() == 2 {
                 return t.starts_with(f);
             }
+            if *f == "--outputFile" && t.starts_with("--outputFile.") {
+                return true;
+            }
             t.starts_with(&format!("{f}="))
         })
     })
@@ -958,6 +1030,95 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn evidence_session_id(env: &HookEnv) -> String {
+    for key in ["HERDR_FORK_ID", "HC_TERMINAL_ID", "CLAUDE_SESSION_ID"] {
+        if let Some(v) = env.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            return v;
+        }
+    }
+    "unknown".to_string()
+}
+
+fn lightweight_project_id(cwd: Option<&str>) -> String {
+    let base = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let Some(base) = base else {
+        return "unknown".to_string();
+    };
+    let absolute = if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(base)
+    };
+    let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    let root = crate::limits::find_repo_root(&canonical).unwrap_or(canonical);
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let mut root_text = root.to_string_lossy().into_owned();
+    if let Some(stripped) = root_text.strip_prefix(r"\\?\") {
+        root_text = stripped.to_string();
+    }
+    let digest = sha256_hex(root_text.as_bytes());
+    format!("proj_{}", &digest[..16])
+}
+
+struct EvidenceRecorder<'a> {
+    env: &'a HookEnv,
+    project_id: String,
+    session_id: String,
+}
+
+impl<'a> EvidenceRecorder<'a> {
+    fn new(env: &'a HookEnv, cwd: Option<&str>) -> Self {
+        EvidenceRecorder {
+            env,
+            project_id: lightweight_project_id(cwd),
+            session_id: evidence_session_id(env),
+        }
+    }
+
+    fn record(&self, rule_id: &str, outcome: EvidenceCounterOutcome) {
+        let record = EvidenceCounterRecord {
+            schema_version: EVIDENCE_COUNTER_SCHEMA_VERSION,
+            ts_ms: now_ms(),
+            project_id: self.project_id.clone(),
+            session_id: self.session_id.clone(),
+            rule_id: rule_id.to_string(),
+            outcome,
+        };
+        let _ = record_evidence_counter(self.env, &record);
+    }
+
+    fn matched(&self, rule_id: &str) {
+        self.record(rule_id, EvidenceCounterOutcome::Matched);
+    }
+
+    fn blocked(&self, rule_id: &str) {
+        self.record(rule_id, EvidenceCounterOutcome::Blocked);
+    }
+}
+
+fn is_evidence_log_tamper_command(cmd: &str) -> bool {
+    if !cmd.contains(EVIDENCE_LOG_FILE_NAME) {
+        return false;
+    }
+    if cmd.contains('>') {
+        return true;
+    }
+    const WRITEISH: [&str; 24] = [
+        "tee", "rm", "mv", "cp", "chmod", "chown", "chgrp", "dd", "sed", "truncate", "install",
+        "ln", "patch", "sqlite3", "python", "python3", "perl", "ruby", "node", "sh", "bash", "zsh",
+        "powershell", "pwsh",
+    ];
+    crate::limits::shell_tokens(cmd).iter().any(|token| {
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+        WRITEISH.contains(&base)
+    })
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
@@ -1025,6 +1186,11 @@ fn guard_logic(
 ) -> Option<GuardDecision> {
     let tool_call = input.get("toolCall").filter(|v| v.is_object());
     let name = tool_call.and_then(|tc| tc.get("name")).and_then(Value::as_str);
+    let input_cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let evidence = EvidenceRecorder::new(env, input_cwd);
 
     // 자원 가드(저장소별 상한 — 모든 세션 적용): worktree 상한 도달 시 `git worktree add` 거부,
     // `.herdr/limits.json`의 writeRoots가 있으면 루트 밖 쓰기 거부. 판정 보류(git 실패 등)는 허용.
@@ -1035,9 +1201,19 @@ fn guard_logic(
                 .and_then(Value::as_object)
                 .and_then(|a| first_non_null(a, &["CommandLine", "command", "cmd"]))
                 .and_then(Value::as_str);
-            let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
             if let Some(cmd) = raw {
-                if let Some(d) = resource_guard(cmd, cwd.map(Path::new).unwrap_or(Path::new(".")), max_worktrees_env) {
+                let assessment = resource_guard_detailed(
+                    cmd,
+                    input_cwd.map(Path::new).unwrap_or(Path::new(".")),
+                    max_worktrees_env,
+                );
+                for rule in &assessment.evaluated_rules {
+                    evidence.matched(rule);
+                }
+                if let Some(rule) = assessment.blocked_rule {
+                    evidence.blocked(rule);
+                }
+                if let Some(d) = assessment.decision {
                     return Some(d);
                 }
             }
@@ -1047,6 +1223,8 @@ fn guard_logic(
     if delegate_hc {
         if let Some(n) = name {
             if DELEGATE_DENY_TOOLS.contains(&n) {
+                evidence.matched("delegate_channel_guard");
+                evidence.blocked("delegate_channel_guard");
                 return Some(GuardDecision::deny(DELEGATE_DENY_REASON));
             }
         }
@@ -1060,6 +1238,8 @@ fn guard_logic(
             return Some(GuardDecision::deny(FAIL_CLOSED_REASON));
         };
         if READONLY_DENY_TOOLS.contains(&n) || READONLY_DENY_TOOL_ALIASES.contains(&n) {
+            evidence.matched("readonly_tool_deny");
+            evidence.blocked("readonly_tool_deny");
             return Some(GuardDecision::deny(format!(
                 "readonly guard: tool \"{}\" is denied",
                 n
@@ -1073,7 +1253,11 @@ fn guard_logic(
             let Some(raw_str) = raw.and_then(Value::as_str) else {
                 return Some(GuardDecision::deny(DENY_NOT_WHITELISTED_REASON));
             };
+            evidence.matched("readonly_shell_guard");
             let (allowed, reason) = readonly_command_verdict(raw_str);
+            if !allowed {
+                evidence.blocked("readonly_shell_guard");
+            }
             return Some(if allowed {
                 GuardDecision::allow()
             } else {
@@ -1095,6 +1279,8 @@ fn guard_logic(
                     .and_then(Value::as_str);
                 if let Some(raw_str) = raw {
                     if is_sublead_merge_command(raw_str) {
+                        evidence.matched("sublead_merge_guard");
+                        evidence.blocked("sublead_merge_guard");
                         return Some(GuardDecision::deny(
                             "sublead merge guard: sublead 세션은 머지·main/master 푸시 금지 — 완료 보고는 READY_PR 핸드오프로 최상위 리드에 전달하세요",
                         ));
@@ -1117,12 +1303,10 @@ fn guard_logic(
                     .and_then(Value::as_str);
                 if let Some(raw_str) = raw {
                     if is_merge_publish_command(raw_str) {
-                        let cwd = input
-                            .get("cwd")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty());
+                        evidence.matched("merge_seal_v2");
                         let now = now_ms().max(0) as u64;
-                        if let Err(err) = verify_merge_seal_for_command(cwd, raw_str, now) {
+                        if let Err(err) = verify_merge_seal_for_command(input_cwd, raw_str, now) {
+                            evidence.blocked("merge_seal_v2");
                             return Some(GuardDecision::deny(format!(
                                 "[Guard] merge gate: 유효한 advisor pass(Merge Seal) 없음 — {err}\nFix: advisor-g3 완료 관문으로 .herdr/verify/advisor-pass-<fork>.json을 발급한 뒤 재시도 (해제: HERDR_MERGE_GATE 미설정)"
                             )));
@@ -1303,35 +1487,71 @@ fn maybe_lead_explore_hint(
     }
 }
 
-/// 자원 가드 본체 — `Some(deny)`만 반환(허용은 `None`). 저장소 루트를 못 찾으면 쓰기 루트 검사는
-/// 건너뛰고 worktree 상한만 기본값으로 적용한다.
-pub fn resource_guard(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) -> Option<GuardDecision> {
+struct ResourceGuardAssessment {
+    decision: Option<GuardDecision>,
+    evaluated_rules: Vec<&'static str>,
+    blocked_rule: Option<&'static str>,
+}
+
+fn resource_guard_detailed(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) -> ResourceGuardAssessment {
+    let mut evaluated_rules: Vec<&'static str> = Vec::new();
+    if is_evidence_log_tamper_command(cmd) {
+        evaluated_rules.push("evidence_log_write_guard");
+        return ResourceGuardAssessment {
+            decision: Some(GuardDecision::deny(
+                "resource guard: evidence counter ledger write/tamper denied — evidence-counters.jsonl은 dgate만 append합니다",
+            )),
+            evaluated_rules,
+            blocked_rule: Some("evidence_log_write_guard"),
+        };
+    }
+
     // 루트 판정과 같은 기준으로 cwd를 절대경로화한다(상대 cwd면 루트 안 파일도 밖으로 보일 수 있다).
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cwd = cwd.as_path();
     let rl = crate::limits::load_for_cwd(cwd, max_worktrees_env);
     if crate::limits::is_worktree_add_command(cmd) {
+        evaluated_rules.push("worktree_limit");
         if let Some(n) = crate::limits::count_extra_worktrees(&rl.repo_root) {
             if n >= rl.limits.max_worktrees as usize {
-                return Some(GuardDecision::deny(format!(
-                    "resource guard: worktree 상한 도달 ({n}/{} in {}) — 기존 worktree를 dg worktree remove --worktree <경로>로 정리한 뒤 재시도하거나 리드에게 정리를 요청하세요. 상한은 .herdr/limits.json maxWorktrees 또는 DGATE_MAX_WORKTREES로 바꿉니다",
-                    rl.limits.max_worktrees,
-                    rl.repo_root.display()
-                )));
+                return ResourceGuardAssessment {
+                    decision: Some(GuardDecision::deny(format!(
+                        "resource guard: worktree 상한 도달 ({n}/{} in {}) — 기존 worktree를 dg worktree remove --worktree <경로>로 정리한 뒤 재시도하거나 리드에게 정리를 요청하세요. 상한은 .herdr/limits.json maxWorktrees 또는 DGATE_MAX_WORKTREES로 바꿉니다",
+                        rl.limits.max_worktrees,
+                        rl.repo_root.display()
+                    ))),
+                    evaluated_rules,
+                    blocked_rule: Some("worktree_limit"),
+                };
             }
         }
     }
     if let Some(raw_roots) = &rl.limits.write_roots {
+        evaluated_rules.push("scope_write_root");
         let roots = crate::limits::resolve_write_roots(&rl.repo_root, raw_roots);
         let outside = crate::limits::writes_outside_roots(cmd, cwd, &roots);
         if !outside.is_empty() {
-            return Some(GuardDecision::deny(format!(
-                "resource guard: 저장소 쓰기 루트 밖에 쓰려 합니다 ({}) — .herdr/limits.json writeRoots 안에서만 쓰세요. 바깥 파일이 필요하면 리드에게 요청하세요",
-                outside.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
-            )));
+            return ResourceGuardAssessment {
+                decision: Some(GuardDecision::deny(format!(
+                    "resource guard: 저장소 쓰기 루트 밖에 쓰려 합니다 ({}) — .herdr/limits.json writeRoots 안에서만 쓰세요. 바깥 파일이 필요하면 리드에게 요청하세요",
+                    outside.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+                ))),
+                evaluated_rules,
+                blocked_rule: Some("scope_write_root"),
+            };
         }
     }
-    None
+    ResourceGuardAssessment {
+        decision: None,
+        evaluated_rules,
+        blocked_rule: None,
+    }
+}
+
+/// 자원 가드 본체 — `Some(deny)`만 반환(허용은 `None`). 저장소 루트를 못 찾으면 쓰기 루트 검사는
+/// 건너뛰고 worktree 상한만 기본값으로 적용한다.
+pub fn resource_guard(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) -> Option<GuardDecision> {
+    resource_guard_detailed(cmd, cwd, max_worktrees_env).decision
 }
 
 // ---------- --collect (PostToolUse, fail-open) ----------
@@ -2260,6 +2480,131 @@ mod tests {
         assert_eq!(rows[1].0, "hook:nested:conv-n:p1/2");
         assert_eq!(rows[1].1, "file_edit");
         assert_eq!(rows[1].2, 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---------- Evidence Counter ----------
+
+    #[test]
+    fn outputfile_dot_notation_is_blocked_for_vitest_npx_and_pnpm() {
+        for cmd in [
+            "vitest run --outputFile.json=x",
+            "vitest run --outputFile.junit=out.xml",
+            "vitest run --outputFile.html",
+            "npx vitest run --outputFile.json=x",
+            "pnpm exec vitest run --outputFile.junit=out.xml",
+        ] {
+            assert_eq!(
+                readonly_command_verdict(cmd),
+                (false, Some(DENY_NOT_WHITELISTED_REASON)),
+                "cmd={cmd}"
+            );
+        }
+        for cmd in [
+            "vitest run foo.test.ts",
+            "pnpm exec vitest run foo.test.ts",
+            "pnpm check:fast --json",
+        ] {
+            assert_eq!(readonly_command_verdict(cmd), (true, None), "cmd={cmd}");
+        }
+    }
+
+    #[test]
+    fn evidence_log_path_resolution_prefers_override_then_xdg_then_home() {
+        let mut env = HookEnv::isolated();
+        env.set("HOME", "/home/evidence-home");
+        env.set("XDG_STATE_HOME", "/xdg/state");
+        env.set("DGATE_EVIDENCE_LOG", "/tmp/custom-evidence.jsonl");
+        assert_eq!(
+            resolve_evidence_log_path(&env),
+            Some(PathBuf::from("/tmp/custom-evidence.jsonl"))
+        );
+
+        let mut env = HookEnv::isolated();
+        env.set("HOME", "/home/evidence-home");
+        env.set("XDG_STATE_HOME", "/xdg/state");
+        assert_eq!(
+            resolve_evidence_log_path(&env),
+            Some(PathBuf::from("/xdg/state/dgate").join(EVIDENCE_LOG_FILE_NAME))
+        );
+
+        let mut env = HookEnv::isolated();
+        env.set("HOME", "/home/evidence-home");
+        assert_eq!(
+            resolve_evidence_log_path(&env),
+            Some(PathBuf::from("/home/evidence-home/.local/state/dgate").join(EVIDENCE_LOG_FILE_NAME))
+        );
+        assert_eq!(resolve_evidence_log_path(&HookEnv::isolated()), None);
+    }
+
+    #[test]
+    fn evidence_counter_append_is_jsonl_and_fail_open() {
+        let tmp = temp_dir("evidence-append");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join("evidence.jsonl");
+        let mut env = HookEnv::isolated();
+        env.set("DGATE_EVIDENCE_LOG", &log.display().to_string());
+        let record = EvidenceCounterRecord {
+            schema_version: EVIDENCE_COUNTER_SCHEMA_VERSION,
+            ts_ms: 123,
+            project_id: "proj_test".to_string(),
+            session_id: "session-test".to_string(),
+            rule_id: "rule_test".to_string(),
+            outcome: EvidenceCounterOutcome::Applied,
+        };
+        assert!(record_evidence_counter(&env, &record));
+        assert!(record_evidence_counter(&env, &record));
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(raw.lines().count(), 2);
+        let parsed: EvidenceCounterRecord = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed, record);
+
+        assert!(!record_evidence_counter(&HookEnv::isolated(), &record), "경로 없음은 조용히 false");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_guard_records_matched_and_blocked_without_command_text() {
+        let tmp = temp_dir("evidence-guard");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join("evidence.jsonl");
+        let mut env = ro_env();
+        env.set("DGATE_EVIDENCE_LOG", &log.display().to_string());
+        env.set("HERDR_FORK_ID", "fk-evidence-test");
+        let input = serde_json::json!({
+            "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "vitest run --outputFile.json=secret.xml"}},
+            "conversationId": "conv-evidence",
+            "cwd": tmp.display().to_string(),
+        })
+        .to_string();
+        let decision = run_guard(&input, &env);
+        assert!(!decision.is_allow());
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert!(!raw.contains("outputFile"), "원문 명령·인자는 원장에 기록하지 않는다: {raw}");
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(rows.iter().any(|v| v["rule_id"] == "readonly_shell_guard" && v["outcome"] == "matched"), "{rows:?}");
+        assert!(rows.iter().any(|v| v["rule_id"] == "readonly_shell_guard" && v["outcome"] == "blocked"), "{rows:?}");
+        assert!(rows.iter().all(|v| v["session_id"] == "fk-evidence-test"), "{rows:?}");
+        assert!(rows.iter().all(|v| v["project_id"].as_str().unwrap_or("").starts_with("proj_")), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evidence_log_tamper_commands_are_denied_but_reads_are_allowed() {
+        let tmp = temp_dir("evidence-tamper");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join(EVIDENCE_LOG_FILE_NAME);
+        let cmd = format!("echo forged > {}", log.display());
+        let denied = resource_guard(&cmd, &tmp, None);
+        assert!(denied.as_ref().is_some_and(|d| !d.is_allow()), "{denied:?}");
+        let cmd = format!("python3 -c 'open(\"{}\",\"w\").write(\"x\")'", log.display());
+        let denied = resource_guard(&cmd, &tmp, None);
+        assert!(denied.as_ref().is_some_and(|d| !d.is_allow()), "{denied:?}");
+        let cmd = format!("cat {}", log.display());
+        assert!(resource_guard(&cmd, &tmp, None).is_none(), "읽기는 변조 쓰기 가드 대상이 아니다");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
