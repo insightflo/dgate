@@ -14,16 +14,23 @@
 //! - 에스컬레이션(`Escalated`)이 유일한 "사람/sublead LLM 깨우기" 경로다 — 결정적 재시도
 //!   소진·human 판정·G3 실패·프로토콜 위반(위상-이벤트 불일치)만 단발 LLM을 깨운다.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::verdict::{normalize_model_family, VerdictDecision};
+use crate::verdict::{normalize_model_family, EvidenceBundleRef, VerdictDecision};
 
 /// 상태 파일 스키마 버전 — 상위 호환 없는 필드 변경 시 +1.
 pub const PIPELINE_SCHEMA_VERSION: u32 = 1;
 /// `max_reworks` 기본값 — coder 재작업(재스폰) 허용 횟수.
 pub const DEFAULT_MAX_REWORKS: u32 = 2;
+/// 가설 재설계(AdvisorG2) 허용 횟수 기본값 — 유한 1회.
+pub const DEFAULT_MAX_REDESIGNS: u8 = 1;
+/// 동일 원인 실패 서명이 이 횟수 연속이면 재작업 대신 가설 재설계로 분기한다.
+pub const SAME_CAUSE_REDESIGN_THRESHOLD: u8 = 2;
+/// ScopeCheck 재진입 기본 파일 상한 — CLI가 더 큰 값을 보내도 이 상한으로 클램프한다.
+pub const DEFAULT_MAX_CHANGED_FILES: usize = 5;
 /// 기본 상태 디렉터리(저장소 cwd 기준 상대 경로).
 pub const DEFAULT_STATE_DIR: &str = ".herdr/pipelines";
 /// 기본 사전 탐색 Context Pack 디렉터리(저장소 cwd 기준 상대 경로).
@@ -44,8 +51,8 @@ pub fn default_context_map_path(fork_id: &str) -> String {
 pub fn brief_has_code_anchors(text: &str) -> bool {
     const SOURCE_EXTS: &[&str] = &[
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".go",
-        ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".cs",
-        ".html", ".css", ".scss", ".sql", ".toml", ".yaml", ".yml", ".json",
+        ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".cs", ".html",
+        ".css", ".scss", ".sql", ".toml", ".yaml", ".yml", ".json",
     ];
     let mut source_paths = std::collections::BTreeSet::new();
 
@@ -56,7 +63,11 @@ pub fn brief_has_code_anchors(text: &str) -> bool {
             return true;
         }
         for raw_tok in trimmed.split(|c: char| {
-            c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+                )
         }) {
             let tok = raw_tok.trim_matches(|c: char| matches!(c, '*' | '_' | '.'));
             if tok.is_empty() || tok.starts_with("http://") || tok.starts_with("https://") {
@@ -74,7 +85,10 @@ pub fn brief_has_code_anchors(text: &str) -> bool {
                             return true;
                         }
                     }
-                    if let Some(rest) = after.strip_prefix("#L").or_else(|| after.strip_prefix("#l")) {
+                    if let Some(rest) = after
+                        .strip_prefix("#L")
+                        .or_else(|| after.strip_prefix("#l"))
+                    {
                         if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                             return true;
                         }
@@ -89,6 +103,165 @@ pub fn brief_has_code_anchors(text: &str) -> bool {
     source_paths.len() >= 2
 }
 
+/// 검증 실패의 인과 분류 9종 — 동일 원인 연속 실패(streak) 판정의 입력이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationFailureClass {
+    CompileError,
+    TypeError,
+    LintRule,
+    TestFail,
+    ContractBreak,
+    ScopeViolation,
+    SpecGap,
+    EnvFlake,
+    StaleVerdict,
+}
+
+impl VerificationFailureClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CompileError => "compile_error",
+            Self::TypeError => "type_error",
+            Self::LintRule => "lint_rule",
+            Self::TestFail => "test_fail",
+            Self::ContractBreak => "contract_break",
+            Self::ScopeViolation => "scope_violation",
+            Self::SpecGap => "spec_gap",
+            Self::EnvFlake => "env_flake",
+            Self::StaleVerdict => "stale_verdict",
+        }
+    }
+
+    pub fn is_infra_flake(self) -> bool {
+        matches!(self, Self::EnvFlake)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "compile_error" => Some(Self::CompileError),
+            "type_error" => Some(Self::TypeError),
+            "lint_rule" => Some(Self::LintRule),
+            "test_fail" => Some(Self::TestFail),
+            "contract_break" => Some(Self::ContractBreak),
+            "scope_violation" => Some(Self::ScopeViolation),
+            "spec_gap" => Some(Self::SpecGap),
+            "env_flake" => Some(Self::EnvFlake),
+            "stale_verdict" => Some(Self::StaleVerdict),
+            _ => None,
+        }
+    }
+}
+
+/// 동일 원인 실패의 정규 서명 — 정확히 일치하는 SHA-256만 hard gate 권한을 가진다.
+pub fn canonical_failure_signature(
+    class: VerificationFailureClass,
+    check_id: &str,
+    target: &str,
+) -> String {
+    let normalize = |raw: &str| {
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('\\', "/")
+            .to_lowercase()
+    };
+    let norm_id = normalize(check_id);
+    let norm_target = normalize(target);
+    crate::hook::sha256_hex(format!("{}|{}|{}", class.as_str(), norm_id, norm_target).as_bytes())
+}
+
+/// 로컬 fast gate/evidence bundle 실행 상태 — 미설정은 통과로 위장하지 않고 정직하게 기록한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastGateStatus {
+    Passed,
+    Failed,
+    SkippedNotConfigured,
+}
+
+/// `.herdr/fast-gate.json` 선택 설정 — 저장소별 fast gate/evidence bundle 명령.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastGateConfig {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_cmd: Option<Vec<String>>,
+    pub bundle_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// AdvisorG2가 생산하는 유한 가설 재설계 산출물 — ScopeCheck 재진입 대상.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HypothesisRedesignArtifact {
+    pub schema_version: u32,
+    pub root_cause_hypothesis: String,
+    pub rejected_approach: String,
+    pub new_approach: String,
+    pub proposed_files: Vec<String>,
+    pub requires_scope_expansion: bool,
+}
+
+/// 재설계 산출물의 ScopeCheck 재진입 — 범위 확장·빈 파일 목록·상한 초과·금지 파일·
+/// 스코프 외 파일은 전부 Err다(fail-closed → Escalated).
+pub fn validate_redesign_artifact(
+    artifact: &HypothesisRedesignArtifact,
+    scope_glob: Option<&str>,
+    max_changed_files: usize,
+) -> Result<(), String> {
+    if artifact.schema_version != 1 {
+        return Err(format!(
+            "hypothesis_redesign schema_version {} != 1",
+            artifact.schema_version
+        ));
+    }
+    for (name, value) in [
+        ("root_cause_hypothesis", &artifact.root_cause_hypothesis),
+        ("rejected_approach", &artifact.rejected_approach),
+        ("new_approach", &artifact.new_approach),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("hypothesis_redesign {name}이 비어 있습니다"));
+        }
+    }
+    if artifact.requires_scope_expansion {
+        return Err("[Guard] hypothesis_redesign requires_scope_expansion=true\nFix: 사람 승인(NeedsHuman)을 받아 범위를 확장한 뒤 재실행하라".to_string());
+    }
+    if artifact.proposed_files.is_empty() {
+        return Err("hypothesis_redesign proposed_files가 비어 있습니다".to_string());
+    }
+    let mut normalized: Vec<String> = artifact
+        .proposed_files
+        .iter()
+        .map(|p| normalize_gate_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    if normalized.is_empty() || normalized.len() > max_changed_files.max(1) {
+        return Err(format!(
+            "hypothesis_redesign proposed_files {}건 — 허용 상한 {}건 초과/빈 목록",
+            normalized.len(),
+            max_changed_files.max(1)
+        ));
+    }
+    for path in &normalized {
+        if is_forbidden_path(path) {
+            return Err(format!("hypothesis_redesign forbidden path: {path}"));
+        }
+        if let Some(scope) = scope_glob.filter(|s| !s.trim().is_empty()) {
+            if !path_in_scope(scope, path) {
+                return Err(format!("hypothesis_redesign out_of_scope: {path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_max_redesigns() -> u8 {
+    DEFAULT_MAX_REDESIGNS
+}
+
 /// 파이프라인 위상 — 종결(terminal) 위상은 ReadyPr·Escalated·Failed다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,11 +272,15 @@ pub enum PipelinePhase {
     ExploreRunning,
     /// coder 워커 실행 중(첫 스폰).
     CoderRunning,
-    /// verifier 워커 실행 중(coder exit 0 이후).
+    /// coder exit 0 직후 로컬 ScopeGate/FastGate/EvidenceBundle 실행 중 — verifier보다 먼저.
+    ScopeAndFastGateRunning,
+    /// verifier 워커 실행 중(ScopeGate/FastGate 통과 이후).
     VerifierRunning,
     /// 재작업 대기 — coder 실패/verdict rework·fail로 `attempt` 소비 후 재스폰 지시 상태.
     /// 재스폰된 coder의 종료 이벤트도 이 위상에서 받는다.
     ReworkPending,
+    /// 동일 원인 연속 실패 후 AdvisorG2 가설 재설계 실행 중.
+    HypothesisRedesignRunning,
     /// advisor-g3(P0 게이트) 실행 중 — verdict pass 이후.
     AdvisorG3Running,
     /// 종결: PR 준비 완료 — `READY_PR=<num> HEAD=<sha> G3=PASS` 신호 출력.
@@ -121,8 +298,10 @@ impl PipelinePhase {
             PipelinePhase::Init => "init",
             PipelinePhase::ExploreRunning => "explore_running",
             PipelinePhase::CoderRunning => "coder_running",
+            PipelinePhase::ScopeAndFastGateRunning => "scope_and_fast_gate_running",
             PipelinePhase::VerifierRunning => "verifier_running",
             PipelinePhase::ReworkPending => "rework_pending",
+            PipelinePhase::HypothesisRedesignRunning => "hypothesis_redesign_running",
             PipelinePhase::AdvisorG3Running => "advisor_g3_running",
             PipelinePhase::ReadyPr => "ready_pr",
             PipelinePhase::Escalated => "escalated",
@@ -197,6 +376,21 @@ pub struct PipelineState {
     pub escalation_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    /// 실패 서명별 연속 횟수 — exact SHA-256 일치만 누적한다.
+    #[serde(default)]
+    pub same_cause_streak: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_class: Option<VerificationFailureClass>,
+    #[serde(default)]
+    pub redesign_count: u8,
+    #[serde(default = "default_max_redesigns")]
+    pub max_redesigns: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_evidence_bundle: Option<EvidenceBundleRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coder_base_head: Option<String>,
     #[serde(default)]
     pub history: Vec<PipelineTransition>,
 }
@@ -225,7 +419,11 @@ pub struct PipelineInit {
 impl PipelineState {
     /// 비에스컬레이션 결정적(0토큰) 핸드오프 전이 수.
     /// `since_ms`가 지정되면 `ts_ms >= since_ms`인 전이만 센다(레거시 `ts_ms: None`은 `fallback_ts_ms`로 판정).
-    pub fn zero_token_transitions(&self, since_ms: Option<i64>, fallback_ts_ms: Option<i64>) -> i64 {
+    pub fn zero_token_transitions(
+        &self,
+        since_ms: Option<i64>,
+        fallback_ts_ms: Option<i64>,
+    ) -> i64 {
         self.history
             .iter()
             .filter(|t| {
@@ -241,7 +439,7 @@ impl PipelineState {
 }
 
 /// 상태머신 입력 이벤트 — 외부 실행기(hc/러너)의 관측 결과만 받는다.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PipelineEvent {
     /// 경량 explore(사전 탐색) 종료 — 성공 시 context_map_path를 코더 프롬프트에 주입하고,
     /// 실패/스톨해도 fail-open으로 바로 CoderRunning으로 전이한다.
@@ -256,11 +454,36 @@ pub enum PipelineEvent {
         head_sha: Option<String>,
         stalled: bool,
     },
+    /// ScopeGate/FastGate 완료 — passed=true여야 verifier로 진행한다.
+    ScopeAndFastGateCompleted {
+        passed: bool,
+        head_sha: Option<String>,
+        fast_gate_status: FastGateStatus,
+        evidence_bundle: Option<EvidenceBundleRef>,
+        failure_class: Option<VerificationFailureClass>,
+        failure_signature: Option<String>,
+        summary: Option<String>,
+    },
     /// verifier verdict 수신 — decision은 `validate_verdict_file`의 effective_decision
     /// (fail-closed — 무효 verdict는 CLI가 Human으로 넣는다).
     VerdictReceived {
         decision: VerdictDecision,
         verdict_path: String,
+        #[serde(default)]
+        failure_class: Option<VerificationFailureClass>,
+        #[serde(default)]
+        failure_signature: Option<String>,
+        /// verdict 문서 reason/첫 finding title에서 SHA를 제거한 인과적 실패 대상.
+        #[serde(default)]
+        failure_target: Option<String>,
+    },
+    /// AdvisorG2 가설 재설계 완료 — 상태머신이 artifact를 다시 ScopeCheck한다.
+    HypothesisRedesignCompleted {
+        passed: bool,
+        artifact_path: Option<String>,
+        artifact: Option<HypothesisRedesignArtifact>,
+        max_changed_files: Option<usize>,
+        reason: Option<String>,
     },
     /// advisor-g3 결과 — pass 시 pr_number가 있어야 ReadyPr로 간다(없으면 에스컬레이션).
     AdvisorG3Result {
@@ -289,7 +512,18 @@ pub enum PipelineAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<String>,
     },
-    /// 이종 verifier 스폰 — coder exit 0 후 fork HEAD를 검증한다.
+    /// ScopeGate/FastGate 실행 — verifier 스폰보다 먼저 로컬 증빙을 확보한다.
+    RunScopeAndFastGate { fork_id: String, attempt: u32 },
+    /// AdvisorG2 가설 재설계 스폰 — 동일 원인 연속 실패 후 유한 1회.
+    SpawnHypothesisRedesign {
+        fork_id: String,
+        attempt: u32,
+        failure_signature: String,
+        failure_class: VerificationFailureClass,
+        evidence_bundle_path: Option<String>,
+        summary: Option<String>,
+    },
+    /// 이종 verifier 스폰 — ScopeGate/FastGate 통과 후 fork HEAD를 검증한다.
     SpawnVerifier {
         fork_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +560,8 @@ impl PipelineAction {
             PipelineAction::None => "none",
             PipelineAction::SpawnExplore { .. } => "spawn_explore",
             PipelineAction::SpawnCoder { .. } => "spawn_coder",
+            PipelineAction::RunScopeAndFastGate { .. } => "run_scope_and_fast_gate",
+            PipelineAction::SpawnHypothesisRedesign { .. } => "spawn_hypothesis_redesign",
             PipelineAction::SpawnVerifier { .. } => "spawn_verifier",
             PipelineAction::BackpropAndRespawnCoder { .. } => "backprop_and_respawn_coder",
             PipelineAction::SpawnAdvisorG3 { .. } => "spawn_advisor_g3",
@@ -339,12 +575,19 @@ fn event_label(event: &PipelineEvent) -> &'static str {
     match event {
         PipelineEvent::ExploreExited { .. } => "explore_exited",
         PipelineEvent::CoderExited { .. } => "coder_exited",
+        PipelineEvent::ScopeAndFastGateCompleted { .. } => "scope_and_fast_gate_completed",
         PipelineEvent::VerdictReceived { .. } => "verdict_received",
+        PipelineEvent::HypothesisRedesignCompleted { .. } => "hypothesis_redesign_completed",
         PipelineEvent::AdvisorG3Result { .. } => "advisor_g3_result",
     }
 }
 
-fn escalate(state: &mut PipelineState, from: PipelinePhase, event: &PipelineEvent, reason: String) -> PipelineAction {
+fn escalate(
+    state: &mut PipelineState,
+    from: PipelinePhase,
+    event: &PipelineEvent,
+    reason: String,
+) -> PipelineAction {
     state.escalation_reason = Some(reason.clone());
     state.phase = PipelinePhase::Escalated;
     state.history.push(PipelineTransition {
@@ -385,6 +628,13 @@ pub fn init_pipeline(init: &PipelineInit) -> (PipelineState, PipelineAction) {
         last_verdict_path: None,
         escalation_reason: None,
         pr_number: None,
+        same_cause_streak: BTreeMap::new(),
+        last_failure_signature: None,
+        last_failure_class: None,
+        redesign_count: 0,
+        max_redesigns: DEFAULT_MAX_REDESIGNS,
+        last_evidence_bundle: None,
+        coder_base_head: None,
         history: Vec::new(),
     };
     let (next_phase, action) = if init.with_explore {
@@ -445,17 +695,152 @@ fn rework_or_escalate(
     }
 }
 
+/// 전이 이력 1건을 남기는 공통 헬퍼 — `advance_pipeline`의 모든 분기가 동일한
+/// transition 스키마를 사용하도록 한다.
+fn record_transition(
+    state: &mut PipelineState,
+    from: PipelinePhase,
+    event: &PipelineEvent,
+    action: &PipelineAction,
+    note: Option<String>,
+) {
+    state.history.push(PipelineTransition {
+        from,
+        event: event_label(event).to_string(),
+        to: state.phase,
+        action: action.label().to_string(),
+        note,
+        ts_ms: Some(now_ms()),
+    });
+}
+
+/// Scope/FastGate 또는 verifier 실패의 공통 유한 재시도 분기.
+///
+/// - exact canonical signature가 `SAME_CAUSE_REDESIGN_THRESHOLD`(2) 연속이면 재작업 대신
+///   bounded HypothesisRedesign을 1회 스폰한다.
+/// - redesign 예산 소진 후 같은 signature가 다시 나오면 `repeat_same_cause_after_redesign`으로 즉시 종료한다.
+/// - `env_flake`는 인과 streak를 변경하지 않는다(이전 서명을 보존하며 카운트도 올리지 않는다).
+#[allow(clippy::too_many_arguments)]
+fn verification_failure_transition(
+    state: &mut PipelineState,
+    from: PipelinePhase,
+    event: &PipelineEvent,
+    source: &str,
+    failure_class: Option<VerificationFailureClass>,
+    failure_signature: Option<&str>,
+    failure_target: Option<&str>,
+    summary: Option<&str>,
+    verdict_path: Option<&str>,
+) -> PipelineAction {
+    let class = failure_class.unwrap_or(VerificationFailureClass::TestFail);
+    let fallback_target = failure_target
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("unknown verification failure");
+    let signature = failure_signature
+        .filter(|sig| !sig.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| canonical_failure_signature(class, source, fallback_target));
+    let summary_text = summary
+        .filter(|txt| !txt.trim().is_empty())
+        .map(str::to_string);
+
+    let mut streak = 0u8;
+    if !class.is_infra_flake() {
+        streak = if state.last_failure_signature.as_deref() == Some(signature.as_str()) {
+            state
+                .same_cause_streak
+                .get(&signature)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1)
+        } else {
+            1
+        };
+        state.same_cause_streak.insert(signature.clone(), streak);
+        state.last_failure_signature = Some(signature.clone());
+        state.last_failure_class = Some(class);
+    }
+
+    if !class.is_infra_flake() && streak >= SAME_CAUSE_REDESIGN_THRESHOLD {
+        if state.redesign_count < state.max_redesigns {
+            let action = PipelineAction::SpawnHypothesisRedesign {
+                fork_id: state.fork_id.clone(),
+                attempt: state.attempt,
+                failure_signature: signature.clone(),
+                failure_class: class,
+                evidence_bundle_path: state
+                    .last_evidence_bundle
+                    .as_ref()
+                    .map(|bundle| bundle.path.clone()),
+                summary: summary_text.clone(),
+            };
+            state.phase = PipelinePhase::HypothesisRedesignRunning;
+            record_transition(
+                state,
+                from,
+                event,
+                &action,
+                Some(format!("same_cause_streak={streak}")),
+            );
+            return action;
+        }
+        return escalate(
+            state,
+            from,
+            event,
+            format!("repeat_same_cause_after_redesign signature={signature}"),
+        );
+    }
+
+    if state.attempt < state.max_reworks {
+        state.attempt = state.attempt.saturating_add(1);
+        let attempt = state.attempt;
+        let action = match source {
+            "scope_fast_gate" => PipelineAction::SpawnCoder {
+                attempt,
+                feedback: summary_text.or_else(|| Some("scope/fast gate failed".to_string())),
+            },
+            _ => PipelineAction::BackpropAndRespawnCoder {
+                fork_id: state.fork_id.clone(),
+                verdict_path: verdict_path
+                    .unwrap_or(".herdr/verify/unknown-verdict.json")
+                    .to_string(),
+                attempt,
+            },
+        };
+        state.phase = PipelinePhase::ReworkPending;
+        record_transition(state, from, event, &action, None);
+        action
+    } else {
+        let cap_kind = if state.redesign_count >= state.max_redesigns {
+            "post_redesign_rework_cap_exceeded"
+        } else {
+            "max_reworks_exceeded"
+        };
+        escalate(
+            state,
+            from,
+            event,
+            format!(
+                "{cap_kind}: attempt {} >= max_reworks {} (class={})",
+                state.attempt,
+                state.max_reworks,
+                class.as_str()
+            ),
+        )
+    }
+}
+
 /// 순수 전이 함수 — 상태 + 이벤트 → (갱신 상태, 다음 결정적 액션). LLM 호출 0.
 ///
 /// 전이 규칙:
-/// 1. `CoderExited{0}` (CoderRunning|ReworkPending) → 이종 모델 검사 → VerifierRunning.
-///    동종 계열이면 fail-closed 에스컬레이션.
-/// 2. `CoderExited{!=0|stalled}` → attempt < max_reworks면 재스폰, 초과면 에스컬레이션.
+/// 1. `CoderExited{0}` (CoderRunning|ReworkPending) → 이종 모델 검사 → ScopeAndFastGateRunning.
+/// 2. Scope/FastGate pass → VerifierRunning, fail → classified bounded rework/redesign.
 /// 3. `VerdictReceived{Pass}` → AdvisorG3Running.
-/// 4. `VerdictReceived{Rework|Fail}` → 재작업/에스컬레이션(2와 같은 예산).
+/// 4. `VerdictReceived{Rework|Fail}` → classified bounded rework/redesign.
 /// 5. `VerdictReceived{Human}` → 즉시 에스컬레이션.
-/// 6. `AdvisorG3Result{pass, pr_number}` → ReadyPr + EmitReadyPr.
-/// 7. `AdvisorG3Result{fail}` 또는 pass인데 pr_number 없음 → 에스컬레이션.
+/// 6. HypothesisRedesign success → ScopeCheck 재진입 후 bounded coder 재시도.
+/// 7. `AdvisorG3Result{pass, pr_number}` → ReadyPr + EmitReadyPr.
 /// - 위상-이벤트 불일치(프로토콜 위반)는 전부 fail-closed 에스컬레이션.
 /// - 종결 위상(ReadyPr|Escalated|Failed) 이벤트는 무시 + Action::None(이력만 기록).
 pub fn advance_pipeline(
@@ -471,10 +856,7 @@ pub fn advance_pipeline(
             event: event_label(&event).to_string(),
             to: from,
             action: PipelineAction::None.label().to_string(),
-            note: Some(format!(
-                "terminal phase {} — event ignored",
-                from.as_str()
-            )),
+            note: Some(format!("terminal phase {} — event ignored", from.as_str())),
             ts_ms: Some(now_ms()),
         });
         return (state, PipelineAction::None);
@@ -500,25 +882,20 @@ pub fn advance_pipeline(
             } else if *stalled {
                 Some("explore scout stalled — fail-open to coder".to_string())
             } else {
-                Some(format!("explore scout exit {exit_code} — fail-open to coder"))
+                Some(format!(
+                    "explore scout exit {exit_code} — fail-open to coder"
+                ))
             };
             let action = PipelineAction::SpawnCoder {
                 attempt: state.attempt,
                 feedback: None,
             };
             state.phase = PipelinePhase::CoderRunning;
-            state.history.push(PipelineTransition {
-                from,
-                event: event_label(&event).to_string(),
-                to: PipelinePhase::CoderRunning,
-                action: action.label().to_string(),
-                note,
-                ts_ms: Some(now_ms()),
-            });
+            record_transition(&mut state, from, &event, &action, note);
             action
         }
 
-        // --- coder 종료 ---
+        // --- coder 종료(성공) → ScopeGate/FastGate ---
         (
             PipelinePhase::CoderRunning | PipelinePhase::ReworkPending,
             PipelineEvent::CoderExited {
@@ -540,23 +917,17 @@ pub fn advance_pipeline(
                 );
                 escalate(&mut state, from, &event, reason)
             } else {
-                let action = PipelineAction::SpawnVerifier {
+                let action = PipelineAction::RunScopeAndFastGate {
                     fork_id: state.fork_id.clone(),
-                    head_sha: state.head_sha.clone(),
-                    verifier_model: state.verifier_model.clone(),
+                    attempt: state.attempt,
                 };
-                state.phase = PipelinePhase::VerifierRunning;
-                state.history.push(PipelineTransition {
-                    from,
-                    event: event_label(&event).to_string(),
-                    to: PipelinePhase::VerifierRunning,
-                    action: action.label().to_string(),
-                    note: None,
-                    ts_ms: Some(now_ms()),
-                });
+                state.phase = PipelinePhase::ScopeAndFastGateRunning;
+                record_transition(&mut state, from, &event, &action, None);
                 action
             }
         }
+
+        // --- coder 종료(실패/스톨) → 기존 재작업 예산 ---
         (
             PipelinePhase::CoderRunning | PipelinePhase::ReworkPending,
             PipelineEvent::CoderExited {
@@ -589,12 +960,59 @@ pub fn advance_pipeline(
             )
         }
 
+        // --- ScopeGate/FastGate 완료 ---
+        (
+            PipelinePhase::ScopeAndFastGateRunning,
+            PipelineEvent::ScopeAndFastGateCompleted {
+                passed: true,
+                head_sha,
+                evidence_bundle,
+                ..
+            },
+        ) => {
+            if let Some(h) = head_sha.as_ref().filter(|h| !h.trim().is_empty()) {
+                state.head_sha = Some(h.clone());
+            }
+            state.last_evidence_bundle = evidence_bundle.clone();
+            let action = PipelineAction::SpawnVerifier {
+                fork_id: state.fork_id.clone(),
+                head_sha: state.head_sha.clone(),
+                verifier_model: state.verifier_model.clone(),
+            };
+            state.phase = PipelinePhase::VerifierRunning;
+            record_transition(&mut state, from, &event, &action, None);
+            action
+        }
+        (
+            PipelinePhase::ScopeAndFastGateRunning,
+            PipelineEvent::ScopeAndFastGateCompleted {
+                passed: false,
+                failure_class,
+                failure_signature,
+                summary,
+                ..
+            },
+        ) => verification_failure_transition(
+            &mut state,
+            from,
+            &event,
+            "scope_fast_gate",
+            *failure_class,
+            failure_signature.as_deref(),
+            summary.as_deref(),
+            summary.as_deref(),
+            None,
+        ),
+
         // --- verdict 수신 ---
         (
             PipelinePhase::VerifierRunning,
             PipelineEvent::VerdictReceived {
                 decision,
                 verdict_path,
+                failure_class,
+                failure_signature,
+                failure_target,
             },
         ) => {
             state.last_verdict_path = Some(verdict_path.clone());
@@ -606,37 +1024,20 @@ pub fn advance_pipeline(
                         verdict_path: verdict_path.clone(),
                     };
                     state.phase = PipelinePhase::AdvisorG3Running;
-                    state.history.push(PipelineTransition {
-                        from,
-                        event: event_label(&event).to_string(),
-                        to: PipelinePhase::AdvisorG3Running,
-                        action: action.label().to_string(),
-                        note: None,
-                        ts_ms: Some(now_ms()),
-                    });
+                    record_transition(&mut state, from, &event, &action, None);
                     action
                 }
-                VerdictDecision::Rework | VerdictDecision::Fail => {
-                    let fork_id = state.fork_id.clone();
-                    let vp = verdict_path.clone();
-                    let exhausted = format!(
-                        "verdict={} 재작업 소진 (attempt {} >= max_reworks {})",
-                        decision.as_str(),
-                        state.attempt,
-                        state.max_reworks
-                    );
-                    rework_or_escalate(
-                        &mut state,
-                        from,
-                        &event,
-                        move |attempt| PipelineAction::BackpropAndRespawnCoder {
-                            fork_id: fork_id.clone(),
-                            verdict_path: vp.clone(),
-                            attempt,
-                        },
-                        exhausted,
-                    )
-                }
+                VerdictDecision::Rework | VerdictDecision::Fail => verification_failure_transition(
+                    &mut state,
+                    from,
+                    &event,
+                    "verifier",
+                    *failure_class,
+                    failure_signature.as_deref(),
+                    failure_target.as_deref(),
+                    failure_target.as_deref(),
+                    Some(verdict_path),
+                ),
                 VerdictDecision::Human => escalate(
                     &mut state,
                     from,
@@ -645,6 +1046,90 @@ pub fn advance_pipeline(
                 ),
             }
         }
+
+        // --- HypothesisRedesign 완료: 통과해도 ScopeCheck 재진입 ---
+        (
+            PipelinePhase::HypothesisRedesignRunning,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: true,
+                artifact: Some(artifact),
+                max_changed_files,
+                ..
+            },
+        ) => {
+            let cap = max_changed_files
+                .unwrap_or(DEFAULT_MAX_CHANGED_FILES)
+                .clamp(1, DEFAULT_MAX_CHANGED_FILES);
+            match validate_redesign_artifact(artifact, state.scope_glob.as_deref(), cap) {
+                Err(err) => escalate(
+                    &mut state,
+                    from,
+                    &event,
+                    format!("redesign_scope_check_failed: {err}"),
+                ),
+                Ok(()) => {
+                    state.redesign_count = state.redesign_count.saturating_add(1);
+                    state.same_cause_streak.clear();
+                    state.last_failure_signature = None;
+                    state.last_failure_class = None;
+                    let total_cap = state
+                        .max_reworks
+                        .saturating_add(u32::from(state.max_redesigns));
+                    let next_attempt = state.attempt.saturating_add(1);
+                    if next_attempt > total_cap {
+                        escalate(
+                            &mut state,
+                            from,
+                            &event,
+                            format!(
+                                "post_redesign_rework_cap_exceeded: next attempt {next_attempt} > total cap {total_cap}"
+                            ),
+                        )
+                    } else {
+                        state.attempt = next_attempt;
+                        let action = PipelineAction::SpawnCoder {
+                            attempt: state.attempt,
+                            feedback: Some(format!(
+                                "hypothesis redesign: {}\nrejected: {}\nnew approach: {}\nfiles: {}",
+                                artifact.root_cause_hypothesis,
+                                artifact.rejected_approach,
+                                artifact.new_approach,
+                                artifact.proposed_files.join(", ")
+                            )),
+                        };
+                        state.phase = PipelinePhase::ReworkPending;
+                        let redesign_note = format!("redesign_count={}", state.redesign_count);
+                        record_transition(&mut state, from, &event, &action, Some(redesign_note));
+                        action
+                    }
+                }
+            }
+        }
+        (
+            PipelinePhase::HypothesisRedesignRunning,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: false,
+                reason,
+                ..
+            },
+        ) => escalate(
+            &mut state,
+            from,
+            &event,
+            format!(
+                "hypothesis_redesign_failed: {}",
+                reason.clone().unwrap_or_else(|| "(no reason)".to_string())
+            ),
+        ),
+        (
+            PipelinePhase::HypothesisRedesignRunning,
+            PipelineEvent::HypothesisRedesignCompleted { .. },
+        ) => escalate(
+            &mut state,
+            from,
+            &event,
+            "hypothesis_redesign_failed: passed=true인데 artifact 없음 — 프로토콜 위반".to_string(),
+        ),
 
         // --- advisor-g3 결과 ---
         (
@@ -662,14 +1147,7 @@ pub fn advance_pipeline(
                     head_sha: state.head_sha.clone(),
                 };
                 state.phase = PipelinePhase::ReadyPr;
-                state.history.push(PipelineTransition {
-                    from,
-                    event: event_label(&event).to_string(),
-                    to: PipelinePhase::ReadyPr,
-                    action: action.label().to_string(),
-                    note: None,
-                    ts_ms: Some(now_ms()),
-                });
+                record_transition(&mut state, from, &event, &action, None);
                 action
             }
             None => escalate(
@@ -785,9 +1263,7 @@ pub fn check_scope_glob(scope_glob: &str, target_paths: &[&str]) -> Vec<String> 
             path = stripped.to_string();
         }
         if !path_in_scope(scope_glob, &path) {
-            warnings.push(format!(
-                "scope {scope_glob:?} 도메인 밖 경로: {path}"
-            ));
+            warnings.push(format!("scope {scope_glob:?} 도메인 밖 경로: {path}"));
         }
     }
     warnings
@@ -815,7 +1291,7 @@ impl Default for ScopeGateInput {
     fn default() -> Self {
         ScopeGateInput {
             scope_glob: None,
-            max_changed_files: 5,
+            max_changed_files: DEFAULT_MAX_CHANGED_FILES,
             committed_paths: Vec::new(),
             porcelain_paths: Vec::new(),
             added_diff_lines: Vec::new(),
@@ -829,11 +1305,17 @@ pub enum ScopeGateViolation {
     /// (a) 스코프 glob 도메인 밖 경로
     OutOfScope { path: String },
     /// (b) 변경 파일 상한 초과
-    TooManyChangedFiles { count: usize, max_changed_files: usize },
+    TooManyChangedFiles {
+        count: usize,
+        max_changed_files: usize,
+    },
     /// (c) 금지 파일(.env·*.pem·node_modules 등)
     ForbiddenPath { path: String },
     /// (d) 추가 라인의 자격 증명·개인 홈 경로 누출 — pattern ID + 파일만 보고한다
-    Leak { pattern_id: &'static str, file: String },
+    Leak {
+        pattern_id: &'static str,
+        file: String,
+    },
 }
 
 impl ScopeGateViolation {
@@ -841,7 +1323,10 @@ impl ScopeGateViolation {
     fn describe(&self) -> String {
         match self {
             ScopeGateViolation::OutOfScope { path } => format!("out_of_scope: {path}"),
-            ScopeGateViolation::TooManyChangedFiles { count, max_changed_files } => {
+            ScopeGateViolation::TooManyChangedFiles {
+                count,
+                max_changed_files,
+            } => {
                 format!("too_many_changed_files: {count} > {max_changed_files}")
             }
             ScopeGateViolation::ForbiddenPath { path } => format!("forbidden_path: {path}"),
@@ -1019,7 +1504,13 @@ pub fn evaluate_scope_gate(input: &ScopeGateInput) -> ScopeGateVerdict {
 fn sanitize_run_id(run_id: &str) -> String {
     run_id
         .chars()
-        .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -1089,10 +1580,25 @@ mod tests {
         }
     }
 
+    fn scope_ok(sha: &str) -> PipelineEvent {
+        PipelineEvent::ScopeAndFastGateCompleted {
+            passed: true,
+            head_sha: Some(sha.to_string()),
+            fast_gate_status: FastGateStatus::SkippedNotConfigured,
+            evidence_bundle: None,
+            failure_class: None,
+            failure_signature: None,
+            summary: None,
+        }
+    }
+
     fn verdict(d: VerdictDecision) -> PipelineEvent {
         PipelineEvent::VerdictReceived {
             decision: d,
             verdict_path: ".herdr/verify/fk_t1-verdict.json".to_string(),
+            failure_class: None,
+            failure_signature: None,
+            failure_target: Some(format!("verdict {} failure", d.as_str())),
         }
     }
 
@@ -1101,11 +1607,18 @@ mod tests {
     fn happy_path_ready_pr() {
         let (state, action) = init_pipeline(&init());
         assert_eq!(state.phase, PipelinePhase::CoderRunning);
-        assert!(matches!(action, PipelineAction::SpawnCoder { attempt: 0, .. }));
+        assert!(matches!(
+            action,
+            PipelineAction::SpawnCoder { attempt: 0, .. }
+        ));
 
         let (state, action) = advance_pipeline(state, coder_ok("abc1234"));
-        assert_eq!(state.phase, PipelinePhase::VerifierRunning);
+        assert_eq!(state.phase, PipelinePhase::ScopeAndFastGateRunning);
         assert_eq!(state.head_sha.as_deref(), Some("abc1234"));
+        assert!(matches!(action, PipelineAction::RunScopeAndFastGate { .. }));
+
+        let (state, action) = advance_pipeline(state, scope_ok("abc1234"));
+        assert_eq!(state.phase, PipelinePhase::VerifierRunning);
         assert!(matches!(
             action,
             PipelineAction::SpawnVerifier { ref fork_id, ref verifier_model, .. }
@@ -1127,7 +1640,10 @@ mod tests {
         assert_eq!(state.phase, PipelinePhase::ReadyPr);
         assert_eq!(state.pr_number, Some(42));
         let (pr_number, head_sha) = match action {
-            PipelineAction::EmitReadyPr { pr_number, head_sha } => (pr_number, head_sha),
+            PipelineAction::EmitReadyPr {
+                pr_number,
+                head_sha,
+            } => (pr_number, head_sha),
             other => panic!("expected EmitReadyPr, got {other:?}"),
         };
         let signal = format!(
@@ -1148,6 +1664,7 @@ mod tests {
     fn rework_loop_then_escalate() {
         let (mut state, _) = init_pipeline(&init());
         state = advance_pipeline(state, coder_ok("s1")).0;
+        state = advance_pipeline(state, scope_ok("s1")).0;
         // rework 1회
         let (s, a) = advance_pipeline(state, verdict(VerdictDecision::Rework));
         assert_eq!(s.phase, PipelinePhase::ReworkPending);
@@ -1156,8 +1673,11 @@ mod tests {
             a,
             PipelineAction::BackpropAndRespawnCoder { attempt: 1, .. }
         ));
-        // 재스폰 coder exit 0 → VerifierRunning (ReworkPending에서도 coder 종료 수신)
+        // 재스폰 coder exit 0 → Scope/FastGate → VerifierRunning
         let (s, a) = advance_pipeline(s, coder_ok("s2"));
+        assert_eq!(s.phase, PipelinePhase::ScopeAndFastGateRunning);
+        assert!(matches!(a, PipelineAction::RunScopeAndFastGate { .. }));
+        let (s, a) = advance_pipeline(s, scope_ok("s2"));
         assert_eq!(s.phase, PipelinePhase::VerifierRunning);
         assert!(matches!(a, PipelineAction::SpawnVerifier { .. }));
         // rework 2회
@@ -1170,6 +1690,8 @@ mod tests {
         ));
         // 3번째 실패 — 예산 소진 → Escalated + WakeSubleadEscalation
         let (s, a) = advance_pipeline(s, coder_ok("s3"));
+        assert!(matches!(a, PipelineAction::RunScopeAndFastGate { .. }));
+        let (s, a) = advance_pipeline(s, scope_ok("s3"));
         let (s, a2) = advance_pipeline(s, verdict(VerdictDecision::Rework));
         assert_eq!(s.phase, PipelinePhase::Escalated);
         assert_eq!(s.attempt, 2, "소진 후 attempt 증가 없음");
@@ -1194,7 +1716,10 @@ mod tests {
         assert_eq!(s.attempt, 1);
         assert!(matches!(
             a,
-            PipelineAction::SpawnCoder { attempt: 1, feedback: Some(_) }
+            PipelineAction::SpawnCoder {
+                attempt: 1,
+                feedback: Some(_)
+            }
         ));
         // 스톨도 실패 취급
         let (s, _) = advance_pipeline(
@@ -1247,6 +1772,7 @@ mod tests {
     fn human_verdict_and_g3_fail_escalate() {
         let (mut state, _) = init_pipeline(&init());
         state = advance_pipeline(state, coder_ok("s1")).0;
+        state = advance_pipeline(state, scope_ok("s1")).0;
         let (s, a) = advance_pipeline(state, verdict(VerdictDecision::Human));
         assert_eq!(s.phase, PipelinePhase::Escalated);
         assert!(matches!(a, PipelineAction::WakeSubleadEscalation { .. }));
@@ -1254,6 +1780,7 @@ mod tests {
         // g3 pass인데 pr_number 없음 → 프로토콜 위반 에스컬레이션
         let (mut state, _) = init_pipeline(&init());
         state = advance_pipeline(state, coder_ok("s1")).0;
+        state = advance_pipeline(state, scope_ok("s1")).0;
         state = advance_pipeline(state, verdict(VerdictDecision::Pass)).0;
         let (s, a) = advance_pipeline(
             state,
@@ -1269,6 +1796,7 @@ mod tests {
         // g3 fail → 에스컬레이션 + 사유
         let (mut state, _) = init_pipeline(&init());
         state = advance_pipeline(state, coder_ok("s1")).0;
+        state = advance_pipeline(state, scope_ok("s1")).0;
         state = advance_pipeline(state, verdict(VerdictDecision::Pass)).0;
         let (s, a) = advance_pipeline(
             state,
@@ -1323,10 +1851,7 @@ mod tests {
 
         // `**` 패턴
         assert!(check_scope_glob("**/*.rs", &["a/b/c.rs"]).is_empty());
-        assert_eq!(
-            check_scope_glob("**/*.rs", &["a/b/c.ts"]).len(),
-            1
-        );
+        assert_eq!(check_scope_glob("**/*.rs", &["a/b/c.ts"]).len(), 1);
 
         // 비-glob 문자는 리터럴 — 매칭 안 되면 도메인 밖 경고
         let warns = check_scope_glob("[unclosed", &["anything.rs"]);
@@ -1334,14 +1859,20 @@ mod tests {
         assert!(warns[0].contains("anything.rs"));
 
         // 다중 glob(쉼표) — 어느 한 세그먼트에라도 걸리면 도메인 안
-        let warns = check_scope_glob("crates/*,server/*", &["crates/a/x.rs", "server/y.ts", "docs/z.md"]);
+        let warns = check_scope_glob(
+            "crates/*,server/*",
+            &["crates/a/x.rs", "server/y.ts", "docs/z.md"],
+        );
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("docs/z.md"));
         // 빈 세그먼트는 무시 + Windows 구분자 정규화
         let warns = check_scope_glob(" , crates/* ,", &["crates/a/x.rs", "docs/z.md"]);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("docs/z.md"));
-        assert!(check_scope_glob("crates/*", &["crates\\a\\x.rs"]).is_empty(), "\\ 구분자 정규화");
+        assert!(
+            check_scope_glob("crates/*", &["crates\\a\\x.rs"]).is_empty(),
+            "\\ 구분자 정규화"
+        );
     }
 
     // 5b) 프리커밋 스코프 게이트 — 순수 판정 4대 불변식 + `.herdr` 제외
@@ -1357,13 +1888,19 @@ mod tests {
                 ".herdr\\verify\\fk-seal.json".to_string(),
                 "crates\\dgate-cli\\src\\util.rs".to_string(),
             ],
-            added_diff_lines: vec![("crates/dgate-cli/src/main.rs".to_string(), "fn main() {}".to_string())],
+            added_diff_lines: vec![(
+                "crates/dgate-cli/src/main.rs".to_string(),
+                "fn main() {}".to_string(),
+            )],
         };
         let v = evaluate_scope_gate(&input);
         assert!(v.allowed, "위반: {:?}", v.violations);
         assert_eq!(
             v.stageable_paths,
-            vec!["crates/dgate-cli/src/main.rs".to_string(), "crates/dgate-cli/src/util.rs".to_string()],
+            vec![
+                "crates/dgate-cli/src/main.rs".to_string(),
+                "crates/dgate-cli/src/util.rs".to_string()
+            ],
             ".herdr는 스테이징 제외 + 정렬"
         );
         assert_eq!(v.total_changed_paths.len(), 3, "committed 1 + stageable 2");
@@ -1389,8 +1926,12 @@ mod tests {
         };
         let v = evaluate_scope_gate(&input);
         assert!(!v.allowed);
-        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope { path: "docs/plan.md".to_string() }));
-        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope { path: "server/b.ts".to_string() }));
+        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope {
+            path: "docs/plan.md".to_string()
+        }));
+        assert!(v.violations.contains(&ScopeGateViolation::OutOfScope {
+            path: "server/b.ts".to_string()
+        }));
         let msg = v.guard_message.clone().unwrap();
         assert!(msg.starts_with("[Guard] scope_gate blocked:"), "{msg}");
         assert!(msg.contains('\n'), "2행 가드 형식: {msg}");
@@ -1408,7 +1949,12 @@ mod tests {
         };
         let v = evaluate_scope_gate(&input);
         assert!(!v.allowed);
-        assert!(v.violations.contains(&ScopeGateViolation::TooManyChangedFiles { count: 6, max_changed_files: 5 }));
+        assert!(v
+            .violations
+            .contains(&ScopeGateViolation::TooManyChangedFiles {
+                count: 6,
+                max_changed_files: 5
+            }));
         // 중복 경로는 1건으로 센다(union dedup)
         let input = ScopeGateInput {
             committed_paths: paths[..5].to_vec(),
@@ -1440,7 +1986,9 @@ mod tests {
             };
             let v = evaluate_scope_gate(&input);
             assert!(!v.allowed, "금지 파일 {bad}은 차단");
-            assert!(v.violations.contains(&ScopeGateViolation::ForbiddenPath { path: bad.to_string() }));
+            assert!(v.violations.contains(&ScopeGateViolation::ForbiddenPath {
+                path: bad.to_string()
+            }));
         }
     }
 
@@ -1449,7 +1997,10 @@ mod tests {
         let leaks: Vec<(&str, &str)> = vec![
             ("private_key", "-----BEGIN RSA PRIVATE KEY-----"),
             ("aws_access_key_id", "aws_key = AKIAIOSFODNN7EXAMPLE"),
-            ("github_pat", "token = ghp_0123456789abcdefghijklmnopqrstuvwxyz"),
+            (
+                "github_pat",
+                "token = ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+            ),
             ("sk_api_key", "api: sk-0123456789abcdefghij0123456789"),
             ("npm_auth_token", "//registry.npmjs.org/:_authToken=secret"),
             ("personal_home_path", "see /Users/alice/secret/notes.md"),
@@ -1467,11 +2018,17 @@ mod tests {
             assert!(has, "패턴 {id} 미검출: {:?}", v.violations);
             let msg = v.guard_message.unwrap_or_default();
             assert!(msg.contains(&format!("pattern={id}")), "{msg}");
-            assert!(!msg.contains(line), "비밀 바이트는 가드 메시지에 미포함: {msg}");
+            assert!(
+                !msg.contains(line),
+                "비밀 바이트는 가드 메시지에 미포함: {msg}"
+            );
         }
         // github fine-grained·pcp 패턴
         for (id, line) in [
-            ("github_fine_grained_pat", "github_pat_11ABCDEFG0123456789012345678"),
+            (
+                "github_fine_grained_pat",
+                "github_pat_11ABCDEFG0123456789012345678",
+            ),
             ("pcp_token", "pcp_0123456789abcdefXYZ_w"),
         ] {
             let input = ScopeGateInput {
@@ -1484,8 +2041,14 @@ mod tests {
         let ok = ScopeGateInput {
             added_diff_lines: vec![
                 ("src/a.rs".to_string(), "let x = 1; // sk-short".to_string()),
-                ("src/a.rs".to_string(), "path = \"/usr/local/share\"".to_string()),
-                (".herdr/context/fk-map.md".to_string(), "leak ghp_0123456789abcdefghijklmnopqrstuvwxyz here".to_string()),
+                (
+                    "src/a.rs".to_string(),
+                    "path = \"/usr/local/share\"".to_string(),
+                ),
+                (
+                    ".herdr/context/fk-map.md".to_string(),
+                    "leak ghp_0123456789abcdefghijklmnopqrstuvwxyz here".to_string(),
+                ),
             ],
             ..Default::default()
         };
@@ -1544,7 +2107,10 @@ mod tests {
             next.context_map_path.as_deref(),
             Some(".herdr/context/fk_t1-map.md")
         );
-        assert!(matches!(next_action, PipelineAction::SpawnCoder { attempt: 0, .. }));
+        assert!(matches!(
+            next_action,
+            PipelineAction::SpawnCoder { attempt: 0, .. }
+        ));
 
         // 실패/스톨 → 에스컬레이션 없이 fail-open으로 CoderRunning 전이
         let (fallback, fb_action) = advance_pipeline(
@@ -1557,7 +2123,10 @@ mod tests {
         );
         assert_eq!(fallback.phase, PipelinePhase::CoderRunning);
         assert_eq!(fallback.context_map_path, None);
-        assert!(matches!(fb_action, PipelineAction::SpawnCoder { attempt: 0, .. }));
+        assert!(matches!(
+            fb_action,
+            PipelineAction::SpawnCoder { attempt: 0, .. }
+        ));
     }
 
     // 8) 브리프 코드 앵커 판별 — 파일:줄번호 / Context Pack / 소스 파일 2건+
@@ -1566,13 +2135,15 @@ mod tests {
         let vague = "## Standards\n깔끔하게 구현\n## Spec\n홈 검색 UX를 개선한다.\n## Merge Danger\ndoor: two-way\nblast_radius: 홈 검색 화면\n";
         assert!(!brief_has_code_anchors(vague));
 
-        let with_line_anchor = "## Spec\n`HomeCatalogView.vue:120-185` 의 검색 디바운스를 수정한다.\n";
+        let with_line_anchor =
+            "## Spec\n`HomeCatalogView.vue:120-185` 의 검색 디바운스를 수정한다.\n";
         assert!(brief_has_code_anchors(with_line_anchor));
 
         let with_context_pack = "## Context Pack\n- 핵심 함수 위치 요약\n";
         assert!(brief_has_code_anchors(with_context_pack));
 
-        let with_two_paths = "## Spec\n수정 대상: `src/views/HomeCatalogView.vue`, `src/composables/useSearch.ts`\n";
+        let with_two_paths =
+            "## Spec\n수정 대상: `src/views/HomeCatalogView.vue`, `src/composables/useSearch.ts`\n";
         assert!(brief_has_code_anchors(with_two_paths));
 
         // `.herdr/` 메타 파일 경로는 코드 앵커로 치지 않는다
@@ -1586,10 +2157,14 @@ mod tests {
         let mut cfg = init();
         cfg.explore_skip_reason = Some("anchors_present".to_string());
         let (mut state, _) = init_pipeline(&cfg);
-        assert_eq!(state.explore_skip_reason.as_deref(), Some("anchors_present"));
+        assert_eq!(
+            state.explore_skip_reason.as_deref(),
+            Some("anchors_present")
+        );
         assert!(state.history[0].ts_ms.is_some());
 
         state = advance_pipeline(state, coder_ok("abc")).0;
+        state = advance_pipeline(state, scope_ok("abc")).0;
         state = advance_pipeline(state, verdict(VerdictDecision::Pass)).0;
         state = advance_pipeline(
             state,
@@ -1603,7 +2178,7 @@ mod tests {
         // 종결 후 무시 이벤트(action="none")는 0토큰 핸드오프 카운트에서 제외
         state = advance_pipeline(state, coder_ok("ignored")).0;
         assert!(state.history.iter().all(|t| t.ts_ms.is_some()));
-        assert_eq!(state.zero_token_transitions(None, None), 4);
+        assert_eq!(state.zero_token_transitions(None, None), 5);
         assert_eq!(state.zero_token_transitions(Some(i64::MAX), None), 0);
 
         // 레거시 JSON(ts_ms·explore_skip_reason 미포함)도 무오류 역직렬화
@@ -1626,7 +2201,340 @@ mod tests {
         let parsed: PipelineState = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.explore_skip_reason, None);
         assert_eq!(parsed.history[0].ts_ms, None);
+        assert!(parsed.same_cause_streak.is_empty());
+        assert_eq!(parsed.last_failure_signature, None);
+        assert_eq!(parsed.last_failure_class, None);
+        assert_eq!(parsed.redesign_count, 0);
+        assert_eq!(parsed.max_redesigns, DEFAULT_MAX_REDESIGNS);
+        assert_eq!(parsed.last_evidence_bundle, None);
+        assert_eq!(parsed.coder_base_head, None);
         assert_eq!(parsed.zero_token_transitions(Some(1_000), Some(2_000)), 2);
         assert_eq!(parsed.zero_token_transitions(Some(3_000), Some(2_000)), 0);
+    }
+
+    fn scope_fail(signature: &str, class: VerificationFailureClass) -> PipelineEvent {
+        PipelineEvent::ScopeAndFastGateCompleted {
+            passed: false,
+            head_sha: None,
+            fast_gate_status: FastGateStatus::Failed,
+            evidence_bundle: None,
+            failure_class: Some(class),
+            failure_signature: Some(signature.to_string()),
+            summary: Some(format!("failure {signature}")),
+        }
+    }
+
+    fn valid_redesign_artifact() -> HypothesisRedesignArtifact {
+        HypothesisRedesignArtifact {
+            schema_version: 1,
+            root_cause_hypothesis: "cache key가 원인".to_string(),
+            rejected_approach: "같은 캐시 경로만 반복 수정".to_string(),
+            new_approach: "키 생성 계약부터 다시 계산".to_string(),
+            proposed_files: vec!["src/cache.rs".to_string()],
+            requires_scope_expansion: false,
+        }
+    }
+
+    // 10) canonical signature·ScopeCheck 재진입 — exact hash만 hard gate 권한을 갖고,
+    //     재설계 산출물의 범위 확장/스코프 외 파일은 fail-closed다.
+    #[test]
+    fn canonical_signature_and_redesign_scopecheck() {
+        let a = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            " cargo test ",
+            "src\\cache.rs FAIL abc1234",
+        );
+        let b = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "cargo   test",
+            "src/cache.rs   fail abc1234",
+        );
+        assert_eq!(a, b, "공백·케이스·경로 구분자 정규화 후 동일 서명");
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        let other = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "cargo test",
+            "src/cache.rs different failure abc1234",
+        );
+        assert_ne!(a, other, "인과적 대상이 다르면 exact 서명도 달라야 함");
+
+        let art = valid_redesign_artifact();
+        assert!(validate_redesign_artifact(&art, Some("src/**"), 5).is_ok());
+        let mut expand = art.clone();
+        expand.requires_scope_expansion = true;
+        let err = validate_redesign_artifact(&expand, Some("src/**"), 5).unwrap_err();
+        assert!(err.contains("requires_scope_expansion"), "{err}");
+        let mut outside = art.clone();
+        outside.proposed_files = vec!["docs/plan.md".to_string()];
+        let err = validate_redesign_artifact(&outside, Some("src/**"), 5).unwrap_err();
+        assert!(err.contains("out_of_scope"), "{err}");
+        let mut too_many = art.clone();
+        too_many.proposed_files = (0..6).map(|i| format!("src/f{i}.rs")).collect();
+        let err = validate_redesign_artifact(&too_many, Some("src/**"), 5).unwrap_err();
+        assert!(err.contains("상한"), "{err}");
+    }
+
+    // 11) 동일 exact signature 2연속 → HypothesisRedesign, 성공 시 streak/서명 초화와 bounded 재스폰.
+    #[test]
+    fn same_signature_twice_triggers_redesign_and_success_resets_streak() {
+        let sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "cache contract failure",
+        );
+        let (mut state, _) = init_pipeline(&init());
+        state = advance_pipeline(state, coder_ok("s1")).0;
+
+        let (state, action) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(state.phase, PipelinePhase::ReworkPending);
+        assert_eq!(state.attempt, 1);
+        assert!(matches!(
+            action,
+            PipelineAction::SpawnCoder { attempt: 1, .. }
+        ));
+        assert_eq!(state.same_cause_streak.get(&sig), Some(&1));
+
+        let state = advance_pipeline(state, coder_ok("s2")).0;
+        let (state, action) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(state.phase, PipelinePhase::HypothesisRedesignRunning);
+        assert_eq!(state.attempt, 1, "재설계 분기는 attempt를 소비하지 않는다");
+        match action {
+            PipelineAction::SpawnHypothesisRedesign {
+                failure_signature,
+                failure_class,
+                ..
+            } => {
+                assert_eq!(failure_signature, sig);
+                assert_eq!(failure_class, VerificationFailureClass::TestFail);
+            }
+            other => panic!("expected SpawnHypothesisRedesign, got {other:?}"),
+        }
+
+        let (state, action) = advance_pipeline(
+            state,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: true,
+                artifact_path: Some(".herdr/verify/redesign-fk_t1-r1.json".to_string()),
+                artifact: Some(valid_redesign_artifact()),
+                max_changed_files: Some(99), // 상태머신 내부에서 5로 클램프돼도 유효 파일 1건은 통과
+                reason: None,
+            },
+        );
+        assert_eq!(state.phase, PipelinePhase::ReworkPending);
+        assert_eq!(state.redesign_count, 1);
+        assert!(state.same_cause_streak.is_empty());
+        assert_eq!(state.last_failure_signature, None);
+        assert_eq!(state.attempt, 2);
+        match action {
+            PipelineAction::SpawnCoder { attempt, feedback } => {
+                assert_eq!(attempt, 2);
+                let fb = feedback.unwrap_or_default();
+                assert!(fb.contains("cache key가 원인"), "{fb}");
+                assert!(fb.contains("같은 캐시 경로만 반복 수정"), "{fb}");
+                assert!(fb.contains("src/cache.rs"), "{fb}");
+            }
+            other => panic!("expected redesigned SpawnCoder, got {other:?}"),
+        }
+    }
+
+    // 12) env_flake는 streak를 바꾸지 않지만 직전 signature를 보존해 A→flake→A도 2연속으로 본다.
+    #[test]
+    fn env_flake_preserves_prior_same_cause_streak() {
+        let mut cfg = init();
+        cfg.max_reworks = 4;
+        let sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "same cache failure",
+        );
+        let flake_sig = canonical_failure_signature(
+            VerificationFailureClass::EnvFlake,
+            "fast_gate",
+            "network timeout",
+        );
+        let (mut state, _) = init_pipeline(&cfg);
+        state = advance_pipeline(state, coder_ok("s1")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(state.same_cause_streak.get(&sig), Some(&1));
+
+        let state = advance_pipeline(state, coder_ok("s2")).0;
+        let (state, _) = advance_pipeline(
+            state,
+            scope_fail(&flake_sig, VerificationFailureClass::EnvFlake),
+        );
+        assert_eq!(state.phase, PipelinePhase::ReworkPending);
+        assert_eq!(state.attempt, 2);
+        assert_eq!(
+            state.same_cause_streak.get(&sig),
+            Some(&1),
+            "flake는 기존 streak 미갱신"
+        );
+        assert!(!state.same_cause_streak.contains_key(&flake_sig));
+        assert_eq!(state.last_failure_signature.as_deref(), Some(sig.as_str()));
+
+        let state = advance_pipeline(state, coder_ok("s3")).0;
+        let (state, action) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(state.phase, PipelinePhase::HypothesisRedesignRunning);
+        assert_eq!(
+            state.same_cause_streak.get(&sig),
+            Some(&2),
+            "A→flake→A는 2연속"
+        );
+        assert!(matches!(
+            action,
+            PipelineAction::SpawnHypothesisRedesign { .. }
+        ));
+    }
+
+    // 13) 재설계 후 시도 상한 — 기본 max_reworks=2는 새 원인 1회 실패만으로 cap 에스컬레이션.
+    #[test]
+    fn post_redesign_rework_cap_exceeded_by_default() {
+        let sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "same cache failure",
+        );
+        let new_sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "new independent failure",
+        );
+        let (mut state, _) = init_pipeline(&init());
+        state = advance_pipeline(state, coder_ok("s1")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let state = advance_pipeline(state, coder_ok("s2")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let (state, _) = advance_pipeline(
+            state,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: true,
+                artifact_path: None,
+                artifact: Some(valid_redesign_artifact()),
+                max_changed_files: None,
+                reason: None,
+            },
+        );
+        assert_eq!(state.attempt, 2);
+
+        let state = advance_pipeline(state, coder_ok("s3")).0;
+        let (state, action) = advance_pipeline(
+            state,
+            scope_fail(&new_sig, VerificationFailureClass::TestFail),
+        );
+        assert_eq!(state.phase, PipelinePhase::Escalated);
+        let reason = state.escalation_reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("post_redesign_rework_cap_exceeded"),
+            "{reason}"
+        );
+        assert!(matches!(
+            action,
+            PipelineAction::WakeSubleadEscalation { .. }
+        ));
+    }
+
+    // 14) max_reworks=3에서는 재설계 후 동일 서명 2회가 다시 연속되어 repeat_same_cause로 종료한다.
+    #[test]
+    fn repeat_same_cause_after_redesign_escalates_without_infinite_loop() {
+        let mut cfg = init();
+        cfg.max_reworks = 3;
+        let sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "same cache failure",
+        );
+        let (mut state, _) = init_pipeline(&cfg);
+        state = advance_pipeline(state, coder_ok("s1")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let state = advance_pipeline(state, coder_ok("s2")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let (state, _) = advance_pipeline(
+            state,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: true,
+                artifact_path: None,
+                artifact: Some(valid_redesign_artifact()),
+                max_changed_files: None,
+                reason: None,
+            },
+        );
+        assert_eq!(state.redesign_count, 1);
+        assert_eq!(state.attempt, 2);
+
+        let state = advance_pipeline(state, coder_ok("s3")).0;
+        let (state, action) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(
+            state.phase,
+            PipelinePhase::ReworkPending,
+            "첫 재실패는 streak=1로 재작업"
+        );
+        assert_eq!(state.attempt, 3);
+        assert!(matches!(
+            action,
+            PipelineAction::SpawnCoder { attempt: 3, .. }
+        ));
+
+        let state = advance_pipeline(state, coder_ok("s4")).0;
+        let (state, action) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        assert_eq!(state.phase, PipelinePhase::Escalated);
+        let reason = state.escalation_reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("repeat_same_cause_after_redesign"),
+            "{reason}"
+        );
+        assert!(matches!(
+            action,
+            PipelineAction::WakeSubleadEscalation { .. }
+        ));
+    }
+
+    // 15) 재설계 성공으로 보이더라도 ScopeCheck 재진입을 통과하지 못하면 즉시 에스컬레이션.
+    #[test]
+    fn redesign_success_is_scopechecked_inside_advance_pipeline() {
+        let sig = canonical_failure_signature(
+            VerificationFailureClass::TestFail,
+            "fast_gate",
+            "same cache failure",
+        );
+        let (mut state, _) = init_pipeline(&init());
+        state = advance_pipeline(state, coder_ok("s1")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let state = advance_pipeline(state, coder_ok("s2")).0;
+        let (state, _) =
+            advance_pipeline(state, scope_fail(&sig, VerificationFailureClass::TestFail));
+        let mut bad = valid_redesign_artifact();
+        bad.requires_scope_expansion = true;
+        let (state, action) = advance_pipeline(
+            state,
+            PipelineEvent::HypothesisRedesignCompleted {
+                passed: true,
+                artifact_path: None,
+                artifact: Some(bad),
+                max_changed_files: None,
+                reason: None,
+            },
+        );
+        assert_eq!(state.phase, PipelinePhase::Escalated);
+        let reason = state.escalation_reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("redesign_scope_check_failed"),
+            "{reason}"
+        );
+        assert!(matches!(
+            action,
+            PipelineAction::WakeSubleadEscalation { .. }
+        ));
     }
 }
