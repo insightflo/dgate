@@ -333,10 +333,14 @@ The exhaustive per-variable manual is [docs/reference/environment-variables.md](
 | Variable | Purpose |
 | :--- | :--- |
 | `DECISION_API` | `off` (default, zero network) · `shadow` (parallel evaluation only) · `on` (cold-start `basis:prior` application behind hard guards) |
-| `GEMINI_DECISION_API_KEY` | Decision API key sent only in the `x-goog-api-key` header; missing/blank key forces `DECISION_API=off` |
-| `DECISION_API_BASE_URL` | Endpoint override (default `https://generativelanguage.googleapis.com`) |
-| `DECISION_API_MODEL` | Model override (default `gemini-decision-1`) |
-| `DECISION_API_TIMEOUT_MS` | Request timeout in ms (default `3000`, clamped to `50–30000`) |
+| `GEMINI_DECISION_API_KEY` | Primary Google Decision API key sent only in the `x-goog-api-key` header; if both primary and fallback keys are missing/blank, forces `DECISION_API=off` |
+| `DECISION_API_BASE_URL` | Primary endpoint override (default `https://generativelanguage.googleapis.com`) |
+| `DECISION_API_MODEL` | Primary model override (default `gemini-decision-2`) |
+| `DECISION_API_TIMEOUT_MS` | Primary request timeout in ms (default `3000`, clamped to `50–30000`) |
+| `TYPESAFE_API_KEY` | Optional TypeSafe Jev fallback key (`JEV_API_KEY` alias), sent only in `Authorization: Bearer`; automatically activates if `gemini-decision-2` fails (or standalone when primary key is unset) |
+| `DECISION_API_FALLBACK_BASE_URL` | Fallback endpoint override (default `https://api.typesafe.ai/v1/systemone`) |
+| `DECISION_API_FALLBACK_MODEL` | Fallback model override (default `jev-latest`) |
+| `DECISION_API_FALLBACK_TIMEOUT_MS` | Fallback request timeout in ms (defaults to `DECISION_API_TIMEOUT_MS`, clamped to `50–30000`) |
 
 ### Guard & Role
 

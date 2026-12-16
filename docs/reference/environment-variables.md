@@ -45,10 +45,14 @@ The Decision API is optional. The default is fully local EWMA statistics with no
 | Variable | Type | Default when unset | Valid values / parsing | Meaning |
 |---|---|---|---|---|
 | `DECISION_API` | mode string | `off` | `off`, `shadow`, `on` | Selects external decision evaluation. Anything other than the three exact values resolves to `off`. `--decision-api` on `dg route`/`dg dispatch` overrides this variable for that invocation. |
-| `GEMINI_DECISION_API_KEY` | secret string | unset | non-empty secret | API key for the optional service. If this is missing or blank, requested `shadow` or `on` modes are downgraded to `off`; no request is made and no cost is incurred. |
-| `DECISION_API_BASE_URL` | URL | `https://generativelanguage.googleapis.com` | URL; trailing slashes removed | Endpoint base for the decisions REST API. Authentication is sent only in the `x-goog-api-key` header, never in a URL query string. |
-| `DECISION_API_MODEL` | model name | `gemini-decision-1` | non-empty string | Decision model identifier. Blank values fall back to the default model. |
-| `DECISION_API_TIMEOUT_MS` | integer milliseconds | `3000` | integer prefix; clamped to `50..30000` | Network timeout for a decision request. Values outside the range are clamped; unparseable values use the default. |
+| `GEMINI_DECISION_API_KEY` | secret string | unset | non-empty secret | Primary Google Decision API key. If both primary and fallback (`TYPESAFE_API_KEY`/`JEV_API_KEY`) keys are missing or blank, requested `shadow` or `on` modes are downgraded to `off`; no request is made and no cost is incurred. |
+| `DECISION_API_BASE_URL` | URL | `https://generativelanguage.googleapis.com` | URL; trailing slashes removed | Endpoint base for the primary decisions REST API (`/v1beta/decisions`). Authentication is sent only in the `x-goog-api-key` header, never in a URL query string. |
+| `DECISION_API_MODEL` | model name | `gemini-decision-2` | non-empty string | Primary decision model identifier. Blank values fall back to the default model. |
+| `DECISION_API_TIMEOUT_MS` | integer milliseconds | `3000` | integer prefix; clamped to `50..30000` | Network timeout for a primary decision request. Values outside the range are clamped; unparseable values use the default. |
+| `TYPESAFE_API_KEY` | secret string | unset | non-empty secret | Optional TypeSafe Jev fallback API key (`JEV_API_KEY` accepted as alias). Sent only in the `Authorization: Bearer` header. Automatically used when primary fails (HTTP error, 429/402, timeout, invalid response), or directly if primary key is unset. |
+| `DECISION_API_FALLBACK_BASE_URL` | URL | `https://api.typesafe.ai/v1/systemone` | URL; trailing slashes removed | Endpoint URL/base for the TypeSafe Jev fallback API (`/v1/systemone`). |
+| `DECISION_API_FALLBACK_MODEL` | model name | `jev-latest` | non-empty string | Fallback decision model identifier. Blank values fall back to `jev-latest`. |
+| `DECISION_API_FALLBACK_TIMEOUT_MS` | integer milliseconds | inherits `DECISION_API_TIMEOUT_MS` | integer prefix; clamped to `50..30000` | Network timeout for the fallback decision request. |
 
 Security contract:
 

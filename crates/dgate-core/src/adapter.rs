@@ -1,14 +1,21 @@
-//! `gemini-decision-1` REST 어댑터 + 모드별 적용 정책 — `src/decision/adapter.ts` 포팅.
+//! `gemini-decision-2` 우선 + TypeSafe `jev-latest` 자동 폴백 REST 어댑터 + 모드별 적용 정책.
 //!
-//! 목적: 콜드스타트(`basis='prior'`) 앞단 분류에 외부 Decision 모델(`POST /v1beta/decisions`)
-//! 결과를 `off | shadow | on` 3단계로 접목한다. `off`는 로컬 EWMA 완결(네트워크 0),
-//! `shadow`는 병행 호출 후 가상 판정만 기록(적용 0), `on`은 하드 안전 가드를 통과한
-//! API 판정을 실제 적용한다.
+//! 목적: 콜드스타트(`basis='prior'`) 앞단 분류에 외부 Decision 모델 결과를 `off | shadow | on`
+//! 3단계로 접목한다.
+//! - Primary: Google Gemini Decision API (`POST /v1beta/decisions`, 기본 `gemini-decision-2`,
+//!   `x-goog-api-key` 헤더 인증).
+//! - Fallback: TypeSafe Jev SystemOne API (`POST /v1/systemone`, 기본 `jev-latest`,
+//!   `Authorization: Bearer` 헤더 인증). Primary가 HTTP 오류·429/402·타임아웃·파싱 오류로
+//!   실패하면 자동 폴백한다. Primary 키가 없고 `TYPESAFE_API_KEY`/`JEV_API_KEY`만 있으면
+//!   Jev 단독으로도 동작한다.
+//! - `off`는 로컬 EWMA 완결(네트워크 0), `shadow`는 병행 호출 후 가상 판정만 기록(적용 0),
+//!   `on`은 하드 안전 가드를 통과한 API 판정을 실제 적용한다.
 //!
 //! 주의:
-//! - 인증은 `x-goog-api-key` 헤더 전용 — URL `?key=` 쿼리 절대 금지, 키는 로그·반환·
-//!   DB 어디에도 기록하지 않는다(오류 문자열은 `redact_secrets` + 명시 키 스크럽 2중 적용).
-//! - `GEMINI_DECISION_API_KEY` 부재·공백이면 `shadow`/`on` 요청도 `off`로 강등(무비용·무I/O).
+//! - 인증은 헤더 전용(`x-goog-api-key` / `Authorization: Bearer`) — URL `?key=` 쿼리 절대 금지,
+//!   키는 로그·반환·DB 어디에도 기록하지 않는다(오류 문자열은 `redact_secrets` + 모든 설정 키 스크럽 2중 적용).
+//! - `GEMINI_DECISION_API_KEY`와 `TYPESAFE_API_KEY`/`JEV_API_KEY`가 모두 부재·공백이면
+//!   `shadow`/`on` 요청도 `off`로 강등(무비용·무I/O).
 //! - `on` 모드도 `basis='measured'`이면 `force_api_eval` 없이는 API를 호출하지 않는다.
 //! - 하드 안전 가드는 절대 우회 불가: `sharp_eligible`·`escalate_risk`(상향만)·`forced_split`.
 //! - 모든 네트워크·타임아웃·HTTP·JSON·스키마 오류는 fail-safe: 패닉 없이 구조화 실패
@@ -72,8 +79,18 @@ pub struct DecisionApiConfig {
     pub api_key: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionFallbackConfig {
+    pub base_url: String,
+    pub model: String,
+    pub timeout_ms: u64,
+    pub api_key: String,
+}
+
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
-pub const DEFAULT_MODEL: &str = "gemini-decision-1";
+pub const DEFAULT_MODEL: &str = "gemini-decision-2";
+pub const DEFAULT_FALLBACK_BASE_URL: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DEFAULT_FALLBACK_MODEL: &str = "jev-latest";
 pub const DEFAULT_TIMEOUT_MS: u64 = 3000;
 pub const TIMEOUT_MIN_MS: u64 = 50;
 pub const TIMEOUT_MAX_MS: u64 = 30000;
@@ -84,8 +101,41 @@ pub const CONTEXT_MAX_CHARS: usize = 4000;
 /// 오류 문자열 상한
 pub const ERROR_MAX_CHARS: usize = 240;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn env_get<'a>(env: &'a EnvMap, key: &str) -> Option<&'a str> {
     env.get(key).map(String::as_str)
+}
+
+fn env_nonempty<'a>(env: &'a EnvMap, key: &str) -> Option<&'a str> {
+    env_get(env, key).map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn resolve_timeout_ms(env: &EnvMap, key: &str, default_ms: u64) -> u64 {
+    env_get(env, key)
+        .and_then(parse_int_prefix)
+        .map(|t| (t.max(TIMEOUT_MIN_MS as i64)).min(TIMEOUT_MAX_MS as i64) as u64)
+        .unwrap_or(default_ms)
+}
+
+fn google_decisions_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1beta/decisions") {
+        trimmed.to_string()
+    } else {
+        format!("{}/v1beta/decisions", trimmed)
+    }
+}
+
+fn typesafe_systemone_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1/systemone") {
+        trimmed.to_string()
+    } else {
+        format!("{}/v1/systemone", trimmed)
+    }
 }
 
 /// JS `parseInt` 근사 — 선행 정수부만 취급(후행 쓰레기 무시), 실패 시 None
@@ -112,22 +162,38 @@ pub fn resolve_decision_api_config(env: &EnvMap) -> DecisionApiConfig {
         .trim()
         .trim_end_matches('/')
         .to_string();
-    let model = match env_get(env, "DECISION_API_MODEL").map(str::trim) {
-        Some(m) if !m.is_empty() => m.to_string(),
-        _ => DEFAULT_MODEL.to_string(),
-    };
-    let timeout_ms = env_get(env, "DECISION_API_TIMEOUT_MS")
-        .and_then(parse_int_prefix)
-        .map(|t| (t.max(TIMEOUT_MIN_MS as i64)).min(TIMEOUT_MAX_MS as i64) as u64)
-        .unwrap_or(DEFAULT_TIMEOUT_MS);
-    let api_key = env_get(env, "GEMINI_DECISION_API_KEY").map(str::trim).unwrap_or("").to_string();
+    let model = env_nonempty(env, "DECISION_API_MODEL")
+        .unwrap_or(DEFAULT_MODEL)
+        .to_string();
+    let timeout_ms = resolve_timeout_ms(env, "DECISION_API_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
+    let api_key = env_nonempty(env, "GEMINI_DECISION_API_KEY")
+        .unwrap_or("")
+        .to_string();
     DecisionApiConfig { base_url, model, timeout_ms, api_key }
+}
+
+pub fn resolve_decision_fallback_config(env: &EnvMap) -> DecisionFallbackConfig {
+    let primary_timeout = resolve_timeout_ms(env, "DECISION_API_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
+    let base_url = env_nonempty(env, "DECISION_API_FALLBACK_BASE_URL")
+        .unwrap_or(DEFAULT_FALLBACK_BASE_URL)
+        .trim_end_matches('/')
+        .to_string();
+    let model = env_nonempty(env, "DECISION_API_FALLBACK_MODEL")
+        .unwrap_or(DEFAULT_FALLBACK_MODEL)
+        .to_string();
+    let timeout_ms = resolve_timeout_ms(env, "DECISION_API_FALLBACK_TIMEOUT_MS", primary_timeout);
+    let api_key = env_nonempty(env, "TYPESAFE_API_KEY")
+        .or_else(|| env_nonempty(env, "JEV_API_KEY"))
+        .unwrap_or("")
+        .to_string();
+    DecisionFallbackConfig { base_url, model, timeout_ms, api_key }
 }
 
 /// `DECISION_API` 파싱 + 무키 강등 규칙.
 /// - `override_mode`가 주어지면(`--decision-api` CLI 값) 그 값을 우선한다.
 /// - 정상값(`shadow`|`on`)이 아니면 `off`.
-/// - `shadow`/`on`이어도 `GEMINI_DECISION_API_KEY` 부재·공백 시 `off` (네트워크 I/O·비용 0).
+/// - `shadow`/`on`이어도 primary(`GEMINI_DECISION_API_KEY`)와 fallback(`TYPESAFE_API_KEY`/`JEV_API_KEY`)
+///   키가 모두 부재·공백이면 `off`로 강등한다(네트워크 I/O·비용 0).
 pub fn parse_decision_api_mode(env: &EnvMap, override_mode: Option<DecisionApiMode>) -> DecisionApiMode {
     let raw = match override_mode {
         Some(m) => m.as_str().to_string(),
@@ -140,9 +206,13 @@ pub fn parse_decision_api_mode(env: &EnvMap, override_mode: Option<DecisionApiMo
     if mode == DecisionApiMode::Off {
         return DecisionApiMode::Off;
     }
-    match env_get(env, "GEMINI_DECISION_API_KEY").map(str::trim) {
-        Some(key) if !key.is_empty() => mode,
-        _ => DecisionApiMode::Off,
+    let has_primary = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
+    let has_fallback = env_nonempty(env, "TYPESAFE_API_KEY").is_some()
+        || env_nonempty(env, "JEV_API_KEY").is_some();
+    if has_primary || has_fallback {
+        mode
+    } else {
+        DecisionApiMode::Off
     }
 }
 
@@ -213,7 +283,23 @@ pub fn build_decision_prompt_input(input: &DecisionAdapterInput) -> String {
     lines.join("\n")
 }
 
-/// 공식 Decisions REST 질문 스키마 — noul criteria는 live 검증된
+const SHOULD_FAST_PATH_INSTRUCTIONS: &str = "Estimate the probability that this step succeeds cleanly on a single-turn fast-path without multi-step orchestration.";
+const SHOULD_FAST_PATH_TRUE_DESC: &str = "Simple, bounded, read-only or low-risk operation with high likelihood of first-try success.";
+const SHOULD_FAST_PATH_FALSE_DESC: &str = "Ambiguous, write-heavy, high-risk, multi-file, or error-prone operation requiring structured planning or verification.";
+
+fn risk_tier_question() -> Value {
+    json!({
+        "type": "choice",
+        "instructions": "Classify the operational risk tier of this operation.",
+        "criteria": {
+            "low": "Read-only inspection, search, or isolated non-destructive check.",
+            "medium": "Bounded single-file edit, local config change, or moderate blast radius.",
+            "high": "Multi-file refactor, migration, security/auth change, deployment, or destructive action."
+        }
+    })
+}
+
+/// 공식 Google Decisions REST 질문 스키마 — noul criteria는 live 검증된
 /// `true_description`/`false_description` 키만 쓴다('true'/'false' 금지).
 pub fn build_decision_request_body(model: &str, prompt_input: &str) -> Value {
     json!({
@@ -222,21 +308,33 @@ pub fn build_decision_request_body(model: &str, prompt_input: &str) -> Value {
         "questions": {
             "should_fast_path": {
                 "type": "noul",
-                "instructions": "Estimate the probability that this step succeeds cleanly on a single-turn fast-path without multi-step orchestration.",
+                "instructions": SHOULD_FAST_PATH_INSTRUCTIONS,
                 "criteria": {
-                    "true_description": "Simple, bounded, read-only or low-risk operation with high likelihood of first-try success.",
-                    "false_description": "Ambiguous, write-heavy, high-risk, multi-file, or error-prone operation requiring structured planning or verification."
+                    "true_description": SHOULD_FAST_PATH_TRUE_DESC,
+                    "false_description": SHOULD_FAST_PATH_FALSE_DESC
                 }
             },
-            "risk_tier": {
-                "type": "choice",
-                "instructions": "Classify the operational risk tier of this operation.",
+            "risk_tier": risk_tier_question()
+        }
+    })
+}
+
+/// TypeSafe Jev SystemOne (`POST /v1/systemone`) 질문 스키마 — `state` 필드와
+/// live 검증된 `true`/`false` noul criteria 키를 사용한다.
+pub fn build_jev_request_body(model: &str, prompt_input: &str) -> Value {
+    json!({
+        "model": model,
+        "state": prompt_input,
+        "questions": {
+            "should_fast_path": {
+                "type": "noul",
+                "instructions": SHOULD_FAST_PATH_INSTRUCTIONS,
                 "criteria": {
-                    "low": "Read-only inspection, search, or isolated non-destructive check.",
-                    "medium": "Bounded single-file edit, local config change, or moderate blast radius.",
-                    "high": "Multi-file refactor, migration, security/auth change, deployment, or destructive action."
+                    "true": SHOULD_FAST_PATH_TRUE_DESC,
+                    "false": SHOULD_FAST_PATH_FALSE_DESC
                 }
-            }
+            },
+            "risk_tier": risk_tier_question()
         }
     })
 }
@@ -255,6 +353,12 @@ pub struct DecisionApiDetailedResult {
     pub latency_ms: u64,
     pub model: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -289,7 +393,10 @@ fn as_integer(v: Option<&Value>) -> Option<i64> {
 
 /// `answers.should_fast_path.noul` 필수 유효성 + 선택 필드 추출.
 /// noul이 유한수가 아니면 오류를 반환한다(호출자가 `ok:false`로 변환).
-fn parse_decision_api_answers(data: &Value) -> Result<DecisionApiDetailedResult, String> {
+fn parse_decision_api_answers(
+    data: &Value,
+    price_per_m: Option<f64>,
+) -> Result<DecisionApiDetailedResult, String> {
     let root = data.as_object();
     let answers = as_record(root.and_then(|r| r.get("answers")));
     let sfp = as_record(answers.and_then(|a| a.get("should_fast_path")));
@@ -316,7 +423,11 @@ fn parse_decision_api_answers(data: &Value) -> Result<DecisionApiDetailedResult,
         .or_else(|| usage_meta.and_then(|u| u.get("total_input_tokens")))
         .filter(|v| !v.is_null());
     let input_tokens = as_integer(it).filter(|t| *t >= 0);
-    let cost_usd = input_tokens.map(|t| round8(t as f64 * INPUT_TOKEN_PRICE_PER_M / 1_000_000.0));
+    let cost_usd = match (input_tokens, price_per_m) {
+        (Some(t), Some(rate)) => Some(round8(t as f64 * rate / 1_000_000.0)),
+        _ => None,
+    };
+    let cost_status = if cost_usd.is_some() { CostStatus::Estimated } else { CostStatus::Unknown };
     Ok(DecisionApiDetailedResult {
         ok: true,
         p: Some(noul.clamp(0.01, 0.99)),
@@ -324,10 +435,13 @@ fn parse_decision_api_answers(data: &Value) -> Result<DecisionApiDetailedResult,
         risk_tier,
         input_tokens,
         cost_usd,
-        cost_status: if input_tokens.is_some() { CostStatus::Estimated } else { CostStatus::Unknown },
+        cost_status,
         latency_ms: 0,
         model: String::new(),
         error: None,
+        fallback_used: false,
+        fallback_from: None,
+        fallback_error: None,
     })
 }
 
@@ -366,8 +480,16 @@ fn scrub_api_key(text: &str, api_key: &str) -> String {
     out
 }
 
+fn sanitize_api_error_keys(msg: &str, api_keys: &[&str]) -> String {
+    let mut scrubbed = msg.to_string();
+    for key in api_keys {
+        scrubbed = scrub_api_key(&scrubbed, key);
+    }
+    redact_secrets(&scrubbed).chars().take(ERROR_MAX_CHARS).collect()
+}
+
 fn sanitize_api_error(msg: &str, api_key: &str) -> String {
-    redact_secrets(&scrub_api_key(msg, api_key)).chars().take(ERROR_MAX_CHARS).collect()
+    sanitize_api_error_keys(msg, &[api_key])
 }
 
 // ---------- 어댑터 구현 ----------
@@ -414,6 +536,9 @@ impl DecisionAdapter for GeminiDecisionAdapter {
             latency_ms: started.elapsed().as_millis() as u64,
             model: model.clone(),
             error: Some(sanitize_api_error(&msg, api_key)),
+            fallback_used: false,
+            fallback_from: None,
+            fallback_error: None,
         };
         let body = match serde_json::to_string(&build_decision_request_body(model, &build_decision_prompt_input(input))) {
             Ok(b) => b,
@@ -421,7 +546,7 @@ impl DecisionAdapter for GeminiDecisionAdapter {
         };
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(*timeout_ms)).build();
         let outcome = agent
-            .post(&format!("{}/v1beta/decisions", base_url))
+            .post(&google_decisions_endpoint(base_url))
             .set("Content-Type", "application/json")
             .set("x-goog-api-key", api_key)
             .send_string(&body);
@@ -441,7 +566,7 @@ impl DecisionAdapter for GeminiDecisionAdapter {
             Ok(v) => v,
             Err(_) => return fail("invalid_response: malformed_json".to_string()),
         };
-        match parse_decision_api_answers(&data) {
+        match parse_decision_api_answers(&data, Some(INPUT_TOKEN_PRICE_PER_M)) {
             Ok(mut parsed) => {
                 parsed.latency_ms = started.elapsed().as_millis() as u64;
                 parsed.model = model.clone();
@@ -453,6 +578,153 @@ impl DecisionAdapter for GeminiDecisionAdapter {
 
     fn model_name(&self) -> String {
         self.config.model.clone()
+    }
+}
+
+/// TypeSafe Jev SystemOne REST 호출 구현 — `POST ${base_url}/v1/systemone` (기본 `jev-latest`).
+/// 인증은 `Authorization: Bearer` 헤더 전용이다(`?key=`·`x-goog-api-key` 금지).
+pub struct JevDecisionAdapter {
+    config: DecisionFallbackConfig,
+}
+
+impl JevDecisionAdapter {
+    pub fn new(config: DecisionFallbackConfig) -> Self {
+        JevDecisionAdapter { config }
+    }
+}
+
+impl DecisionAdapter for JevDecisionAdapter {
+    fn classify(&self, input: &DecisionAdapterInput) -> Option<DecisionAdapterResult> {
+        let res = self.classify_detailed(input);
+        match (res.ok, res.p) {
+            (true, Some(p)) => Some(DecisionAdapterResult { p, source: DecisionSource::Api }),
+            _ => None,
+        }
+    }
+
+    fn classify_detailed(&self, input: &DecisionAdapterInput) -> DecisionApiDetailedResult {
+        let started = Instant::now();
+        let DecisionFallbackConfig { base_url, model, timeout_ms, api_key } = &self.config;
+        let fail = |msg: String| DecisionApiDetailedResult {
+            ok: false,
+            p: None,
+            confidence: None,
+            risk_tier: None,
+            input_tokens: None,
+            cost_usd: None,
+            cost_status: CostStatus::Unknown,
+            latency_ms: started.elapsed().as_millis() as u64,
+            model: model.clone(),
+            error: Some(sanitize_api_error(&msg, api_key)),
+            fallback_used: false,
+            fallback_from: None,
+            fallback_error: None,
+        };
+        let body = match serde_json::to_string(&build_jev_request_body(model, &build_decision_prompt_input(input))) {
+            Ok(b) => b,
+            Err(e) => return fail(e.to_string()),
+        };
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(*timeout_ms)).build();
+        let outcome = agent
+            .post(&typesafe_systemone_endpoint(base_url))
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {}", api_key))
+            .send_string(&body);
+        let text = match outcome {
+            Ok(resp) => match resp.into_string() {
+                Ok(t) => t,
+                Err(_) => return fail("invalid_response: malformed_json".to_string()),
+            },
+            Err(ureq::Error::Status(code, resp)) => {
+                let body_text = resp.into_string().unwrap_or_default();
+                let clipped: String = body_text.chars().take(400).collect();
+                return fail(format!("http_{}: {}", code, clipped));
+            }
+            Err(e) => return fail(e.to_string()),
+        };
+        let data: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return fail("invalid_response: malformed_json".to_string()),
+        };
+        match parse_decision_api_answers(&data, None) {
+            Ok(mut parsed) => {
+                parsed.latency_ms = started.elapsed().as_millis() as u64;
+                parsed.model = model.clone();
+                parsed
+            }
+            Err(msg) => fail(msg),
+        }
+    }
+
+    fn model_name(&self) -> String {
+        self.config.model.clone()
+    }
+}
+
+/// Primary → Fallback 체인 어댑터.
+/// Primary가 성공하면 Fallback을 호출하지 않는다(추가 지연·비용 0).
+/// Primary가 HTTP 오류·429/402·타임아웃·파싱 오류로 실패하면 Fallback으로 자동 전환하고,
+/// 모든 오류 문자열에서 양쪽 API 키를 함께 스크럽한다.
+pub struct FallbackDecisionAdapter {
+    primary: Box<dyn DecisionAdapter>,
+    fallback: Box<dyn DecisionAdapter>,
+    secrets: Vec<String>,
+}
+
+impl FallbackDecisionAdapter {
+    pub fn new(
+        primary: Box<dyn DecisionAdapter>,
+        fallback: Box<dyn DecisionAdapter>,
+        secrets: Vec<String>,
+    ) -> Self {
+        FallbackDecisionAdapter { primary, fallback, secrets }
+    }
+}
+
+impl DecisionAdapter for FallbackDecisionAdapter {
+    fn classify(&self, input: &DecisionAdapterInput) -> Option<DecisionAdapterResult> {
+        let res = self.classify_detailed(input);
+        match (res.ok, res.p) {
+            (true, Some(p)) => Some(DecisionAdapterResult { p, source: DecisionSource::Api }),
+            _ => None,
+        }
+    }
+
+    fn classify_detailed(&self, input: &DecisionAdapterInput) -> DecisionApiDetailedResult {
+        let started = Instant::now();
+        let primary_res = self.primary.classify_detailed(input);
+        if primary_res.ok {
+            return primary_res;
+        }
+        let secret_refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        let primary_model = primary_res.model.clone();
+        let primary_err = primary_res
+            .error
+            .as_deref()
+            .map(|e| sanitize_api_error_keys(e, &secret_refs));
+
+        let mut fb_res = self.fallback.classify_detailed(input);
+        let total_ms = started.elapsed().as_millis() as u64;
+        fb_res.latency_ms = total_ms;
+        fb_res.fallback_used = true;
+        fb_res.fallback_from = Some(primary_model.clone());
+        fb_res.fallback_error = primary_err.clone();
+        if !fb_res.ok {
+            let fb_err = fb_res.error.as_deref().unwrap_or("unknown");
+            let combined = format!(
+                "primary({}): {}; fallback({}): {}",
+                primary_model,
+                primary_err.as_deref().unwrap_or("unknown"),
+                fb_res.model,
+                fb_err
+            );
+            fb_res.error = Some(sanitize_api_error_keys(&combined, &secret_refs));
+        }
+        fb_res
+    }
+
+    fn model_name(&self) -> String {
+        self.primary.model_name()
     }
 }
 
@@ -476,6 +748,9 @@ impl DecisionAdapter for NoopDecisionAdapter {
             latency_ms: 0,
             model: String::new(),
             error: Some("decision api disabled".to_string()),
+            fallback_used: false,
+            fallback_from: None,
+            fallback_error: None,
         }
     }
 
@@ -488,7 +763,21 @@ pub fn create_decision_adapter(mode: DecisionApiMode, env: &EnvMap) -> Box<dyn D
     if mode == DecisionApiMode::Off {
         return Box::new(NoopDecisionAdapter);
     }
-    Box::new(GeminiDecisionAdapter::new(resolve_decision_api_config(env)))
+    let primary = resolve_decision_api_config(env);
+    let fallback = resolve_decision_fallback_config(env);
+    match (!primary.api_key.is_empty(), !fallback.api_key.is_empty()) {
+        (true, true) => {
+            let secrets = vec![primary.api_key.clone(), fallback.api_key.clone()];
+            Box::new(FallbackDecisionAdapter::new(
+                Box::new(GeminiDecisionAdapter::new(primary)),
+                Box::new(JevDecisionAdapter::new(fallback)),
+                secrets,
+            ))
+        }
+        (true, false) => Box::new(GeminiDecisionAdapter::new(primary)),
+        (false, true) => Box::new(JevDecisionAdapter::new(fallback)),
+        (false, false) => Box::new(NoopDecisionAdapter),
+    }
 }
 
 // ---------- 모드별 적용 정책 + 감사 ----------
@@ -527,6 +816,12 @@ pub struct DecisionApiAudit {
     pub cost_status: CostStatus,
     pub latency_ms: u64,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_error: Option<String>,
 }
 
 pub struct ApplyDecisionApiInput<'a> {
@@ -614,6 +909,9 @@ pub fn apply_decision_api(input: &ApplyDecisionApiInput) -> ApplyDecisionApiResu
         cost_status: res.cost_status.clone(),
         latency_ms: res.latency_ms,
         error: res.error.clone(),
+        fallback_used: res.fallback_used,
+        fallback_from: res.fallback_from.clone(),
+        fallback_error: res.fallback_error.clone(),
     };
     if input.mode == DecisionApiMode::On && res.ok && api_decision.is_some() {
         let decision = api_decision.unwrap();
@@ -639,6 +937,7 @@ mod tests {
     use std::thread::JoinHandle;
 
     const TEST_KEY: &str = "TEST-KEY-9f8e7d6c5b4a3210";
+    const TEST_JEV_KEY: &str = "JEV-KEY-1234567890abcdef";
     const CONTEXT_SECRET: &str = "sk-test-secret-1234567890abcdef";
 
     // ---------- 로컬 목 서버 (std::net::TcpListener — 외부 네트워크 0) ----------
@@ -792,13 +1091,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(out.delay_ms));
         }
         let payload = if out.echo_key {
-            format!("{{\"error\": \"echo {}\"}}", captured.header("x-goog-api-key").unwrap_or_default())
+            let echoed = captured
+                .header("x-goog-api-key")
+                .or_else(|| captured.header("authorization"))
+                .unwrap_or_default();
+            format!("{{\"error\": \"echo {}\"}}", echoed)
         } else {
             out.body.clone()
         };
         let reason = match out.status {
             200 => "OK",
             400 => "Bad Request",
+            429 => "Too Many Requests",
             500 => "Internal Server Error",
             _ => "Status",
         };
@@ -825,7 +1129,7 @@ mod tests {
             _ => json!({ "usage_metadata": { "input_tokens": input_tokens, "output_tokens": 0 } }),
         };
         let mut body = json!({
-            "model": "gemini-decision-1",
+            "model": "gemini-decision-2",
             "answers": {
                 "should_fast_path": { "noul": noul, "confidence": 0.94, "reasoning": "mock" },
                 "risk_tier": { "choice": risk_tier, "reasoning": "mock" },
@@ -934,7 +1238,7 @@ mod tests {
         assert!(!req.url.contains("?key="), "URL에 ?key= 금지");
         assert_eq!(req.header("x-goog-api-key"), Some(TEST_KEY), "헤더 인증 전용");
         let body: Value = serde_json::from_str(&req.body).unwrap();
-        assert_eq!(body["model"], "gemini-decision-1");
+        assert_eq!(body["model"], "gemini-decision-2");
         let q = &body["questions"];
         assert_eq!(q["should_fast_path"]["type"], "noul");
         assert_eq!(q["risk_tier"]["type"], "choice");
@@ -1066,8 +1370,11 @@ mod tests {
                     cost_usd: Some(0.00001),
                     cost_status: CostStatus::Estimated,
                     latency_ms: 5,
-                    model: "gemini-decision-1".to_string(),
+                    model: "gemini-decision-2".to_string(),
                     error: if ok { None } else { Some("boom".to_string()) },
+                    fallback_used: false,
+                    fallback_from: None,
+                    fallback_error: None,
                 }),
             }
         }
@@ -1085,7 +1392,7 @@ mod tests {
             self.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
         fn model_name(&self) -> String {
-            "gemini-decision-1".to_string()
+            "gemini-decision-2".to_string()
         }
     }
 
@@ -1259,6 +1566,235 @@ mod tests {
         let scrubbed = scrub_api_key(&format!("failed with {} and {}", TEST_KEY, encode_uri_component(TEST_KEY)), TEST_KEY);
         assert!(!scrubbed.contains(TEST_KEY));
         assert_eq!(scrubbed.matches("<redacted>").count(), 2, "raw + URL 인코딩 형태 모두 스크럽");
+    }
+
+    fn jev_body(noul: f64, risk_tier: &str, input_tokens: i64) -> String {
+        json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "should_fast_path": { "type": "noul", "noul": noul },
+                "risk_tier": { "type": "choice", "choice": risk_tier, "confidence": 1.0 },
+            },
+            "usage": { "input_tokens": input_tokens, "output_tokens": 58 },
+        })
+        .to_string()
+    }
+
+    fn jev_env(base_url: &str) -> EnvMap {
+        let mut env = EnvMap::new();
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        env.insert("DECISION_API_FALLBACK_BASE_URL".to_string(), base_url.to_string());
+        env
+    }
+
+    #[test]
+    fn mode_parsing_accepts_fallback_keys_without_primary() {
+        let mut env = EnvMap::new();
+        env.insert("DECISION_API".to_string(), "shadow".to_string());
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        assert_eq!(parse_decision_api_mode(&env, None), DecisionApiMode::Shadow);
+        assert_eq!(parse_decision_api_mode(&env, Some(DecisionApiMode::On)), DecisionApiMode::On);
+
+        let mut env_alias = EnvMap::new();
+        env_alias.insert("DECISION_API".to_string(), "on".to_string());
+        env_alias.insert("JEV_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        assert_eq!(parse_decision_api_mode(&env_alias, None), DecisionApiMode::On);
+    }
+
+    #[test]
+    fn fallback_config_resolution_defaults_aliases_and_inheritance() {
+        let cfg = resolve_decision_fallback_config(&EnvMap::new());
+        assert_eq!(cfg.base_url, DEFAULT_FALLBACK_BASE_URL);
+        assert_eq!(cfg.model, DEFAULT_FALLBACK_MODEL);
+        assert_eq!(cfg.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert_eq!(cfg.api_key, "");
+
+        let mut env = EnvMap::new();
+        env.insert("DECISION_API_TIMEOUT_MS".to_string(), "1500".to_string());
+        env.insert("JEV_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        let cfg = resolve_decision_fallback_config(&env);
+        assert_eq!(cfg.timeout_ms, 1500, "primary timeout 상속");
+        assert_eq!(cfg.api_key, TEST_JEV_KEY, "JEV_API_KEY 별칭 폴백");
+
+        env.insert("TYPESAFE_API_KEY".to_string(), "TS-PRIMARY-KEY-1234".to_string());
+        env.insert("DECISION_API_FALLBACK_TIMEOUT_MS".to_string(), "900".to_string());
+        env.insert("DECISION_API_FALLBACK_MODEL".to_string(), "jev-1.14.0".to_string());
+        let cfg2 = resolve_decision_fallback_config(&env);
+        assert_eq!(cfg2.api_key, "TS-PRIMARY-KEY-1234", "TYPESAFE_API_KEY 우선");
+        assert_eq!(cfg2.timeout_ms, 900);
+        assert_eq!(cfg2.model, "jev-1.14.0");
+    }
+
+    #[test]
+    fn jev_request_contract_bearer_auth_state_and_true_false_criteria() {
+        let server = MockServer::start(Arc::new(|_| MockResp {
+            body: jev_body(0.83, "low", 410),
+            ..Default::default()
+        }));
+        let adapter = JevDecisionAdapter::new(resolve_decision_fallback_config(&jev_env(&server.base_url)));
+        let ctx = format!("inspect {} safely", CONTEXT_SECRET);
+        let res = adapter.classify_detailed(&adapter_input(Some(&ctx)));
+
+        assert!(res.ok, "error={:?}", res.error);
+        let reqs = server.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "/v1/systemone");
+        assert!(!req.url.contains("?key="), "URL에 ?key= 금지");
+        assert_eq!(req.header("authorization"), Some(format!("Bearer {}", TEST_JEV_KEY).as_str()));
+        assert_eq!(req.header("x-goog-api-key"), None, "Jev 경로에 Google 헤더 금지");
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["model"], "jev-latest");
+        assert!(body.get("input").is_none(), "Jev는 input 대신 state 사용");
+        let state = body["state"].as_str().unwrap();
+        assert!(!state.contains(CONTEXT_SECRET), "state 시크릿 리댁션");
+        let sfp = body["questions"]["should_fast_path"]["criteria"].as_object().unwrap();
+        assert!(sfp.contains_key("true"), "Jev noul criteria.true 필수");
+        assert!(sfp.contains_key("false"), "Jev noul criteria.false 필수");
+        assert!(!sfp.contains_key("true_description"));
+        assert!(!sfp.contains_key("false_description"));
+        assert_eq!(res.model, "jev-latest");
+        assert_eq!(res.p, Some(0.83));
+        assert_eq!(res.risk_tier, Some(RiskLevel::Low));
+        assert_eq!(res.input_tokens, Some(410));
+        assert_eq!(res.cost_usd, None);
+        assert_eq!(res.cost_status, CostStatus::Unknown);
+        assert!(!res.fallback_used);
+    }
+
+    #[test]
+    fn endpoint_normalization_avoids_double_path_suffix() {
+        assert_eq!(
+            google_decisions_endpoint("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
+        );
+        assert_eq!(
+            google_decisions_endpoint("https://generativelanguage.googleapis.com/v1beta/decisions/"),
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
+        );
+        assert_eq!(
+            typesafe_systemone_endpoint("https://api.typesafe.ai"),
+            "https://api.typesafe.ai/v1/systemone"
+        );
+        assert_eq!(
+            typesafe_systemone_endpoint("https://api.typesafe.ai/v1/systemone/"),
+            "https://api.typesafe.ai/v1/systemone"
+        );
+    }
+
+    #[test]
+    fn fallback_chain_skips_jev_when_decision2_succeeds() {
+        let primary_srv = MockServer::start(Arc::new(|_| MockResp {
+            body: decisions_body(0.91, "low", 180, "usage"),
+            ..Default::default()
+        }));
+        let jev_srv = MockServer::start(Arc::new(|_| MockResp {
+            body: jev_body(0.22, "high", 300),
+            ..Default::default()
+        }));
+        let mut env = api_env(&primary_srv.base_url);
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        env.insert("DECISION_API_FALLBACK_BASE_URL".to_string(), jev_srv.base_url.clone());
+
+        let adapter = create_decision_adapter(DecisionApiMode::On, &env);
+        let res = adapter.classify_detailed(&adapter_input(None));
+        assert!(res.ok);
+        assert_eq!(res.model, "gemini-decision-2");
+        assert_eq!(res.p, Some(0.91));
+        assert!(!res.fallback_used);
+        assert_eq!(res.fallback_from, None);
+        assert_eq!(primary_srv.requests.lock().unwrap().len(), 1);
+        assert_eq!(jev_srv.requests.lock().unwrap().len(), 0, "primary 성공 시 fallback 호출 0회");
+    }
+
+    #[test]
+    fn fallback_chain_switches_to_jev_on_primary_429_and_scrubs_keys() {
+        let primary_srv = MockServer::start(Arc::new(|_| MockResp {
+            status: 429,
+            echo_key: true,
+            ..Default::default()
+        }));
+        let jev_srv = MockServer::start(Arc::new(|_| MockResp {
+            body: jev_body(0.79, "medium", 420),
+            ..Default::default()
+        }));
+        let mut env = api_env(&primary_srv.base_url);
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        env.insert("DECISION_API_FALLBACK_BASE_URL".to_string(), jev_srv.base_url.clone());
+
+        let adapter = create_decision_adapter(DecisionApiMode::On, &env);
+        let input = adapter_input(None);
+        let applied = apply_decision_api(&ApplyDecisionApiInput {
+            mode: DecisionApiMode::On,
+            adapter: adapter.as_ref(),
+            local_decision: SharpSplit::Sharp,
+            p_local: 0.94,
+            sharp_threshold: 0.70,
+            basis: DecisionBasis::Prior,
+            sharp_eligible: true,
+            local_risk: RiskLevel::Low,
+            forced_split: false,
+            force_api_eval: None,
+            adapter_input: &input,
+        });
+        assert_eq!(primary_srv.requests.lock().unwrap().len(), 1);
+        assert_eq!(jev_srv.requests.lock().unwrap().len(), 1);
+        // Jev risk_tier=medium → 하드 가드 상향으로 split
+        assert_eq!(applied.decision, SharpSplit::Split);
+        assert_eq!(applied.risk, RiskLevel::Medium);
+        let audit = applied.audit.unwrap();
+        assert!(audit.ok);
+        assert!(audit.applied);
+        assert_eq!(audit.model, "jev-latest");
+        assert!(audit.fallback_used);
+        assert_eq!(audit.fallback_from.as_deref(), Some("gemini-decision-2"));
+        let fb_err = audit.fallback_error.as_deref().unwrap();
+        assert!(fb_err.contains("http_429"), "fb_err={}", fb_err);
+        assert!(!fb_err.contains(TEST_KEY), "primary 키 스크럽 필수");
+        assert!(!fb_err.contains(TEST_JEV_KEY), "fallback 키 스크럽 필수");
+    }
+
+    #[test]
+    fn fallback_chain_fails_safe_when_both_fail_and_scrubs_both_keys() {
+        let primary_srv = MockServer::start(Arc::new(|_| MockResp {
+            status: 500,
+            echo_key: true,
+            ..Default::default()
+        }));
+        let jev_srv = MockServer::start(Arc::new(|_| MockResp {
+            status: 500,
+            echo_key: true,
+            ..Default::default()
+        }));
+        let mut env = api_env(&primary_srv.base_url);
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        env.insert("DECISION_API_FALLBACK_BASE_URL".to_string(), jev_srv.base_url.clone());
+
+        let adapter = create_decision_adapter(DecisionApiMode::Shadow, &env);
+        let res = adapter.classify_detailed(&adapter_input(None));
+        assert!(!res.ok);
+        assert!(res.fallback_used);
+        let err = res.error.as_deref().unwrap();
+        assert!(err.contains("gemini-decision-2"));
+        assert!(err.contains("jev-latest"));
+        assert!(!err.contains(TEST_KEY), "primary 키 노출 금지: {}", err);
+        assert!(!err.contains(TEST_JEV_KEY), "fallback 키 노출 금지: {}", err);
+    }
+
+    #[test]
+    fn create_adapter_uses_jev_directly_when_only_typesafe_key_is_set() {
+        let jev_srv = MockServer::start(Arc::new(|_| MockResp {
+            body: jev_body(0.88, "low", 300),
+            ..Default::default()
+        }));
+        let env = jev_env(&jev_srv.base_url);
+        let adapter = create_decision_adapter(DecisionApiMode::Shadow, &env);
+        let res = adapter.classify_detailed(&adapter_input(None));
+        assert!(res.ok);
+        assert_eq!(res.model, "jev-latest");
+        assert!(!res.fallback_used, "단독 Jev 실행은 폴백 전환이 아님");
+        assert_eq!(jev_srv.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

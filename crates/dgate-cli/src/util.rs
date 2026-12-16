@@ -165,7 +165,8 @@ pub fn api_suffix(audit: Option<&adapter::DecisionApiAudit>) -> String {
         } else {
             "agreed"
         };
-        format!("{p},{state}")
+        let fb = if a.fallback_used { ",fallback" } else { "" };
+        format!("{p},{state}{fb}")
     } else {
         "fallback".to_string()
     };

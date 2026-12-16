@@ -74,7 +74,7 @@ const HELP: &str = "dg — decision gate CLI (plan-r2.1 §4.7, v2 native Rust)
 라우트 r: file_select|tool_select|retry_or_abort|delegate_swarm
 공용: --db <path>는 DGATE_DB_PATH·DECISION_ORCHESTRATOR_DB_PATH·GEMINI_TRICK_DB_PATH보다 우선. --roster <path>/--profile <name> 명시 시
 route·gate에 roster 기반 동적 θ_sharp 적용 (미지정 시 0.70).
-Decision API: DECISION_API=off|shadow|on + GEMINI_DECISION_API_KEY (키 부재 시 off 강등).
+Decision API: DECISION_API=off|shadow|on + GEMINI_DECISION_API_KEY (기본 gemini-decision-2, 실패 시 TYPESAFE_API_KEY/JEV_API_KEY로 jev-latest 자동 폴백; 모두 부재 시 off 강등).
 --decision-api는 env를 덮어쓰고, --context/--api-eval은 measured 기반에서도 평가를 강제한다.
 DB 경로: DGATE_DB_PATH 환경변수(레거시 별칭 DECISION_ORCHESTRATOR_DB_PATH·GEMINI_TRICK_DB_PATH) 또는 기본 ~/.local/state/dgate/decision.db";
 

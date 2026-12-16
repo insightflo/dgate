@@ -85,6 +85,8 @@ pub const MISTOLOGY_GUIDE_URL: &str = "https://github.com/chldbwnstm/mistology";
 pub const SDD_TOOL_INSTALL_CMD: &str = "npm install -g sdd-tool && sdd init";
 pub const SDD_TOOL_GUIDE_URL: &str = "https://github.com/JakeB-5/sdd-tool";
 pub const DECISION_API_KEY_ENV: &str = "GEMINI_DECISION_API_KEY";
+pub const DECISION_FALLBACK_KEY_ENV: &str = "TYPESAFE_API_KEY";
+pub const DECISION_FALLBACK_KEY_ALIAS_ENV: &str = "JEV_API_KEY";
 
 /// 본 저장소의 검증된 공식 GitHub 주소 (안내·opt-in 스타 전용).
 pub const SELF_REPO_SLUG: &str = "insightflo/dgate";
@@ -178,6 +180,7 @@ pub struct CompanionAdvice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretsStatus {
     pub env_set: bool,
+    pub fallback_env_set: bool,
     pub secrets_file_exists: bool,
     pub configured: bool,
     pub path: String,
@@ -621,11 +624,18 @@ pub fn detect_environment(deps: &DetectDeps) -> EnvironmentReport {
     let env_set = env_get(env, DECISION_API_KEY_ENV)
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
+    let fallback_env_set = env_get(env, DECISION_FALLBACK_KEY_ENV)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || env_get(env, DECISION_FALLBACK_KEY_ALIAS_ENV)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
     let secrets_file_exists = secrets_path.exists();
     let secrets = SecretsStatus {
         env_set,
+        fallback_env_set,
         secrets_file_exists,
-        configured: env_set || secrets_file_exists,
+        configured: env_set || fallback_env_set || secrets_file_exists,
         path: secrets_path.to_string_lossy().into_owned(),
     };
 
@@ -732,18 +742,22 @@ pub fn detect_environment(deps: &DetectDeps) -> EnvironmentReport {
             id: "gemini-decision-api-key".to_string(),
             installed: secrets.configured,
             required: false,
-            role: "선택적 `gemini-decision-1` Shadow/On 확률 보정 API (미설정 시 로컬 무료 통계로 동작)"
+            role: "선택적 `gemini-decision-2` 우선 + `jev-latest` 폴백 Shadow/On 확률 보정 API (미설정 시 로컬 무료 통계로 동작)"
                 .to_string(),
-            detail: if env_set {
-                "환경변수 설정됨".to_string()
+            detail: if env_set && fallback_env_set {
+                "환경변수 설정됨 (primary + fallback)".to_string()
+            } else if env_set {
+                "환경변수 설정됨 (primary)".to_string()
+            } else if fallback_env_set {
+                "환경변수 설정됨 (jev fallback)".to_string()
             } else if secrets_file_exists {
                 "secrets.env 존재".to_string()
             } else {
                 "미설정 (기본 off — 완전 무료 로컬 통계)".to_string()
             },
             install_hint: Some(format!(
-                "~/.config/herdr-quad/secrets.env 에 {} 저장 후 chmod 600",
-                DECISION_API_KEY_ENV
+                "~/.config/herdr-quad/secrets.env 에 {} (선택 폴백 {}) 저장 후 chmod 600",
+                DECISION_API_KEY_ENV, DECISION_FALLBACK_KEY_ENV
             )),
             guide_url: None,
         },
@@ -2221,8 +2235,12 @@ pub fn format_check_report(report: &EnvironmentReport) -> String {
             format!("없음 ({}, {})", report.db.path, report.db.source)
         }
     ));
-    let secret_state = if report.secrets.env_set {
+    let secret_state = if report.secrets.env_set && report.secrets.fallback_env_set {
+        "(환경변수 설정됨: primary + jev fallback)"
+    } else if report.secrets.env_set {
         "(환경변수 설정됨)"
+    } else if report.secrets.fallback_env_set {
+        "(환경변수 설정됨: jev fallback)"
     } else if report.secrets.secrets_file_exists {
         "(secrets.env 존재)"
     } else {

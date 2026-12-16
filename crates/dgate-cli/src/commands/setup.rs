@@ -111,6 +111,7 @@ fn report_json(rep: &setup::EnvironmentReport) -> Value {
         "db": {"path": rep.db.path, "exists": rep.db.exists, "source": rep.db.source},
         "secrets": {
             "envSet": rep.secrets.env_set,
+            "fallbackEnvSet": rep.secrets.fallback_env_set,
             "secretsFileExists": rep.secrets.secrets_file_exists,
             "configured": rep.secrets.configured,
             "path": rep.secrets.path,

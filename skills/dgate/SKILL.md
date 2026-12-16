@@ -5,7 +5,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
 
 # dgate — 실행·배차·안전 관제 레이어
 
-로컬 SQLite WAL 통계(`EWMA Beta`) + 선택적 `gemini-decision-1` API + `herdr/hc` 멀티 CLI 워커 배차 엔진을 대화 중 일관되게 호출하기 위한 얇은 운영 스킬이다.
+로컬 SQLite WAL 통계(`EWMA Beta`) + 선택적 `gemini-decision-2` 우선 / `jev-latest` 폴백 API + `herdr/hc` 멀티 CLI 워커 배차 엔진을 대화 중 일관되게 호출하기 위한 얇은 운영 스킬이다.
 
 ## 0. 단독 실행 원칙 (Zero External Dependency)
 
@@ -91,7 +91,7 @@ description: Use when dispatching multi-CLI workers (pi/devin/agy via hc), runni
 *(선택 — `effort-router`가 설치된 경우에만 적용, 없으면 이 절 전체 스킵)*
 - **티어·단계·리뷰 규범**은 `effort-router`를 따른다(본 스킬이 티어를 재판정하지 않는다).
 - **외부 CLI 워커(`hc run` · `pi`/`devin`/`agy`) 배차, `sharp` 읽기전용 패스트패스, 워크트리 체크포인트, 런타임 실패율 통계**는 본 스킬(`dg dispatch`/`dg`)이 담당한다.
-- `effort-router`의 `jev`와 본 스킬의 `gemini-decision-1`(`DECISION_API`)을 **같은 단계에서 이중 호출하지 않는다**: 단일 세션 단계 판단은 `effort-router`, `hc` 멀티워커 배차·통계 게이트는 `dgate`를 쓴다.
+- `effort-router`의 `jev`와 본 스킬의 `DECISION_API`(`gemini-decision-2` 우선 + `jev-latest` 폴백)을 **같은 단계에서 이중 호출하지 않는다**: 단일 세션 단계 판단은 `effort-router`, `hc` 멀티워커 배차·통계 게이트는 `dgate`를 쓴다.
 
 ---
 

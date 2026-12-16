@@ -333,10 +333,14 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | 변수 | 용도 |
 | :--- | :--- |
 | `DECISION_API` | `off`(기본, 네트워크 0) · `shadow`(병행 평가만) · `on`(하드 가드 뒤 콜드스타트 `basis:prior` 적용) |
-| `GEMINI_DECISION_API_KEY` | Decision API 키 — `x-goog-api-key` 헤더로만 전송. 없거나 공백이면 `DECISION_API=off` 강등 |
-| `DECISION_API_BASE_URL` | 엔드포인트 오버라이드 (기본 `https://generativelanguage.googleapis.com`) |
-| `DECISION_API_MODEL` | 모델 오버라이드 (기본 `gemini-decision-1`) |
-| `DECISION_API_TIMEOUT_MS` | 요청 타임아웃 ms (기본 `3000`, `50–30000` 클램프) |
+| `GEMINI_DECISION_API_KEY` | Primary Google Decision API 키 — `x-goog-api-key` 헤더로만 전송. Primary·Fallback 키가 모두 없거나 공백이면 `DECISION_API=off` 강등 |
+| `DECISION_API_BASE_URL` | Primary 엔드포인트 오버라이드 (기본 `https://generativelanguage.googleapis.com`) |
+| `DECISION_API_MODEL` | Primary 모델 오버라이드 (기본 `gemini-decision-2`) |
+| `DECISION_API_TIMEOUT_MS` | Primary 요청 타임아웃 ms (기본 `3000`, `50–30000` 클램프) |
+| `TYPESAFE_API_KEY` | 선택 TypeSafe Jev 폴백 키(`JEV_API_KEY` 별칭) — `Authorization: Bearer` 헤더 전용. `gemini-decision-2` 실패 시 자동 폴백(Primary 키 미설정 시 단독 동작) |
+| `DECISION_API_FALLBACK_BASE_URL` | Fallback 엔드포인트 오버라이드 (기본 `https://api.typesafe.ai/v1/systemone`) |
+| `DECISION_API_FALLBACK_MODEL` | Fallback 모델 오버라이드 (기본 `jev-latest`) |
+| `DECISION_API_FALLBACK_TIMEOUT_MS` | Fallback 요청 타임아웃 ms (기본 `DECISION_API_TIMEOUT_MS` 상속, `50–30000` 클램프) |
 
 ### 가드·역할
 

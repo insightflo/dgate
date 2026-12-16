@@ -43,11 +43,19 @@ struct DgResult {
 fn dg_with_env(args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>, cwd: Option<&Path>) -> DgResult {
     let mut cmd = Command::new(DG);
     cmd.args(args);
-    // DB 격리 — 어떤 테스트도 사용자 기본 DB를 건드리지 않는다
+    // DB·Decision API 격리 — 어떤 테스트도 사용자 기본 DB·외부 API 키를 건드리지 않는다
     cmd.env_remove("DGATE_DB_PATH");
     cmd.env_remove("DECISION_ORCHESTRATOR_DB_PATH");
     cmd.env_remove("GEMINI_TRICK_DB_PATH");
     cmd.env_remove("DGATE_EVIDENCE_LOG");
+    cmd.env_remove("DECISION_API");
+    cmd.env_remove("GEMINI_DECISION_API_KEY");
+    cmd.env_remove("TYPESAFE_API_KEY");
+    cmd.env_remove("JEV_API_KEY");
+    cmd.env_remove("DECISION_API_BASE_URL");
+    cmd.env_remove("DECISION_API_MODEL");
+    cmd.env_remove("DECISION_API_FALLBACK_BASE_URL");
+    cmd.env_remove("DECISION_API_FALLBACK_MODEL");
     if !envs.iter().any(|(k, _)| *k == "DGATE_EVIDENCE_LOG") {
         let seq = EVIDENCE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         let log = std::env::temp_dir().join(format!(
