@@ -1,8 +1,9 @@
 //! TODO 잔여 + 하위 에이전트 미실행 감지 시 살아 있는 리드를 깨우는 상태머신(`dg serve`).
 //!
-//! 발동 의도 — **리드 혼자 살아 있고 하위 에이전트(워커)가 0개인 두 가지 정체 상태를 방지**:
+//! 발동 의도 — **리드 혼자 살아 있고 하위 에이전트(워커)가 0개인 세 가지 상태를 자동 유도**:
 //! 1. **리드 유휴 (`lead_idle`)**: 미완료 TODO ≥ 1건 + 하위 에이전트 0개 + 리드도 `done`/`idle` 유휴.
 //! 2. **리드 단독 작업 (`lead_solo`)**: 미완료 TODO ≥ 2건(병렬 수행 가능) + 하위 에이전트 0개 + 리드 혼자 작업 중.
+//! 3. **TODO 미등록 (`missing_todo`)**: 등록·감지된 체크박스 TODO 파일 자체가 없음 + 하위 에이전트 0개 + 살아 있는 리드 존재 → `[dgate 자동 TODO 작성 요청]` 발송.
 //!
 //! 안전 원칙:
 //! - **기본 OFF**: `--auto-wake` 또는 웹 UI 저장소별 토글로 켠 저장소만 자동 발송.
@@ -98,13 +99,29 @@ impl RepoWakeObservation {
         self.total.saturating_sub(self.done)
     }
 
-    /// 현재 관측 상태가 자동 깨우기 대상이면 사유(`"lead_idle"` 또는 `"lead_solo"`)를 반환한다.
+    /// 이 저장소에서 체크박스 TODO 파일이 감지·등록되어 있는지 여부.
+    pub fn has_todo(&self) -> bool {
+        self.total > 0
+            || self
+                .source_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// 현재 관측 상태가 자동 깨우기 대상이면 사유(`"lead_idle"`, `"lead_solo"`, `"missing_todo"`)를 반환한다.
     pub fn auto_wake_reason(&self) -> Option<&'static str> {
-        let remaining = self.remaining();
-        if remaining == 0 || self.active_sub_agents > 0 {
+        if self.active_sub_agents > 0 {
             return None;
         }
         let lead = self.live_lead.as_ref()?;
+        if !self.has_todo() {
+            // 체크박스 TODO 파일 자체가 없고 살아 있는 리드가 존재 → TODO 작성 요청 자동 발송 대상
+            return Some("missing_todo");
+        }
+        let remaining = self.remaining();
+        if remaining == 0 {
+            return None;
+        }
         if !lead.active {
             // 리드마저 쉬고 있고 하위 에이전트도 0개 + 미완료 TODO >= 1건
             Some("lead_idle")
@@ -125,7 +142,7 @@ pub struct PendingWake {
     pub message: String,
     pub remaining: usize,
     pub mode: &'static str,
-    /// `"lead_idle"` | `"lead_solo"`
+    /// `"lead_idle"` | `"lead_solo"` | `"missing_todo"`
     pub reason: &'static str,
     pub attempt: u32,
     pub max_consecutive: u32,
@@ -143,6 +160,7 @@ struct RepoWakeState {
     last_wake_error: Option<String>,
     consecutive_wakes: u32,
     last_remaining: Option<usize>,
+    last_had_todo: Option<bool>,
     wake_count: u32,
     in_flight: bool,
 }
@@ -286,13 +304,21 @@ impl WakeManager {
             inner.observations.insert(obs.repo_key.clone(), obs.clone());
             let st = inner.states.entry(obs.repo_key.clone()).or_default();
             let remaining = obs.remaining();
+            let has_todo = obs.has_todo();
             let enabled = st.enabled.unwrap_or(self.config.default_enabled);
+
+            // TODO 미등록 → 등록 전환 시 연속 깨우기 상한·유예 타이머를 즉시 리셋한다.
+            if st.last_had_todo == Some(false) && has_todo {
+                st.consecutive_wakes = 0;
+                st.idle_since_ms = None;
+            }
+            st.last_had_todo = Some(has_todo);
 
             let mut grace_rem_secs = 0u64;
             let mut cooldown_rem_secs = 0u64;
             let trigger_reason = obs.auto_wake_reason();
 
-            let state_label = if remaining == 0 {
+            let state_label = if has_todo && remaining == 0 {
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
                 st.last_remaining = Some(0);
@@ -301,15 +327,15 @@ impl WakeManager {
                 // 하위 에이전트가 병렬·실제 작업 중 → 타이머·상한 즉시 리셋.
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
-                st.last_remaining = Some(remaining);
+                st.last_remaining = if has_todo { Some(remaining) } else { None };
                 "working"
             } else if let Some(ref lead) = obs.live_lead {
                 if let Some(reason) = trigger_reason {
                     // TODO 개수가 줄었으면 진전이 있었으므로 연속 깨움 카운터를 리셋한다.
-                    if st.last_remaining.is_some_and(|prev| remaining < prev) {
+                    if has_todo && st.last_remaining.is_some_and(|prev| remaining < prev) {
                         st.consecutive_wakes = 0;
                     }
-                    st.last_remaining = Some(remaining);
+                    st.last_remaining = if has_todo { Some(remaining) } else { None };
                     let idle_since = *st.idle_since_ms.get_or_insert(now_ms);
                     let idle_elapsed = now_ms.saturating_sub(idle_since);
                     let grace_ms = if reason == "lead_solo" {
@@ -389,6 +415,7 @@ impl WakeManager {
                     "enabled": enabled,
                     "state": state_label,
                     "trigger_reason": trigger_reason,
+                    "has_todo": has_todo,
                     "remaining": remaining,
                     "done": obs.done,
                     "total": obs.total,
@@ -427,6 +454,7 @@ impl WakeManager {
                         "enabled": enabled,
                         "state": "no_lead",
                         "trigger_reason": Value::Null,
+                        "has_todo": false,
                         "remaining": 0,
                         "done": 0,
                         "total": 0,
@@ -487,11 +515,12 @@ impl WakeManager {
                     .to_string(),
             ));
         };
+        let has_todo = obs.has_todo();
         let remaining = obs.remaining();
-        if remaining == 0 && !force {
+        if has_todo && remaining == 0 && !force {
             return Err(("no_todo", "미완료 TODO 항목이 없습니다.".to_string()));
         }
-        if obs.active_sub_agents > 0 && !force {
+        if has_todo && obs.active_sub_agents > 0 && !force {
             return Err((
                 "busy",
                 format!(
@@ -516,7 +545,13 @@ impl WakeManager {
                 }
             },
         };
-        let reason = if lead_active { "lead_solo" } else { "lead_idle" };
+        let reason = if !has_todo {
+            "missing_todo"
+        } else if lead_active {
+            "lead_solo"
+        } else {
+            "lead_idle"
+        };
         let st = inner.states.entry(repo_key.to_string()).or_default();
         if st.in_flight {
             return Err(("in_flight", "이미 리드 깨우기 전송이 진행 중입니다.".to_string()));
@@ -569,8 +604,25 @@ impl WakeManager {
     }
 }
 
-/// 리드 터미널(`hc send`)로 전달할 상황별 깨우기 메시지(`lead_solo` vs `lead_idle`).
+/// 리드 터미널(`hc send`)로 전달할 상황별 깨우기 메시지(`lead_solo` | `lead_idle` | `missing_todo`).
 pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -> String {
+    if reason == "missing_todo" {
+        let tag = if mode == "auto" {
+            "[dgate 자동 TODO 작성 요청]"
+        } else {
+            "[dgate TODO 작성 요청]"
+        };
+        return [
+            format!("{tag} {}에 등록된 체크박스 TODO 파일이 없습니다.", obs.repo_name),
+            "현재 진행 중이거나 예정된 작업 항목을 체크박스(`- [ ] ...`) 형식의 TODO 파일(예: `TODO.md` 또는 계획 문서)에 먼저 등록해 주세요.".to_string(),
+            format!(
+                "기본 자동감지 경로(`TODO.md`, `.sdd/`, `.todo-flow/`) 외의 위치에 만들었다면 `dg todo-location --repo \"{}\" -- \"<상대경로>\"`로 등록해 웹/TUI 할 일 패널에 연동해 주세요.",
+                obs.repo_key
+            ),
+            "등록이 끝나면 TODO 항목에 따라 작업을 이어서 진행해 주세요.".to_string(),
+        ]
+        .join("\n");
+    }
     let tag = match (mode, reason) {
         ("auto", "lead_solo") => "[dgate 병렬 배차 깨우기]",
         ("auto", _) => "[dgate 자동 깨우기]",
@@ -1021,5 +1073,65 @@ mod tests {
         .expect("write mixed");
         let mgr_mixed = WakeManager::with_state_path(WakeConfig::default(), state_path);
         assert_eq!(mgr_mixed.persisted_toggle_counts(), (1, 0));
+    }
+
+    #[test]
+    fn missing_todo_triggers_auto_and_manual_todo_request_then_resets_when_created() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 60,
+            solo_grace_secs: 180,
+            cooldown_secs: 300,
+            max_consecutive: 2,
+        });
+        let missing = RepoWakeObservation {
+            repo_key: "/tmp/no-todo-repo".to_string(),
+            repo_name: "no-todo-repo".to_string(),
+            source_name: None,
+            done: 0,
+            total: 0,
+            open_samples: Vec::new(),
+            active_sub_agents: 0,
+            live_lead: Some(LeadCandidate {
+                address: "t42".to_string(),
+                cli: "antigravity".to_string(),
+                active: true,
+            }),
+        };
+
+        // 1) TODO 미등록 + 살아 있는 리드 → missing_todo 유예 진입
+        let (s0, due0) = mgr.evaluate(&[missing.clone()], 1_000_000);
+        assert!(due0.is_empty());
+        assert_eq!(s0["repos"]["/tmp/no-todo-repo"]["state"], "grace");
+        assert_eq!(s0["repos"]["/tmp/no-todo-repo"]["trigger_reason"], "missing_todo");
+        assert_eq!(s0["repos"]["/tmp/no-todo-repo"]["has_todo"], false);
+
+        // 2) 유예(60s) 경과 → 자동 TODO 작성 요청 발송
+        let (s1, due1) = mgr.evaluate(&[missing.clone()], 1_060_000);
+        assert_eq!(due1.len(), 1);
+        assert_eq!(due1[0].lead_address, "t42");
+        assert_eq!(due1[0].reason, "missing_todo");
+        assert!(due1[0].message.contains("[dgate 자동 TODO 작성 요청]"));
+        assert!(due1[0].message.contains("dg todo-location --repo \"/tmp/no-todo-repo\" --"));
+        assert_eq!(s1["repos"]["/tmp/no-todo-repo"]["state"], "waking");
+        mgr.finish_wake("/tmp/no-todo-repo", "t42", "auto", "missing_todo", true, None, 1_061_000);
+
+        // 3) 수동 TODO 작성 요청도 missing_todo로 즉시 발송 가능
+        let manual = mgr
+            .begin_manual_wake("/tmp/no-todo-repo", None, false)
+            .expect("manual wake should allow requesting TODO creation");
+        assert_eq!(manual.reason, "missing_todo");
+        assert!(manual.message.contains("[dgate TODO 작성 요청]"));
+        mgr.finish_wake("/tmp/no-todo-repo", "t42", "manual", "missing_todo", true, None, 1_062_000);
+
+        // 4) TODO 파일이 생성되면 has_todo=true 전환 + 연속 카운터 리셋
+        let mut created = missing;
+        created.source_name = Some("TODO.md".to_string());
+        created.total = 1;
+        let (s2, due2) = mgr.evaluate(&[created], 1_070_000);
+        assert!(due2.is_empty());
+        assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["has_todo"], true);
+        assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["state"], "lead_working");
+        assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["consecutive_wakes"], 0);
     }
 }

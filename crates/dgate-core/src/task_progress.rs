@@ -553,6 +553,122 @@ pub fn read_task_progress_at(repo_dir: &Path, spec: &str) -> Result<Option<TaskP
     }))
 }
 
+pub const TODO_PATH_FILE: &str = ".herdr/todo-path";
+
+/// `<repo>/.herdr/todo-path`에 저장된 위치 규칙(첫 비공백 줄)을 읽고 검증한다.
+/// 없거나 비어 있거나 규칙이 잘못됐으면 `None`(기본 자동감지 경로 사용).
+pub fn read_todo_location_file(repo_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(repo_dir.join(TODO_PATH_FILE)).ok()?;
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    if validate_task_location_spec(line).is_ok() {
+        Some(line.to_string())
+    } else {
+        None
+    }
+}
+
+/// 저장소의 유효 할 일 진행률을 조회한다 — `.herdr/todo-path`가 있으면 그 규칙을, 없으면 기본 후보를 읽는다.
+/// 반환: `(설정된 todo-path 규칙, 찾은 TaskProgress)`. 엄격 읽기전용.
+pub fn read_effective_task_progress(repo_dir: &Path) -> (Option<String>, Option<TaskProgress>) {
+    match read_todo_location_file(repo_dir) {
+        Some(spec) => {
+            let tp = read_task_progress_at(repo_dir, &spec).ok().flatten();
+            (Some(spec), tp)
+        }
+        None => (None, read_repo_task_progress(repo_dir)),
+    }
+}
+
+/// `<repo>/.herdr/todo-path`에 위치 규칙을 원자적으로 쓴다(임시 파일 → rename).
+pub fn write_todo_location_file(repo_dir: &Path, spec: &str) -> Result<String, String> {
+    let trimmed = spec.trim();
+    validate_task_location_spec(trimmed).map_err(|e| e.to_string())?;
+    let dir = repo_dir.join(".herdr");
+    fs::create_dir_all(&dir).map_err(|e| format!(".herdr 생성 실패: {e}"))?;
+    let target = dir.join("todo-path");
+    let tmp = dir.join(format!(".todo-path.tmp-{}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, format!("{trimmed}\n")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("todo-path 쓰기 실패: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("todo-path 적용 실패: {e}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 저장소 기준 상대 경로(`/` 구분)가 기본 자동감지 후보(`ROOT_CANDIDATES`·`.todo-flow/`·`todo/`·`.sdd/`)인지 판별.
+pub fn is_auto_detected_todo_rel(rel_slash: &str) -> bool {
+    let rel = rel_slash.trim_start_matches("./");
+    if ROOT_CANDIDATES.contains(&rel) {
+        return true;
+    }
+    for dir in SUBDIR_CANDIDATES {
+        if let Some(rest) = rel.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+            if !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".md") {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = rel.strip_prefix(SDD_DIR).and_then(|r| r.strip_prefix('/')) {
+        let depth = rest.split('/').count().saturating_sub(1);
+        if depth <= SDD_MAX_DEPTH && rest.to_ascii_lowercase().ends_with(".md") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 비표준 위치에 새로 작성된 마크다운 파일이 체크박스 TODO 문서이면 `<repo>/.herdr/todo-path`에 자동 등록한다.
+///
+/// 안전 조건:
+/// - 이미 `.herdr/todo-path`가 유효하게 설정돼 있으면 절대 덮어쓰지 않고 `None` 반환.
+/// - 기본 자동감지 경로(`TODO.md`, `.sdd/`, `.todo-flow/`, `todo/` 등)는 등록 불필요 → `None`.
+/// - `.git/`·`.herdr/`·`node_modules/`·`target/`·`.venv/` 내부는 무시.
+/// - 파일명(stem)에 `todo` 또는 `tasks`(대소문자 무시)가 포함된 `.md`이고, 실제 체크박스/상태 항목이 1건 이상일 때만 등록.
+pub fn maybe_auto_register_todo_location(repo_dir: &Path, written_file: &Path) -> Option<String> {
+    let canon_repo = fs::canonicalize(repo_dir).ok()?;
+    if read_todo_location_file(&canon_repo).is_some() {
+        return None;
+    }
+    let resolved = if written_file.is_absolute() {
+        written_file.to_path_buf()
+    } else {
+        canon_repo.join(written_file)
+    };
+    let canon_file = fs::canonicalize(&resolved).ok()?;
+    if !canon_file.is_file() {
+        return None;
+    }
+    let rel = canon_file.strip_prefix(&canon_repo).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() || is_auto_detected_todo_rel(&rel_str) {
+        return None;
+    }
+    let first_seg = rel_str.split('/').next().unwrap_or("");
+    if first_seg == ".herdr" || SKIP_DIRS.contains(&first_seg) {
+        return None;
+    }
+    let ext_is_md = canon_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if !ext_is_md {
+        return None;
+    }
+    let stem_lower = canon_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !(stem_lower.contains("todo") || stem_lower.contains("tasks")) {
+        return None;
+    }
+    // 실제 체크박스/상태 항목이 1건 이상 있어야 TODO 파일로 인정한다.
+    progress_from_file(&canon_file, &rel_str)?;
+    write_todo_location_file(&canon_repo, &rel_str).ok()
+}
+
 /// `~` 또는 `~/...`로 시작하는 규칙을 홈 디렉터리 절대경로로 바꾼다. HOME을 못 읽으면 원문 그대로
 /// (저장소 루트 기준 상대경로로 취급) 되돌려 호출자가 기존 경로로 처리하게 한다.
 pub fn expand_home_in_spec(spec: &str) -> String {
@@ -907,5 +1023,60 @@ mod tests {
         for rel in SUBDIR_CANDIDATES {
             assert!(!repo.0.join(rel).exists(), "{} 생성됨", rel);
         }
+    }
+
+    #[test]
+    fn auto_registers_non_standard_todo_file_without_overwriting_existing() {
+        let repo = TempRepo::new("auto-reg");
+        // 1) 일반 문서(파일명에 todo/tasks 없음)는 체크박스가 있어도 자동 등록하지 않는다.
+        repo.write("docs/notes.md", "- [ ] random checkbox\n");
+        assert_eq!(
+            maybe_auto_register_todo_location(&repo.0, &repo.0.join("docs/notes.md")),
+            None
+        );
+        assert_eq!(read_todo_location_file(&repo.0), None);
+
+        // 2) 기본 자동감지 경로(TODO.md)는 굳이 .herdr/todo-path에 기록하지 않는다.
+        repo.write("TODO.md", "- [ ] root task\n");
+        assert_eq!(
+            maybe_auto_register_todo_location(&repo.0, &repo.0.join("TODO.md")),
+            None
+        );
+
+        // 3) 체크박스가 없는 빈 todo 파일은 등록하지 않는다.
+        repo.write("ops-notes/2026-12-17-todo.md", "# empty draft\n");
+        assert_eq!(
+            maybe_auto_register_todo_location(&repo.0, &repo.0.join("ops-notes/2026-12-17-todo.md")),
+            None
+        );
+
+        // 4) 비표준 경로의 체크박스 TODO 파일은 자동 등록된다.
+        repo.write(
+            "ops-notes/2026-12-17-todo.md",
+            "- [ ] first item\n- [x] done item\n",
+        );
+        let registered = maybe_auto_register_todo_location(
+            &repo.0,
+            Path::new("ops-notes/2026-12-17-todo.md"),
+        );
+        assert_eq!(registered.as_deref(), Some("ops-notes/2026-12-17-todo.md"));
+        assert_eq!(
+            read_todo_location_file(&repo.0).as_deref(),
+            Some("ops-notes/2026-12-17-todo.md")
+        );
+        let (loc, tp) = read_effective_task_progress(&repo.0);
+        assert_eq!(loc.as_deref(), Some("ops-notes/2026-12-17-todo.md"));
+        assert_eq!(tp.unwrap().total, 2);
+
+        // 5) 이미 .herdr/todo-path가 등록돼 있으면 다른 파일로 덮어쓰지 않는다.
+        repo.write("docs/plans/second-todo.md", "- [ ] another\n");
+        assert_eq!(
+            maybe_auto_register_todo_location(&repo.0, &repo.0.join("docs/plans/second-todo.md")),
+            None
+        );
+        assert_eq!(
+            read_todo_location_file(&repo.0).as_deref(),
+            Some("ops-notes/2026-12-17-todo.md")
+        );
     }
 }

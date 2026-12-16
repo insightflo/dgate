@@ -1559,10 +1559,73 @@ pub fn resource_guard(cmd: &str, cwd: &Path, max_worktrees_env: Option<&str>) ->
 /// PostToolUse 수집 — 항상 `{}`(빈 JSON 객체)를 반환한다(fail-open 계약).
 /// DB 기록은 `HERDR_DB_WRITE == "1"` AND `DECISION_READONLY != "1"`일 때만 수행하고,
 /// 자기 호출(dg.ts/dg-hook.ts 경로 포함)은 기록하지 않는다(B6).
+/// 비표준 위치의 체크박스 TODO 파일이 새로 쓰이면 `.herdr/todo-path`를 자동 등록한다(fail-open).
 /// 어떤 파싱 실패·DB 오류가 나더라도 절대 패닉하지 않는다.
 pub fn run_collect(stdin_json: &str, env: &HookEnv) -> Value {
+    let _ = maybe_auto_register_todo_from_collect(stdin_json, env);
     let _ = collect_inner(stdin_json, env);
     serde_json::json!({})
+}
+
+const TODO_WRITE_TOOL_NAMES: [&str; 8] = [
+    "write_file",
+    "edit_file",
+    "Write",
+    "Edit",
+    "write",
+    "edit",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
+
+fn maybe_auto_register_todo_from_collect(stdin_json: &str, env: &HookEnv) -> Option<String> {
+    if env.equals("DECISION_READONLY", "1")
+        || env.equals("HERDR_READONLY", "1")
+        || env.equals("DGATE_TODO_AUTO_REGISTER", "0")
+    {
+        return None;
+    }
+    let input: Value = serde_json::from_str(stdin_json).ok()?;
+    let error_v = input.get("error");
+    if !matches!(error_v, None | Some(Value::Null) | Some(Value::Bool(false))) {
+        return None;
+    }
+    let tool_call = input.get("toolCall")?.as_object()?;
+    let tool_name = tool_call.get("name").and_then(Value::as_str)?;
+    if !TODO_WRITE_TOOL_NAMES.contains(&tool_name) {
+        return None;
+    }
+    let args = tool_call.get("args").and_then(Value::as_object)?;
+    let raw_path = first_non_null(
+        args,
+        &[
+            "Path",
+            "path",
+            "file_path",
+            "filePath",
+            "target_file",
+            "targetFile",
+            "TargetFile",
+        ],
+    )
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+
+    let target = Path::new(raw_path);
+    let cwd_path = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    // 실제 .git 또는 .herdr 루트가 확인된 저장소에서만 자동 등록한다(임시 디렉터리 오염 방지).
+    let repo_root = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && target.is_absolute())
+        .and_then(crate::limits::find_repo_root)
+        .or_else(|| cwd_path.and_then(crate::limits::find_repo_root))?;
+    crate::task_progress::maybe_auto_register_todo_location(&repo_root, target)
 }
 
 fn collect_inner(stdin_json: &str, env: &HookEnv) -> Result<(), String> {
@@ -2700,6 +2763,44 @@ mod tests {
         for _ in 0..4 {
             assert!(run_guard(&read_src("/repo/src/y.ts"), &coder_env).reason.is_none());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_auto_registers_non_standard_todo_file_and_respects_opt_out() {
+        let dir = temp_dir("collect-todo-autoreg");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let todo_path = dir.join("docs").join("plans").join("wave1-todo.md");
+        std::fs::create_dir_all(todo_path.parent().unwrap()).unwrap();
+        std::fs::write(&todo_path, "- [ ] first task\n- [ ] second task\n").unwrap();
+
+        let payload = serde_json::json!({
+            "toolCall": {
+                "id": "tc-todo-1",
+                "name": "write_file",
+                "args": { "Path": todo_path.to_string_lossy() }
+            },
+            "cwd": dir.to_string_lossy(),
+        })
+        .to_string();
+
+        // opt-out(DGATE_TODO_AUTO_REGISTER=0)이면 등록하지 않는다.
+        let mut opt_out = plain_env();
+        opt_out.set("DGATE_TODO_AUTO_REGISTER", "0");
+        assert_eq!(run_collect(&payload, &opt_out), serde_json::json!({}));
+        assert_eq!(crate::task_progress::read_todo_location_file(&dir), None);
+
+        // readonly면 등록하지 않는다.
+        assert_eq!(run_collect(&payload, &ro_env()), serde_json::json!({}));
+        assert_eq!(crate::task_progress::read_todo_location_file(&dir), None);
+
+        // 기본(비-readonly)에서는 자동 등록된다(HERDR_DB_WRITE=1 불필요).
+        assert_eq!(run_collect(&payload, &plain_env()), serde_json::json!({}));
+        assert_eq!(
+            crate::task_progress::read_todo_location_file(&dir).as_deref(),
+            Some("docs/plans/wave1-todo.md")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

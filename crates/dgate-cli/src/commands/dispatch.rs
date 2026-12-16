@@ -281,6 +281,8 @@ struct DispatchPlan {
     decision_api: Option<Value>,
     /// 쓰기 태스크 브리프에 파일·줄번호 코드 앵커가 없을 때 경량 explore 선행을 권고한다.
     suggest_explore_first: bool,
+    /// 배차 전 TODO 게이트 판정 결과(워커 투입 거부 대신 미등록 시 TODO 작성 요청 주입).
+    todo_gate: Option<Value>,
 }
 
 struct PlanInput {
@@ -346,6 +348,7 @@ fn empty_plan(run_id: &str, db_path: &str) -> DispatchPlan {
         sharp_threshold: engine::SHARP_P_THRESHOLD,
         decision_api: None,
         suggest_explore_first: false,
+        todo_gate: None,
     }
 }
 
@@ -666,7 +669,28 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     // Change ① — 브리프가 주어지면 `{brief}`(= role_brief_path 치환) 문장을 프롬프트 끝에 붙인다.
     // TS scripts/dispatch.ts와 문장·치환 방식을 바이트 단위로 맞춘다.
     // 모든 세션(워커·리드, CLI·저장소 무관)에 공통으로 주입하는 규칙 — 브리프 문장 앞에 둔다(브리프가 끝에 와야 하는 테스트 유지).
-    const SESSION_COMMON_NOTES: &str = " 공통 규칙: 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 dg todo-location <위치규칙> --repo <프로젝트 루트> 로 등록하라(웹 대시보드가 바로 읽는다). 이미 등록된 저장소는 그 위치에 만든다.";
+    const SESSION_COMMON_NOTES: &str = " 공통 규칙: 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 dg todo-location --repo <프로젝트 루트> -- \"<위치규칙>\" 로 등록하라(웹 대시보드가 바로 읽는다). 이미 등록된 저장소는 그 위치에 만든다.";
+    let (todo_configured_location, todo_progress) =
+        dgate_core::task_progress::read_effective_task_progress(&input.repo_dir);
+    let has_todo = todo_progress.is_some();
+    let todo_gate_action = if has_todo {
+        "ok"
+    } else if !deferred && decision == "split" {
+        "inject_todo_request"
+    } else if !deferred && decision == "sharp" {
+        "missing_todo_readonly"
+    } else {
+        "missing_todo"
+    };
+    let todo_gate_json = json!({
+        "hasTodo": has_todo,
+        "configuredLocation": todo_configured_location,
+        "source": todo_progress.as_ref().map(|p| p.source_name.as_str()),
+        "done": todo_progress.as_ref().map(|p| p.done).unwrap_or(0),
+        "total": todo_progress.as_ref().map(|p| p.total).unwrap_or(0),
+        "remaining": todo_progress.as_ref().map(|p| p.total.saturating_sub(p.done)).unwrap_or(0),
+        "action": todo_gate_action,
+    });
     let brief_note = if brief_path.is_some() {
         " 브리프 파일을 먼저 읽고 두 축(Standards/Spec)과 Merge Danger을 따르라: {brief}"
     } else {
@@ -722,16 +746,23 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         session_name = Some(expected_session.clone());
         let lead_contract = resolve_role_contract_path(&input.repo_dir, &orch_root, "lead")
             .unwrap_or_else(|| ".herdr/roles/lead.md".to_string());
-        let prompt = format!("역할계약서 {lead_contract} 를 읽고 대기/수행하라.{SESSION_COMMON_NOTES}{brief_note}");
-        // TODO 위치 미등록 저장소면 등록 안내 — TODO 파일을 만들 때 `dg todo-location`으로 등록하게 한다.
-        if !input.repo_dir.join(".herdr/todo-path").exists() {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stdout().lock(),
-                "[hint] 이 저장소는 TODO 위치가 미등록이다 — TODO 파일을 만들면 `dg todo-location <위치규칙> --repo {}`로 등록하라(웹 할 일 패널이 바로 읽는다).",
+        // 배차 전 TODO 게이트: 워커 투입을 거부하지 않고, TODO 미등록 저장소면 리드 프롬프트에
+        // 자동 깨우기형 `[dgate TODO 작성 요청]`을 주입한다(브리프 문장은 끝에 유지).
+        let todo_request_note = if has_todo {
+            String::new()
+        } else if let Some(ref loc) = todo_configured_location {
+            format!(
+                " [dgate TODO 작성 요청] 이 저장소에 등록된 TODO 위치({loc})에 체크박스 항목이 없습니다. 코드 수정·워커 배차 전에 먼저 해당 위치에 체크박스(`- [ ] ...`) 형식의 TODO 항목을 작성한 뒤 작업을 진행하라."
+            )
+        } else {
+            format!(
+                " [dgate TODO 작성 요청] 이 저장소에 등록된 체크박스 TODO 파일이 없습니다. 코드 수정·워커 배차 전에 먼저 체크박스(`- [ ] ...`) 형식의 TODO 파일(예: TODO.md 또는 계획 문서)을 작성해 현재 작업 항목을 등록하고, 비표준 위치라면 `dg todo-location --repo {} -- \"<상대경로>\"`로 등록한 뒤 작업을 진행하라.",
                 input.repo_dir.display()
-            );
-        }
+            )
+        };
+        let prompt = format!(
+            "역할계약서 {lead_contract} 를 읽고 대기/수행하라.{SESSION_COMMON_NOTES}{todo_request_note}{brief_note}"
+        );
         if let Some(lead_spec) = roster_profile.roles.get(&RoleSlot::Lead) {
             let mut argv = vec![
                 "env".to_string(),
@@ -785,6 +816,7 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     }
     plan.sharp_threshold = sharp_threshold;
     plan.suggest_explore_first = suggest_explore_first;
+    plan.todo_gate = Some(todo_gate_json);
     if let Some(sn) = &plan.session_name {
         if !session_name_ok(sn) {
             plan.ok = false;
@@ -838,6 +870,11 @@ fn plan_to_json(plan: &DispatchPlan) -> Value {
             m.insert("suggestExploreFirst".to_string(), json!(true));
         }
     }
+    if let Some(ref tg) = plan.todo_gate {
+        if let Some(m) = v.as_object_mut() {
+            m.insert("todoGate".to_string(), tg.clone());
+        }
+    }
     v
 }
 
@@ -882,6 +919,20 @@ fn render_plan(plan: &DispatchPlan) {
     }
     if let Some(c) = &plan.carbon_brief_path {
         let _ = writeln!(out, "  carbon brief: {c}");
+    }
+    if let Some(ref tg) = plan.todo_gate {
+        let action = tg.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "inject_todo_request" {
+            let _ = writeln!(
+                out,
+                "  [todo-gate] TODO 미등록 → 리드 프롬프트에 [dgate TODO 작성 요청] 자동 주입 (차단 없음)"
+            );
+        } else if tg.get("hasTodo").and_then(Value::as_bool) == Some(true) {
+            let src = tg.get("source").and_then(Value::as_str).unwrap_or("TODO");
+            let done = tg.get("done").and_then(Value::as_u64).unwrap_or(0);
+            let total = tg.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let _ = writeln!(out, "  [todo-gate] ok ({src}, {done}/{total})");
+        }
     }
     if plan.suggest_explore_first {
         let _ = writeln!(
@@ -1596,5 +1647,53 @@ blast_radius: 테스트 경로 전반
         let tree_cap = evaluate_concurrency_budget(false, true, "split", 0, 0, 2, 0, None);
         assert!(tree_cap.deferred);
         assert!(tree_cap.reason.as_deref().unwrap_or("").contains("coding concurrency cap (2)"));
+    }
+
+    #[test]
+    fn pre_dispatch_todo_gate_injects_request_without_blocking_and_clears_when_todo_exists() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let mut inp = plan_input("", None);
+        inp.dry_run = true;
+        inp.db_path = None;
+        inp.repo_dir = repo.path().to_path_buf();
+
+        // 1) TODO 파일이 없는 저장소: 배차를 거부하지 않고(ok=true, deferred=false) 리드 프롬프트에 TODO 작성 요청 주입
+        let plan_missing = plan_dispatch_inner(&inp, None);
+        assert!(plan_missing.ok);
+        assert!(!plan_missing.deferred);
+        assert_eq!(plan_missing.hc_commands.len(), 1);
+        let prompt_missing = plan_missing.hc_commands[0].last().unwrap();
+        assert!(
+            prompt_missing.contains("[dgate TODO 작성 요청]"),
+            "TODO 미등록 시 작성 요청 주입 필요: {prompt_missing}"
+        );
+        let j_missing = plan_to_json(&plan_missing);
+        assert_eq!(j_missing["todoGate"]["hasTodo"], json!(false));
+        assert_eq!(j_missing["todoGate"]["action"], json!("inject_todo_request"));
+
+        // 2) 브리프 파일이 함께 주어져도 브리프 문장은 프롬프트 끝에 유지된다.
+        let brief = repo.path().join("brief.md");
+        std::fs::write(&brief, VALID_BRIEF).unwrap();
+        inp.brief_file = Some(brief.display().to_string());
+        let plan_with_brief = plan_dispatch_inner(&inp, None);
+        let prompt_brief = plan_with_brief.hc_commands[0].last().unwrap();
+        assert!(prompt_brief.contains("[dgate TODO 작성 요청]"));
+        assert!(prompt_brief.ends_with(&format!(
+            "브리프 파일을 먼저 읽고 두 축(Standards/Spec)과 Merge Danger을 따르라: {}",
+            brief.display()
+        )));
+
+        // 3) 체크박스 TODO 파일이 등록되면 주입 없이 ok 판정
+        std::fs::write(repo.path().join("TODO.md"), "- [ ] 첫 번째 작업\n").unwrap();
+        inp.brief_file = None;
+        let plan_ok = plan_dispatch_inner(&inp, None);
+        assert!(plan_ok.ok);
+        let prompt_ok = plan_ok.hc_commands[0].last().unwrap();
+        assert!(!prompt_ok.contains("[dgate TODO 작성 요청]"));
+        let j_ok = plan_to_json(&plan_ok);
+        assert_eq!(j_ok["todoGate"]["hasTodo"], json!(true));
+        assert_eq!(j_ok["todoGate"]["action"], json!("ok"));
+        assert_eq!(j_ok["todoGate"]["source"], json!("TODO.md"));
+        assert_eq!(j_ok["todoGate"]["remaining"], json!(1));
     }
 }
