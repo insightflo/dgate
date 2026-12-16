@@ -44,7 +44,7 @@ Bind any local CLI coding agents (`claude` · `codex` · `devin` · `pi` · `gem
 
 ## Live Control Surfaces
 
-`dgate` ships three native, read-only-first observation planes sharing one local SQLite SSOT (`~/.local/state/dgate/decision.db`): a **dual-view localhost SSE web dashboard** (`dg serve`), a **Rust ratatui TUI** (`dgate-tui`), and an **optional GPUI desktop app** (`dgate-gui`). All screenshots below are captured directly from the real UI with sanitized repository telemetry.
+`dgate` ships three native, read-only-first observation planes sharing one local SQLite SSOT (`~/.local/state/dgate/decision.db`): a **dual-view localhost SSE web dashboard** (`dg serve`, with persisted KLIC Dark/Light theme toggle, header Decision Gate ON/OFF switch, and Decision API Settings modal), a **Rust ratatui TUI** (`dgate-tui`), and an **optional GPUI desktop app** (`dgate-gui`). All screenshots below are captured directly from the real UI with sanitized repository telemetry.
 
 ### 1. Signal Topology (Dark Mode) — `dg serve`
 
@@ -91,13 +91,14 @@ Zero-dependency ratatui TUI (`~3.7ms` native startup) with hot-reloading `roster
 dgate-tui                                        # Native ratatui TUI (current repo; --all for all repos)
 dgate-tui --demo                                 # Render built-in demo snapshot (no DB or hc needed)
 dgate-tui --snapshot                             # Print static frame to stdout and exit
-dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (Dark Topology & Light Factory)
-dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run and Lead is idle (TODO≥1, 60s) or working solo (TODO≥2, 180s)
+dg serve --port 4747 --scope-tabs 0              # Localhost SSE web dashboard (KLIC Dark/Light theme, Topology & Factory views, Settings modal)
+dg serve --port 4747 --auto-wake                 # Auto-wake live Leads when 0 sub-agents run: missing TODO (60s), idle Lead (TODO≥1, 60s), or solo Lead (TODO≥2, 180s)
 dg explore "map auth middleware and test files"  # 1-line delegation to low-cost read-only explore worker (--bg for parallel hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # Reverse proxy + Cloudflare Access RS256 JWT guard
 dg footprint scan                                # Filesystem footprint & worker scope audit (dg footprint show)
-dg todo-location --repo <dir> -- "docs/roadmap.md"  # Register TODO path → picked up by web TODO pane
+dg todo-location --repo <dir> -- "docs/roadmap.md"  # Register TODO path → picked up by web TODO pane (non-standard *todo*/*tasks*.md files also auto-register on PostToolUse)
+npm run ui-gate                                  # Automated headless Chromium UI/contrast/a11y/security gate (16 checks)
 npm run dgate-gui                                # Optional GPUI 0.2.2 GPU-accelerated desktop app
 ```
 
@@ -231,7 +232,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **`dg suggest-session`** — Decides **ephemeral (1-task)** vs. **warm reuse (prompt cache)** for coders with 0 LLM calls (`verifier`/`advisor` are always ephemeral; auto-resets on 2× consecutive failure, compaction, 5 tasks / 35 turns, or <70% first-pass rate).
 - **`dg merge-train`** — Serializes `READY_PR` merges under strict branch protection with CI re-check and sublead merge-blocking guards.
 - **Task Authoring Companions (Optional, Stage-Based)** — Use [sdd-tool](https://github.com/JakeB-5/sdd-tool) (`sdd init` → `/sdd-spec` · `/sdd-tasks`, `.sdd/`) when starting greenfield projects or initial feature specs, and [todo-flow](https://github.com/JakeB-5/todo-flow) (`.todo-flow/`) for follow-up tracks once code matures; `dgate` auto-detects both checklists in TUI/GUI/Web dashboards and recommends them contextually in `dg setup --check`.
-- **Dispatcher Gates** — `--brief-file <path>` mechanically validates `## Standards` / `## Spec` / `## Merge Danger`, `door: one-way|two-way`, and `blast_radius` (≤500 chars, ≤64KB UTF-8; template: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)); `--after <fork_id>` defers dispatch until predecessor forks close.
+- **Dispatcher & TODO Gates** — `--brief-file <path>` mechanically validates `## Standards` / `## Spec` / `## Merge Danger`, `door: one-way|two-way`, and `blast_radius` (≤500 chars, ≤64KB UTF-8; template: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)); `--after <fork_id>` defers dispatch until predecessor forks close; and the **Pre-Dispatch TODO Gate** never blocks worker dispatch—when a repo has no checklist TODO file, `dg dispatch` injects `[dgate TODO 작성 요청]` into the Lead prompt (plus `todoGate` metadata), `dg serve` can nudge live Leads on `missing_todo` (auto-wake or manual button), and `dg hook --collect` auto-registers newly written non-standard `*todo*`/`*tasks*.md` files into `.herdr/todo-path`.
 
 <details>
 <summary><b>Complete <code>dg</code> Subcommand Reference (30 commands)</b></summary>
@@ -248,16 +249,16 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `retro` | Generate a redacted failure retrospective for the next worker brief |
 | `reconcile` | Reconcile finished `hc` terminals with open forks by exit code |
 | `settle-orphans` | Reconcile, then settle TTL-expired orphan forks (`--no-hc` optional) |
-| `todo-location` | Register, show, or clear `<repo>/.herdr/todo-path` for the web TODO panel |
+| `todo-location` | Register, show, or clear `<repo>/.herdr/todo-path` for the web TODO panel (non-standard checklist `*todo*`/`*tasks*.md` files also auto-register via `dg hook --collect`) |
 | `wrap` | Wrap a worker command with stall watchdogs, artifact contracts, usage/cost capture, retry, and atomic SSOT commit |
 | `compact` | Compact the SQLite decision DB and roll up old events/stats |
 | `stats` | Read cost and deduplicated execution/wait timing (`--cost`, `--timing`, `--days`) |
 | `checkpoint` | `create`/`verify`/`restore` git-native worktree snapshots with SHA-256 manifests |
 | `worktree` | `worktree remove` physically blocks deletion until checkpoint verification passes (`exit 4`) |
 | `report` | Produce a read-only rule-candidate report; never mutates prompts, code, or DB |
-| `hook` | `--guard` fail-closed readonly/resource guard or `--collect` fail-open telemetry hook |
+| `hook` | `--guard` fail-closed readonly/resource guard or `--collect` fail-open telemetry + automatic non-standard TODO path registration |
 | `setup` | Inspect environment, generate roster interactively, and opt-in install repo hooks/contracts (`--check`, `--json`, `--yes`, `--force`, `--repo`) |
-| `dispatch` | Issue a dispatch fork and worker command with `--brief-file`, `--after`, roster, and worktree-cap gates |
+| `dispatch` | Issue a dispatch fork and worker command with `--brief-file`, `--after`, roster, worktree-cap, and non-blocking pre-dispatch TODO request injection |
 | `dispatch-mode` | Read or set `off`/`strict` dispatch enforcement for `delegate_swarm` wraps |
 | `explore` | Delegate a read-only investigation to the low-cost `explore` slot (`--bg` uses `hc run --bg`) |
 | `send` | Send a verified `hc` message with retry (`--attempts`), exiting nonzero when delivery is unconfirmed |
@@ -267,7 +268,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `pipeline` | `init`/`step`/`status`/`run` deterministic 0-token sublead state machine |
 | `merge-train` | Serialize ready-PR merges with CI re-checks and sublead merge blocking |
 | `footprint` | `scan`/`show` filesystem growth, DB accumulation, and worker out-of-scope writes |
-| `serve` | Run the localhost SSE web dashboard with optional Cloudflare Access and auto-wake controls |
+| `serve` | Run the localhost SSE web dashboard with KLIC Dark/Light themes, header Decision Gate switch, persisted Settings modal, Cloudflare Access, and `missing_todo`/idle/solo auto-wake controls |
 
 </details>
 
@@ -342,6 +343,8 @@ The exhaustive per-variable manual is [docs/reference/environment-variables.md](
 | `DECISION_API_FALLBACK_MODEL` | Fallback model override (default `jev-latest`) |
 | `DECISION_API_FALLBACK_TIMEOUT_MS` | Fallback request timeout in ms (defaults to `DECISION_API_TIMEOUT_MS`, clamped to `50–30000`) |
 
+> Local dashboard overrides: the `dg serve` header Decision Gate switch and Settings modal persist non-secret options to `decision-api.json` and write-only API keys to `secrets.env` (`chmod 600`); explicit environment variables still take precedence when set.
+
 ### Guard & Role
 
 | Variable | Purpose |
@@ -366,6 +369,7 @@ The exhaustive per-variable manual is [docs/reference/environment-variables.md](
 | `DGATE_WRAP_RETRY` | Default transient-failure retry count (default `1`, valid range `0–5`) |
 | `DGATE_PRICING_FILE` | Pricing table path (default `~/.config/herdr-quad/pricing.json`) |
 | `DGATE_EXPLORE_WARN` | Set to `0` to disable the non-blocking lead explore-delegation soft hint |
+| `DGATE_TODO_AUTO_REGISTER` | Set to `0` to disable automatic `.herdr/todo-path` registration on PostToolUse (`dg hook --collect`) |
 
 ### Serve & Cloudflare Access
 
@@ -432,9 +436,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | Suite | Count | Command |
 | :--- | :--- | :--- |
-| **Rust workspace** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46) | **556 tests** | `cargo test --workspace` |
+| **Rust workspace** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46; baseline) | **556 tests** | `cargo test --workspace` |
 | **Node suites** (`tests/install-global.test.ts` 10 · `tests/onboarding-docs.test.ts` 10) | **20 tests** | `node --test tests/*.test.ts` |
-| **Total** | **576 tests** | `npm test` |
+| **Total (CI baseline)** | **576 tests** | `npm test` |
+| **Dashboard UI Gate** (Playwright Chromium: KLIC tokens, Dark/Light DOM contrast audit, header/modal a11y, key security) | **16 checks** | `npm run ui-gate` |
 
 ---
 

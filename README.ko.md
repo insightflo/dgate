@@ -44,7 +44,7 @@
 
 ## 라이브 관제 화면 (실화면)
 
-`dgate`는 단일 로컬 SQLite SSOT(`~/.local/state/dgate/decision.db`)를 공유하는 3종의 네이티브 관제 표면을 제공합니다: **듀얼 뷰 localhost SSE 웹 대시보드**(`dg serve`), **Rust ratatui TUI**(`dgate-tui`), **선택적 GPUI 데스크톱 앱**(`dgate-gui`). 아래 캡처는 모두 실제 UI에서 민감 경로를 제거해 촬영한 실화면입니다.
+`dgate`는 단일 로컬 SQLite SSOT(`~/.local/state/dgate/decision.db`)를 공유하는 3종의 네이티브 관제 표면을 제공합니다: **듀얼 뷰 localhost SSE 웹 대시보드**(`dg serve` — 영속화되는 KLIC Dark/Light 테마 토글, 헤더 Decision Gate ON/OFF 스위치, Decision API 설정 모달 내장), **Rust ratatui TUI**(`dgate-tui`), **선택적 GPUI 데스크톱 앱**(`dgate-gui`). 아래 캡처는 모두 실제 UI에서 민감 경로를 제거해 촬영한 실화면입니다.
 
 ### 1. 시그널 토폴로지 (Dark 모드) — `dg serve`
 
@@ -91,13 +91,14 @@ Lead · Sublead 클러스터(`↳ sublead-*`) · 병렬 워크트리 코더 · �
 dgate-tui                                        # 네이티브 ratatui TUI (현재 레포 · 전체는 --all)
 dgate-tui --demo                                 # 내장 데모 스냅숏 렌더 (DB·hc 불필요)
 dgate-tui --snapshot                             # 현재 상태 정적 프레임 stdout 출력
-dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보드 (Dark 토폴로지 · Light 팩토리)
-dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 리드 유휴(TODO≥1, 60s) 또는 리드 단독 작업(TODO≥2, 180s) 상태 자동 깨우기
+dg serve --port 4747 --scope-tabs 0              # localhost SSE 웹 대시보드 (KLIC Dark/Light 테마 · 토폴로지/팩토리 뷰 · 설정 모달)
+dg serve --port 4747 --auto-wake                 # 하위 에이전트가 0개일 때 TODO 미등록(60s)·리드 유휴(TODO≥1, 60s)·리드 단독 작업(TODO≥2, 180s) 자동 요청/깨우기
 dg explore "인증 미들웨어와 관련 테스트 구조 조사"  # 저비용 읽기전용 explore 워커 1줄 위임 (--bg로 병렬 hc run)
 dg serve --port 4747 --public-origin https://dg.example.com \
   --cf-access-team my-team --cf-access-aud <aud> --cf-access-email <allowed-email>  # 역방향 프록시 + Cloudflare Access RS256 JWT 이중 검증
 dg footprint scan                                # 파일시스템 발자국 + 워커 범위 감사 (dg footprint show)
-dg todo-location --repo <dir> -- "docs/roadmap.md"  # 프로젝트 TODO 위치 등록 → 웹 할 일 패널 연동
+dg todo-location --repo <dir> -- "docs/roadmap.md"  # 프로젝트 TODO 위치 등록 → 웹 할 일 패널 연동 (비표준 *todo*/*tasks*.md는 PostToolUse에서도 자동 등록)
+npm run ui-gate                                  # 헤드리스 Chromium UI·대비·접근성·보안 자동 검증 (16개 항목)
 npm run dgate-gui                                # 선택적 GPUI 0.2.2 GPU 가속 데스크톱 관제앱
 ```
 
@@ -231,7 +232,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 - **`dg suggest-session`** — 코더 세션의 **에페머럴(1작업 1세션) vs Warm 재사용(프롬프트 캐시)**을 LLM 호출 0회로 판정합니다(`verifier`/`advisor`는 항상 에페머럴, 연속 실패 2회·컴팩션·5작업/35턴·1차 통과율 <70% 시 자동 리셋).
 - **`dg merge-train`** — strict 브랜치 보호 환경에서 `READY_PR`들을 직렬 머지하며 CI 재실행·sublead 머지 차단 가드를 적용합니다.
 - **작업 문서 작성 동반 도구 (선택 · 단계별 조합)** — 신규 프로젝트·최초 진행 시에는 [sdd-tool](https://github.com/JakeB-5/sdd-tool)(`sdd init` → `/sdd-spec` · `/sdd-tasks`, `.sdd/`)으로 스펙·초기 작업 목록을 먼저 작성하고, 코드가 어느 정도 쌓인 뒤 후속 작업·트랙을 이어갈 때는 [todo-flow](https://github.com/JakeB-5/todo-flow)(`.todo-flow/`)를 사용합니다. `dgate`는 `.sdd/`와 `.todo-flow/` 체크박스를 모두 TUI/GUI/웹 할 일 패널에서 자동 인식하며 `dg setup --check`에서 환경에 맞게 안내합니다.
-- **디스패처 게이트** — `--brief-file <path>`는 `## Standards` · `## Spec` · `## Merge Danger`, `door: one-way|two-way`, `blast_radius`(≤500자, ≤64KB UTF-8)를 입구에서 기계 검증하며(템플릿: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)), `--after <fork_id>`는 선행 fork가 닫힐 때까지 발행을 보류합니다.
+- **디스패처 & TODO 게이트** — `--brief-file <path>`는 `## Standards` · `## Spec` · `## Merge Danger`, `door: one-way|two-way`, `blast_radius`(≤500자, ≤64KB UTF-8)를 입구에서 기계 검증하며(템플릿: [docs/verifier-brief-template.md](docs/verifier-brief-template.md)), `--after <fork_id>`는 선행 fork가 닫힐 때까지 발행을 보류합니다. **배차 전 TODO 게이트**는 워커 투입을 거부하지 않고 TODO 미등록 저장소의 리드 프롬프트에 `[dgate TODO 작성 요청]`을 자동 주입(`todoGate` 메타데이터 포함)하며, `dg serve`는 `missing_todo` 상태의 살아 있는 리드에 자동 깨우기·수동 버튼으로 TODO 작성을 요청하고, `dg hook --collect`는 비표준 경로의 체크박스 `*todo*`/`*tasks*.md` 파일을 `.herdr/todo-path`에 자동 등록합니다.
 
 <details>
 <summary><b><code>dg</code> 서브커맨드 전체 참조 (30개 명령)</b></summary>
@@ -248,16 +249,16 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `retro` | 다음 워커 브리프용 리덕션 실패 회고 생성 |
 | `reconcile` | 종료된 `hc` 터미널과 열린 fork를 exit 코드로 대조·정산 |
 | `settle-orphans` | reconcile 후 TTL 만료 고아 fork 정산 (`--no-hc` 선택) |
-| `todo-location` | `<repo>/.herdr/todo-path` 등록·조회·해제 — 웹 TODO 패널 연동 |
+| `todo-location` | `<repo>/.herdr/todo-path` 등록·조회·해제 — 웹 TODO 패널 연동 (비표준 체크박스 `*todo*`/`*tasks*.md`는 `dg hook --collect`가 자동 등록) |
 | `wrap` | 워커 명령을 스톨 워치독·산출물 계약·토큰/비용 수집·재시도·원자 SSOT 커밋으로 래핑 |
 | `compact` | SQLite 결정 DB와 오래된 이벤트·통계 압축 |
 | `stats` | 비용 및 중복 제거된 실행/대기 시간 읽기전용 통계 (`--cost`, `--timing`, `--days`) |
 | `checkpoint` | git 네이티브 워크트리 스냅숏 `create`/`verify`/`restore` + SHA-256 manifest |
 | `worktree` | `worktree remove` — 체크포인트 검증 전 삭제 물리 차단 (`exit 4`) |
 | `report` | 읽기전용 규칙 후보 리포트 생성 — 프롬프트·코드·DB 자동 변경 없음 |
-| `hook` | `--guard` fail-closed 읽기전용/자원 가드 · `--collect` fail-open 텔레메트리 훅 |
+| `hook` | `--guard` fail-closed 읽기전용/자원 가드 · `--collect` fail-open 텔레메트리 + 비표준 TODO 위치 자동 등록 |
 | `setup` | 환경 점검, 대화형 roster 생성, opt-in 레포 훅/계약 설치 (`--check`, `--json`, `--yes`, `--force`, `--repo`) |
-| `dispatch` | `--brief-file` · `--after` · roster · 워크트리 상한 게이트를 거쳐 dispatch fork와 워커 명령 발급 |
+| `dispatch` | `--brief-file` · `--after` · roster · 워크트리 상한 게이트 + 미등록 시 비차단 TODO 작성 요청 자동 주입으로 fork/명령 발급 |
 | `dispatch-mode` | `delegate_swarm` wrap의 `off`/`strict` dispatch 강제 모드 조회·설정 |
 | `explore` | 저비용 읽기전용 `explore` 슬롯에 조사 위임 (`--bg`는 `hc run --bg` 사용) |
 | `send` | 전달 확인·재시도가 있는 `hc` 메시지 전송 (`--attempts`), 미확인 시 nonzero 종료 |
@@ -267,7 +268,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `pipeline` | 결정적 0토큰 sublead 상태머신 `init`/`step`/`status`/`run` |
 | `merge-train` | CI 재확인과 sublead 머지 차단을 적용한 직렬 PR 머지 트레인 |
 | `footprint` | 파일시스템 증가·DB 누적·워커 범위 밖 쓰기 `scan`/`show` |
-| `serve` | localhost SSE 웹 대시보드 — 선택적 Cloudflare Access·auto-wake 제어 |
+| `serve` | localhost SSE 웹 대시보드 — KLIC Dark/Light 테마, 헤더 Decision Gate 스위치, 설정 모달, Cloudflare Access, `missing_todo`/유휴/단독 auto-wake 제어 |
 
 </details>
 
@@ -342,6 +343,8 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `DECISION_API_FALLBACK_MODEL` | Fallback 모델 오버라이드 (기본 `jev-latest`) |
 | `DECISION_API_FALLBACK_TIMEOUT_MS` | Fallback 요청 타임아웃 ms (기본 `DECISION_API_TIMEOUT_MS` 상속, `50–30000` 클램프) |
 
+> 로컬 대시보드 오버라이드: `dg serve` 헤더의 Decision Gate 스위치와 설정 모달에서 비시크릿 옵션은 `decision-api.json`에, 쓰기 전용 API 키는 `secrets.env`(`chmod 600`)에 영속화됩니다(명시적 환경변수가 설정된 경우 env가 우선).
+
 ### 가드·역할
 
 | 변수 | 용도 |
@@ -366,6 +369,7 @@ dg dispatch --task-kind multi_edit --repo /path/to/your-project --dry-run
 | `DGATE_WRAP_RETRY` | 일시 실패 기본 재시도 횟수 (기본 `1`, 범위 `0–5`) |
 | `DGATE_PRICING_FILE` | 단가표 경로 (기본 `~/.config/herdr-quad/pricing.json`) |
 | `DGATE_EXPLORE_WARN` | `0`이면 리드의 explore 위임 soft hint 비활성화 |
+| `DGATE_TODO_AUTO_REGISTER` | `0`이면 PostToolUse(`dg hook --collect`)의 비표준 TODO 파일 `.herdr/todo-path` 자동 등록 비활성화 |
 
 ### Serve·Cloudflare Access
 
@@ -432,9 +436,10 @@ default-members = ["crates/dgate-core", "crates/dgate-cli"]
 
 | 대상 | 테스트 수 | 실행 명령 |
 | :--- | :--- | :--- |
-| **Rust 워크스페이스** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46) | **556건** | `cargo test --workspace` |
+| **Rust 워크스페이스** (`dgate-core` 376 · `dgate-cli` 88 · `dgate-tui` 46 · `dgate-gui` 46 · 기준선) | **556건** | `cargo test --workspace` |
 | **Node 스위트** (`tests/install-global.test.ts` 10 · `tests/onboarding-docs.test.ts` 10) | **20건** | `node --test tests/*.test.ts` |
-| **전체** | **576건** | `npm test` |
+| **전체 (CI 기준선)** | **576건** | `npm test` |
+| **대시보드 UI 게이트** (Playwright Chromium: KLIC 토큰, Dark/Light DOM 대비 감사, 헤더/모달 접근성, 키 보안) | **16개 항목** | `npm run ui-gate` |
 
 ---
 
