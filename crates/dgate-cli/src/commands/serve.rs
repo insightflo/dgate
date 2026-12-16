@@ -1657,14 +1657,18 @@ fn dispatch_wake_async(
     });
 }
 
-fn decision_api_status_at(cfg_path: &Path) -> adapter::DecisionApiEffectiveStatus {
-    let env = adapter::process_env_map();
+fn decision_api_status_at(cfg_path: &Path, secrets_path: &Path) -> adapter::DecisionApiEffectiveStatus {
+    let mut env = adapter::process_env_map();
+    env.insert(
+        adapter::DECISION_SECRETS_FILE_ENV.to_string(),
+        secrets_path.to_string_lossy().into_owned(),
+    );
     let persisted = adapter::load_decision_api_persisted_at(cfg_path);
     adapter::resolve_decision_api_status(&env, &persisted)
 }
 
-fn handle_decision_api_config_get(stream: &mut TcpStream, cfg_path: &Path) {
-    let status = decision_api_status_at(cfg_path);
+fn handle_decision_api_config_get(stream: &mut TcpStream, cfg_path: &Path, secrets_path: &Path) {
+    let status = decision_api_status_at(cfg_path, secrets_path);
     write_json_response(
         stream,
         "200 OK",
@@ -1679,6 +1683,7 @@ fn handle_decision_api_config_post(
     port: u16,
     activity: &Arc<PollActivity>,
     cfg_path: &Path,
+    secrets_path: &Path,
 ) {
     if !is_local_json_write(req, port) {
         write_json_response(
@@ -1723,7 +1728,7 @@ fn handle_decision_api_config_post(
             return;
         }
         activity.touch_http();
-        let status = decision_api_status_at(cfg_path);
+        let status = decision_api_status_at(cfg_path, secrets_path);
         write_json_response(
             stream,
             "200 OK",
@@ -1732,10 +1737,48 @@ fn handle_decision_api_config_post(
         return;
     }
 
+    // 선택적 API 키 쓰기 전용 필드 — 오직 chmod 600 secrets.env에만 저장하며 응답·로그에 절대 노출하지 않는다.
+    let primary_api_key = match obj.get("primary_api_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        _ => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "primary_api_key must be a string"}).to_string(),
+            );
+            return;
+        }
+    };
+    let fallback_api_key = match obj.get("fallback_api_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        _ => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "fallback_api_key must be a string"}).to_string(),
+            );
+            return;
+        }
+    };
+    let clear_primary = obj.get("clear_primary_api_key").and_then(Value::as_bool).unwrap_or(false);
+    let clear_fallback = obj.get("clear_fallback_api_key").and_then(Value::as_bool).unwrap_or(false);
+    let wants_secret_update =
+        primary_api_key.is_some() || fallback_api_key.is_some() || clear_primary || clear_fallback;
+
     let mut next = adapter::load_decision_api_persisted_at(cfg_path);
     next.updated_at_ms = None;
+    let mut has_config_field = false;
 
     if let Some(raw_mode) = obj.get("mode") {
+        has_config_field = true;
         let Some(s) = raw_mode.as_str() else {
             write_json_response(
                 stream,
@@ -1756,6 +1799,7 @@ fn handle_decision_api_config_post(
     }
 
     if let Some(raw_model) = obj.get("model") {
+        has_config_field = true;
         let Some(s) = raw_model.as_str() else {
             write_json_response(
                 stream,
@@ -1769,6 +1813,7 @@ fn handle_decision_api_config_post(
     }
 
     if let Some(raw_fb_enabled) = obj.get("fallback_enabled") {
+        has_config_field = true;
         let Some(b) = raw_fb_enabled.as_bool() else {
             write_json_response(
                 stream,
@@ -1781,6 +1826,7 @@ fn handle_decision_api_config_post(
     }
 
     if let Some(raw_fb_model) = obj.get("fallback_model") {
+        has_config_field = true;
         let Some(s) = raw_fb_model.as_str() else {
             write_json_response(
                 stream,
@@ -1794,6 +1840,7 @@ fn handle_decision_api_config_post(
     }
 
     if let Some(raw_timeout) = obj.get("timeout_ms") {
+        has_config_field = true;
         let parsed_t = raw_timeout
             .as_u64()
             .or_else(|| raw_timeout.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
@@ -1808,24 +1855,52 @@ fn handle_decision_api_config_post(
         next.timeout_ms = Some(t);
     }
 
-    match adapter::save_decision_api_persisted_at(cfg_path, &next) {
-        Ok(_) => {
-            activity.touch_http();
-            let status = decision_api_status_at(cfg_path);
-            write_json_response(
-                stream,
-                "200 OK",
-                json!({ "ok": true, "decision_api": status }).to_string(),
-            );
-        }
-        Err(msg) => {
+    if has_config_field {
+        if let Err(msg) = adapter::validate_decision_api_persisted(&next) {
             write_json_response(
                 stream,
                 "400 Bad Request",
                 json!({"error": msg}).to_string(),
             );
+            return;
         }
     }
+
+    if wants_secret_update {
+        if let Err(msg) = adapter::upsert_decision_api_secrets_at(
+            secrets_path,
+            primary_api_key.as_deref(),
+            fallback_api_key.as_deref(),
+            clear_primary,
+            clear_fallback,
+        ) {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": msg}).to_string(),
+            );
+            return;
+        }
+    }
+
+    if has_config_field {
+        if let Err(msg) = adapter::save_decision_api_persisted_at(cfg_path, &next) {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": msg}).to_string(),
+            );
+            return;
+        }
+    }
+
+    activity.touch_http();
+    let status = decision_api_status_at(cfg_path, secrets_path);
+    write_json_response(
+        stream,
+        "200 OK",
+        json!({ "ok": true, "decision_api": status }).to_string(),
+    );
 }
 
 fn handle_wake_toggle(
@@ -2574,8 +2649,10 @@ fn handle_client(
         return;
     }
     if req.method == "POST" && path == "/api/decision-api/config" {
-        let cfg_path = adapter::decision_api_config_path(&adapter::process_env_map());
-        handle_decision_api_config_post(&mut stream, &mut reader, &req, port, &activity, &cfg_path);
+        let env = adapter::process_env_map();
+        let cfg_path = adapter::decision_api_config_path(&env);
+        let secrets_path = adapter::decision_api_secrets_path(&env);
+        handle_decision_api_config_post(&mut stream, &mut reader, &req, port, &activity, &cfg_path, &secrets_path);
         return;
     }
     if req.method == "POST" {
@@ -2584,8 +2661,10 @@ fn handle_client(
     }
 
     if req.method == "GET" && path == "/api/decision-api/config" {
-        let cfg_path = adapter::decision_api_config_path(&adapter::process_env_map());
-        handle_decision_api_config_get(&mut stream, &cfg_path);
+        let env = adapter::process_env_map();
+        let cfg_path = adapter::decision_api_config_path(&env);
+        let secrets_path = adapter::decision_api_secrets_path(&env);
+        handle_decision_api_config_get(&mut stream, &cfg_path, &secrets_path);
         return;
     }
     if req.method == "GET" && path == "/api/lead/screen" {
@@ -3380,6 +3459,7 @@ mod tests {
     fn decision_api_config_endpoints_guard_save_validate_and_reset() {
         let state_dir = tempfile::tempdir().expect("state tempdir");
         let cfg_path = state_dir.path().join("decision-api.json");
+        let secrets_path = state_dir.path().join("secrets.env");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
         let port = listener.local_addr().unwrap().port();
         let act = Arc::new(PollActivity::new());
@@ -3393,7 +3473,15 @@ mod tests {
             );
             client.write_all(raw.as_bytes()).expect("write req");
             let (req, mut reader) = read_request_target(&mut server_stream).expect("parse req");
-            handle_decision_api_config_post(&mut server_stream, &mut reader, &req, port, &act, &cfg_path);
+            handle_decision_api_config_post(
+                &mut server_stream,
+                &mut reader,
+                &req,
+                port,
+                &act,
+                &cfg_path,
+                &secrets_path,
+            );
             let _ = server_stream.shutdown(std::net::Shutdown::Both);
             drop(reader);
             drop(server_stream);
@@ -3406,25 +3494,34 @@ mod tests {
         let blocked = send_post("evil.example", r#"{"mode":"shadow"}"#);
         assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
 
-        // 2) 정상 저장 → 200 OK + 파일 영속화
+        // 2) 정상 저장 + API 키 저장 → 200 OK, secrets.env 기록, 응답 본문에 키 원문 미노출
         let local = format!("127.0.0.1:{port}");
+        let secret_p = "SECRET-PRIMARY-TEST-KEY-98765";
+        let secret_f = "SECRET-FALLBACK-TEST-KEY-54321";
         let body = json!({
             "mode": "shadow",
             "model": "gemini-decision-2",
             "fallback_enabled": true,
             "fallback_model": "jev-latest",
-            "timeout_ms": 2500
+            "timeout_ms": 2500,
+            "primary_api_key": secret_p,
+            "fallback_api_key": secret_f
         })
         .to_string();
         let ok = send_post(&local, &body);
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
         assert!(ok.contains(r#""ok":true"#) && ok.contains(r#""mode":"shadow""#), "{ok}");
+        assert!(!ok.contains(secret_p), "응답에 primary 키 원문 노출 금지");
+        assert!(!ok.contains(secret_f), "응답에 fallback 키 원문 노출 금지");
+        assert!(ok.contains(r#""primary_file":true"#) && ok.contains(r#""fallback_file":true"#), "{ok}");
         let loaded = adapter::load_decision_api_persisted_at(&cfg_path);
         assert_eq!(loaded.mode, Some(DecisionApiMode::Shadow));
         assert_eq!(loaded.model.as_deref(), Some("gemini-decision-2"));
         assert_eq!(loaded.fallback_enabled, Some(true));
         assert_eq!(loaded.fallback_model.as_deref(), Some("jev-latest"));
         assert_eq!(loaded.timeout_ms, Some(2500));
+        let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_raw.contains(secret_p) && !cfg_raw.contains(secret_f), "decision-api.json에 키 미저장");
 
         // 3) 잘못된 값 → 400 Bad Request
         let bad_mode = send_post(&local, r#"{"mode":"turbo"}"#);
@@ -3432,7 +3529,12 @@ mod tests {
         let bad_timeout = send_post(&local, r#"{"timeout_ms":5}"#);
         assert!(bad_timeout.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad_timeout}");
 
-        // 4) reset → 200 OK + 파일 제거
+        // 4) 키 삭제 → secrets.env에서 제거
+        let cleared = send_post(&local, r#"{"clear_primary_api_key":true}"#);
+        assert!(cleared.starts_with("HTTP/1.1 200 OK\r\n"), "{cleared}");
+        assert!(cleared.contains(r#""primary_file":false"#), "{cleared}");
+
+        // 5) reset → 200 OK + config 파일 제거
         let reset = send_post(&local, r#"{"reset":true}"#);
         assert!(reset.starts_with("HTTP/1.1 200 OK\r\n"), "{reset}");
         assert!(!cfg_path.exists());

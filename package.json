@@ -7,6 +7,7 @@
   "scripts": {
     "build": "cargo build --release --workspace",
     "test": "cargo test --workspace && node --test tests/*.test.ts",
+    "ui-gate": "python3 ./scripts/ui-gate.py",
     "dg": "cargo run -p dgate-cli --bin dg --",
     "setup": "cargo run -p dgate-cli --bin dg -- setup",
     "setup:check": "cargo run -p dgate-cli --bin dg -- setup --check",

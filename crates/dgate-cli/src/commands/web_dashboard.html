@@ -1,32 +1,108 @@
 <!doctype html>
-<html lang="ko">
+<html lang="ko" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>dgate · Obsidian Signal Topology</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23090c12'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%232dd4bf'/%3E%3C/svg%3E" />
+<title>dgate · Decision Gate Topology</title>
+<script>try{var t=localStorage.getItem('dgate.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(_){}</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101722'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23245fc2'/%3E%3C/svg%3E" />
 <style>
-  :root {
-    --bg: #090c12;
-    --bg-panel: rgba(15, 20, 31, 0.90);
-    --bg-card: #111724;
-    --bg-card-2: #151d2d;
-    --border: #263248;
-    --border-soft: rgba(148, 163, 184, 0.20);
-    --text: #e8eef8;
-    --soft: #a9b8cf;
-    --muted: #687790;
+  /* KLIC Design System 4-layer tokens (https://design.klic.co.kr/#tokens) */
+  :root, :root[data-theme="dark"] {
+    --klic-surface: #101722;
+    --klic-well: #0c1320;
+    --klic-panel: #172132;
+    --klic-soft: #1d2b40;
+    --klic-selected: #20365c;
+    --klic-text: #e8eef8;
+    --klic-muted: #a8b6cc;
+    --klic-border: #31425c;
+    --klic-control-border: #3b5070;
+    --klic-accent: #91b6ff;
+    --klic-accent-hover: #adc9ff;
+    --klic-on-accent: #132c46;
+    --klic-success: #34d399;
+    --klic-success-surface: rgba(16, 185, 129, 0.14);
+    --klic-warning: #fbbf24;
+    --klic-warning-surface: rgba(245, 158, 11, 0.14);
+    --klic-danger: #fb7185;
+    --klic-danger-surface: rgba(244, 63, 94, 0.14);
+    --klic-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+    --klic-motion-fast: 160ms;
+    --klic-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --klic-heading-font: "Inter", "Pretendard", "Noto Sans KR", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --klic-mono-font: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    color-scheme: dark;
+
+    --bg: var(--klic-surface);
+    --bg-panel: rgba(23, 33, 50, 0.94);
+    --bg-card: var(--klic-panel);
+    --bg-card-2: var(--klic-soft);
+    --panel: var(--klic-panel);
+    --border: var(--klic-border);
+    --line: var(--klic-border);
+    --border-soft: rgba(168, 182, 204, 0.22);
+    --text: var(--klic-text);
+    --soft: var(--klic-muted);
+    --muted: #8496b2;
+    --blue: #245fc2;
     --amber: #f59e0b;
     --gold: #facc15;
     --teal: #2dd4bf;
-    --cyan: #38bdf8;
+    --cyan: #60a5fa;
     --violet: #c084fc;
     --rose: #fb7185;
-    --wire-casing: #090c12;
-    --wire-label-bg: #0e131f;
-    --wire-label-text: #a9bad4;
+    --wire-casing: #101722;
+    --wire-label-bg: #172132;
+    --wire-label-text: #c4d5f5;
+    --mono: var(--klic-mono-font);
+  }
+  :root[data-theme="light"] {
+    --klic-surface: #fbfcfe;
+    --klic-well: #eef3f9;
+    --klic-panel: #ffffff;
+    --klic-soft: #f5f7fb;
+    --klic-selected: #eaf0fb;
+    --klic-text: #132c46;
+    --klic-muted: #52657b;
+    --klic-border: #dfe5ee;
+    --klic-control-border: #cbd5e1;
+    --klic-accent: #245fc2;
+    --klic-accent-hover: #1d4fa3;
+    --klic-on-accent: #ffffff;
+    --klic-success: #047857;
+    --klic-success-surface: #ecfdf5;
+    --klic-warning: #b45309;
+    --klic-warning-surface: #fffbeb;
+    --klic-danger: #b91c1c;
+    --klic-danger-surface: #fef2f2;
+    --klic-shadow: 0 8px 36px rgba(19, 44, 70, 0.08);
+    color-scheme: light;
+
+    --bg: var(--klic-surface);
+    --bg-panel: #ffffff;
+    --bg-card: #ffffff;
+    --bg-card-2: var(--klic-soft);
+    --panel: #ffffff;
+    --border: var(--klic-border);
+    --line: var(--klic-border);
+    --border-soft: rgba(19, 44, 70, 0.14);
+    --text: var(--klic-text);
+    --soft: var(--klic-muted);
+    --muted: #52657b;
+    --blue: #245fc2;
+    --amber: #b45309;
+    --gold: #a16207;
+    --teal: #047857;
+    --cyan: #245fc2;
+    --violet: #5b47c2;
+    --rose: #b91c1c;
+    --wire-casing: #fbfcfe;
+    --wire-label-bg: #ffffff;
+    --wire-label-text: #132c46;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { margin: 0; padding: 0; height: 100%; }
   body {
     overflow: hidden;
@@ -53,8 +129,8 @@
   }
   .topline {
     height: 53px; padding: 0 18px;
-    display: grid; grid-template-columns: minmax(220px, 1fr) auto minmax(220px, 1fr);
-    align-items: center; gap: 16px;
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center; gap: 14px;
   }
   .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
   .brand-name { font-size: 16px; font-weight: 850; letter-spacing: 0.2px; }
@@ -75,9 +151,10 @@
   }
   .top-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
   .btn {
-    border: 1px solid var(--border); border-radius: 9px;
+    display: inline-flex; align-items: center; gap: 5px; height: 32px;
+    border: 1px solid var(--border); border-radius: 8px;
     background: var(--bg-card-2); color: var(--text);
-    font-size: 11.5px; font-weight: 700; padding: 6px 11px;
+    font-size: 11.5px; font-weight: 700; padding: 0 11px; white-space: nowrap;
     cursor: pointer; transition: border-color .16s, color .16s, box-shadow .16s;
   }
   .btn:hover { border-color: var(--teal); color: var(--teal); }
@@ -959,51 +1036,378 @@
   body.mode-factory .task-add-row select, body.mode-factory .task-add-row input { background: #ffffff; border-color: #d5dee9; color: #0f172a; }
   body.mode-factory .local-error { background: #fef2f2; color: #b91c1c; }
   body.mode-factory .repo-card { background: #f0fdf4; border-color: #bbf7d0; }
-  .da-card { border: 1px solid var(--line); border-radius: 10px; background: rgba(148,163,184,.045); padding: 10px; display: flex; flex-direction: column; gap: 9px; }
-  .da-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .da-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .da-badge { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; font-family: var(--mono); font-size: 9.5px; font-weight: 750; color: var(--soft); }
-  .da-badge.on { border-color: rgba(45,212,191,.5); color: var(--teal); background: rgba(45,212,191,.10); }
-  .da-badge.shadow { border-color: rgba(245,158,11,.5); color: var(--amber); background: rgba(245,158,11,.10); }
-  .da-badge.warn { border-color: rgba(244,63,94,.5); color: var(--rose); background: rgba(244,63,94,.10); }
-  .da-badge.ok { border-color: rgba(45,212,191,.38); color: var(--teal); }
-  .da-mode-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
-  .da-mode-btn { border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--soft); padding: 6px 8px; font-family: var(--mono); font-size: 10.5px; font-weight: 800; cursor: pointer; text-transform: uppercase; transition: border-color .15s, color .15s, background .15s; }
-  .da-mode-btn:hover { border-color: var(--cyan); color: var(--text); }
-  .da-mode-btn:focus-visible, .da-preset:focus-visible, .da-btn:focus-visible, .da-input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  .da-mode-btn[aria-pressed="true"][data-da-mode="off"] { border-color: rgba(148,163,184,.65); color: var(--text); background: rgba(148,163,184,.16); }
-  .da-mode-btn[aria-pressed="true"][data-da-mode="shadow"] { border-color: rgba(245,158,11,.7); color: var(--amber); background: rgba(245,158,11,.14); }
-  .da-mode-btn[aria-pressed="true"][data-da-mode="on"] { border-color: rgba(45,212,191,.7); color: var(--teal); background: rgba(45,212,191,.14); }
-  .da-grid { display: grid; grid-template-columns: 1fr; gap: 7px; }
-  .da-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .da-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .da-label { color: var(--soft); font-size: 10px; font-weight: 750; }
-  .da-input { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--text); padding: 6px 8px; font: 11px var(--mono); font-variant-numeric: tabular-nums; }
-  .da-input:disabled { opacity: .55; cursor: not-allowed; }
-  .da-presets { display: flex; gap: 4px; flex-wrap: wrap; }
-  .da-preset { border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--muted); padding: 2px 6px; font-family: var(--mono); font-size: 9.5px; cursor: pointer; }
-  .da-preset:hover { border-color: var(--cyan); color: var(--cyan); }
-  .da-preset.active { border-color: rgba(56,189,248,.55); color: var(--cyan); background: rgba(56,189,248,.10); }
-  .da-row-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .da-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .da-btn { border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--text); padding: 5px 10px; font-size: 10.5px; font-weight: 750; cursor: pointer; }
-  .da-btn.primary { border-color: rgba(45,212,191,.6); background: rgba(45,212,191,.14); color: var(--teal); }
-  .da-btn.primary:hover { background: rgba(45,212,191,.22); }
-  .da-btn:hover { border-color: var(--cyan); color: var(--cyan); }
-  .da-btn:disabled { opacity: .5; cursor: not-allowed; }
-  .da-note { color: var(--muted); font-size: 10px; line-height: 1.4; }
-  .da-status { font-size: 10.5px; line-height: 1.35; min-height: 14px; color: var(--teal); }
-  .da-status.err { color: var(--rose); }
-  body.mode-factory .da-card { background: #f8fafc; border-color: #dbe4ef; }
-  body.mode-factory .da-input { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
-  body.mode-factory .da-mode-btn, body.mode-factory .da-btn, body.mode-factory .da-preset { background: #ffffff; border-color: #cbd5e1; color: #334155; }
-  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="on"] { background: #ecfdf5; border-color: #10b981; color: #047857; }
-  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="shadow"] { background: #fffbeb; border-color: #f59e0b; color: #b45309; }
-  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="off"] { background: #e2e8f0; border-color: #94a3b8; color: #0f172a; }
-  body.mode-factory .da-btn.primary { background: #0f172a; border-color: #0f172a; color: #ffffff; }
-  body.mode-factory .da-badge.on { background: #ecfdf5; border-color: #10b981; color: #047857; }
-  body.mode-factory .da-badge.shadow { background: #fffbeb; border-color: #f59e0b; color: #b45309; }
-  body.mode-factory .da-badge.warn { background: #fef2f2; border-color: #ef4444; color: #b91c1c; }
+
+  /* ---------- KLIC Light Mode (applies cleanly to BOTH Topology & Factory views) ---------- */
+  :root[data-theme="light"] body {
+    background-color: var(--klic-surface);
+    background-image: radial-gradient(rgba(19, 44, 70, 0.055) 1px, transparent 1px);
+    background-size: 22px 22px;
+    color: var(--klic-text);
+    font-family: var(--klic-heading-font);
+  }
+  :root[data-theme="dark"] body {
+    background-color: var(--klic-surface);
+    background-image:
+      radial-gradient(circle at 18% 20%, rgba(145, 182, 255, 0.08), transparent 32%),
+      radial-gradient(circle at 75% 28%, rgba(45, 212, 191, 0.06), transparent 30%),
+      radial-gradient(rgba(168, 182, 204, 0.09) 1px, transparent 1px);
+    background-size: auto, auto, 22px 22px;
+    font-family: var(--klic-heading-font);
+  }
+  :root[data-theme="light"] .topchrome { background: var(--klic-panel); border-bottom-color: var(--klic-border); backdrop-filter: none; }
+  :root[data-theme="light"] .view-switcher, :root[data-theme="light"] .wire-segmented { background: var(--klic-soft); border-color: var(--klic-border); box-shadow: none; }
+  :root[data-theme="light"] .view-seg, :root[data-theme="light"] .wire-seg { color: var(--klic-muted); }
+  :root[data-theme="light"] .view-seg:hover, :root[data-theme="light"] .wire-seg:hover { color: var(--klic-text); background: rgba(255,255,255,.78); }
+  :root[data-theme="light"] .view-seg.active, :root[data-theme="light"] .wire-seg.active { color: var(--klic-accent); background: var(--klic-panel); box-shadow: inset 0 0 0 1px rgba(36,95,194,.28), 0 1px 2px rgba(19,44,70,.06); }
+  :root[data-theme="light"] .scope-tab { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .scope-tab:hover { color: var(--klic-text); border-color: var(--klic-control-border); }
+  :root[data-theme="light"] .scope-tab.active { color: var(--klic-accent); border-color: rgba(36,95,194,.42); background: var(--klic-selected); box-shadow: none; }
+  :root[data-theme="light"] .btn { background: var(--klic-panel); border-color: var(--klic-control-border); color: var(--klic-text); box-shadow: none; border-radius: 8px; }
+  :root[data-theme="light"] .btn:hover { background: var(--klic-soft); border-color: var(--klic-accent); color: var(--klic-accent); }
+  :root[data-theme="light"] .btn.paused { background: var(--klic-warning-surface); border-color: rgba(180,83,9,.42); color: var(--klic-warning); box-shadow: none; }
+  :root[data-theme="light"] .status-bit, :root[data-theme="light"] .provider-pill { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-muted); box-shadow: none; }
+  :root[data-theme="light"] .status-bit.live { color: var(--klic-success); border-color: rgba(4,120,87,.32); background: var(--klic-success-surface); }
+  :root[data-theme="light"] .status-bit.warn { color: var(--klic-warning); border-color: rgba(180,83,9,.32); background: var(--klic-warning-surface); }
+  :root[data-theme="light"] .status-bit.fail { color: var(--klic-danger); border-color: rgba(185,28,28,.30); background: var(--klic-danger-surface); }
+  :root[data-theme="light"] .provider-pill { color: var(--klic-accent); border-color: rgba(36,95,194,.28); background: var(--klic-selected); }
+  :root[data-theme="light"] .provider-pill.empty { color: var(--klic-muted); background: var(--klic-panel); }
+  :root[data-theme="light"] .col-resizer::before { background: var(--klic-border); }
+  :root[data-theme="light"] .col-resizer:hover::before, :root[data-theme="light"] .col-resizer.dragging::before { background: var(--klic-accent); }
+  :root[data-theme="light"] .todo-pane { background: var(--klic-panel); border-right-color: var(--klic-border); box-shadow: 0 4px 20px rgba(19,44,70,.04); }
+  :root[data-theme="light"] .todo-toolbar { background: var(--klic-panel); border-bottom-color: var(--klic-border); }
+  :root[data-theme="light"] .todo-filter-group { background: var(--klic-soft); border: 1px solid var(--klic-border); }
+  :root[data-theme="light"] .todo-filter-btn { color: var(--klic-muted); }
+  :root[data-theme="light"] .todo-filter-btn.on { background: var(--klic-panel); color: var(--klic-accent); box-shadow: 0 1px 2px rgba(19,44,70,.06); }
+  :root[data-theme="light"] .todo-sort-select { background: var(--klic-panel); border: 1px solid var(--klic-control-border); color: var(--klic-text); }
+  :root[data-theme="light"] .task-repo-name { color: var(--klic-text); }
+  :root[data-theme="light"] .task-btn { background: var(--klic-panel); border-color: var(--klic-control-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .task-btn:hover { border-color: var(--klic-accent); color: var(--klic-accent); background: var(--klic-soft); }
+  :root[data-theme="light"] .task-btn.on { background: var(--klic-selected); border-color: rgba(36,95,194,.42); color: var(--klic-accent); }
+  :root[data-theme="light"] .task-table tr.task-row:hover td { background: var(--klic-soft); }
+  :root[data-theme="light"] .todo-wt-dock { background: var(--klic-soft); }
+  :root[data-theme="light"] .stage-wrap::before { background-image: radial-gradient(rgba(19,44,70,.065) 1px, transparent 1px); mask-image: none; }
+  :root[data-theme="light"] .stage-wrap::after { background: none; }
+  :root[data-theme="light"] .card { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-text); box-shadow: var(--klic-shadow); }
+  :root[data-theme="light"] .card.selected { box-shadow: 0 0 0 2px var(--klic-accent), var(--klic-shadow); border-color: var(--klic-accent); }
+  :root[data-theme="light"] .card.amber { border-color: rgba(180,83,9,.42); }
+  :root[data-theme="light"] .card.gold { border-color: rgba(161,98,7,.42); }
+  :root[data-theme="light"] .card.teal { border-color: rgba(4,120,87,.42); }
+  :root[data-theme="light"] .card.cyan { border-color: rgba(36,95,194,.42); }
+  :root[data-theme="light"] .card.violet { border-color: rgba(91,71,194,.42); }
+  :root[data-theme="light"] .card.dim { background: var(--klic-soft); border-color: var(--klic-border); box-shadow: none; }
+  :root[data-theme="light"] .worker-chip, :root[data-theme="light"] .probe-item, :root[data-theme="light"] .route-pill { background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="light"] .addr-pill { color: var(--klic-accent); border-color: rgba(36,95,194,.28); background: var(--klic-selected); }
+  :root[data-theme="light"] .inspector { background: var(--klic-panel); border-left-color: var(--klic-border); box-shadow: -8px 0 24px rgba(19,44,70,.04); }
+  :root[data-theme="light"] .insp-tabs { border-bottom-color: var(--klic-border); background: var(--klic-soft); }
+  :root[data-theme="light"] .insp-tab { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .insp-tab.active { color: var(--klic-accent); border-color: rgba(36,95,194,.38); background: var(--klic-selected); }
+  :root[data-theme="light"] .insp-statusline { border-bottom-color: var(--klic-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .pulse-pill { background: var(--klic-panel); border-color: var(--klic-border); }
+  :root[data-theme="light"] .node-chip { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .node-chip:hover { color: var(--klic-text); border-color: var(--klic-control-border); }
+  :root[data-theme="light"] .node-chip.active { color: var(--klic-accent); border-color: rgba(36,95,194,.42); background: var(--klic-selected); }
+  :root[data-theme="light"] .detail-card { background: var(--klic-panel); border-color: var(--klic-border); box-shadow: 0 2px 10px rgba(19,44,70,.04); }
+  :root[data-theme="light"] .log-line, :root[data-theme="light"] .local-link, :root[data-theme="light"] .trigger-card, :root[data-theme="light"] .live-row, :root[data-theme="light"] .outcome-tile { background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="light"] .bar-track { background: #e2e8f0; box-shadow: none; }
+  :root[data-theme="light"] .bar-thresh { background: var(--klic-text); box-shadow: none; }
+  :root[data-theme="light"] .lead-console { background: var(--klic-soft); border-top-color: var(--klic-accent); box-shadow: none; }
+  :root[data-theme="light"] .lead-console::before { background: linear-gradient(90deg, var(--klic-accent), rgba(36,95,194,.12)); }
+  :root[data-theme="light"] .lc-head { background: var(--klic-selected); border-bottom-color: var(--klic-border); color: var(--klic-muted); }
+  :root[data-theme="light"] .lc-title { color: var(--klic-accent); }
+  :root[data-theme="light"] .lc-target { background: var(--klic-panel); color: var(--klic-text); border-color: var(--klic-border); }
+  :root[data-theme="light"] .lc-legend .lc-user { background: #d1fae5; border-color: #047857; color: #065f46; }
+  :root[data-theme="light"] .lc-legend .lc-steer { background: #dbeafe; border-color: #245fc2; color: #1e3a8a; }
+  :root[data-theme="light"] .lc-legend .lc-agent { background: #ede9fe; border-color: #6d28d9; color: #4c1d95; }
+  :root[data-theme="light"] .lc-legend .lc-tool, :root[data-theme="light"] .lc-legend .lc-thought { color: var(--klic-muted); }
+  :root[data-theme="light"] .lc-quick .q-chip { background: var(--klic-selected); border-color: rgba(36,95,194,.32); color: var(--klic-text); }
+  :root[data-theme="light"] .lc-quick .q-chip:hover { background: #dce7fa; border-color: var(--klic-accent); }
+  :root[data-theme="light"] .lc-quick .q-chip .q-key { color: var(--klic-accent); }
+  :root[data-theme="light"] .lc-quick .q-input { background: var(--klic-panel); color: var(--klic-text); border-color: var(--klic-control-border); }
+  :root[data-theme="light"] .lc-send { background: var(--klic-accent); border-color: var(--klic-accent); color: var(--klic-on-accent); }
+  :root[data-theme="light"] .lc-out, :root[data-theme="light"] .lc-composer textarea { background: var(--klic-panel); color: var(--klic-text); border-color: var(--klic-border); }
+  :root[data-theme="light"] .lc-out .lc-l, :root[data-theme="light"] .lc-out .lc-r-lead, :root[data-theme="light"] .lc-out .lc-md td { color: var(--klic-text); }
+  :root[data-theme="light"] .lc-out .lc-bul { color: var(--klic-text); }
+  :root[data-theme="light"] .lc-out .lc-r-user { background: var(--klic-success-surface); border-left-color: var(--klic-success); color: #065f46; }
+  :root[data-theme="light"] .lc-out .lc-r-agent { background: #ede9fe; border-left-color: #6d28d9; color: #4c1d95; }
+  :root[data-theme="light"] .lc-out .lc-r-tool, :root[data-theme="light"] .lc-out .lc-r-thought { color: var(--klic-muted); }
+  :root[data-theme="light"] .lc-out .lc-md { background: var(--klic-soft); border-left-color: var(--klic-control-border); }
+  :root[data-theme="light"] .factory-view-title { color: var(--klic-text); }
+  :root[data-theme="light"] .factory-view-sub { color: var(--klic-muted); }
+  :root[data-theme="light"] .factory-node, :root[data-theme="light"] .factory-band, :root[data-theme="light"] .host-cell { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="light"] .mobile-tabs { background: var(--klic-panel); border-top-color: var(--klic-border); }
+  :root[data-theme="light"] .mobile-tab.on { color: var(--klic-accent); }
+  :root[data-theme="light"] .repo-card { background: var(--klic-success-surface); border-color: rgba(4,120,87,.28); }
+  :root[data-theme="light"] .fp-pre { background: var(--klic-soft); color: var(--klic-text); border-color: var(--klic-border); }
+
+  /* Keep Dark mode crisp even when viewing Factory layout */
+  :root[data-theme="dark"] body.mode-factory {
+    --bg: var(--klic-surface);
+    --bg-panel: var(--klic-panel);
+    --bg-card: var(--klic-panel);
+    --bg-card-2: var(--klic-soft);
+    --border: var(--klic-border);
+    --text: var(--klic-text);
+    --soft: var(--klic-muted);
+    --muted: #8496b2;
+    --teal: #2dd4bf;
+    --cyan: #91b6ff;
+    --violet: #c084fc;
+    --rose: #fb7185;
+    --wire-casing: #101722;
+    --wire-label-bg: #172132;
+    --wire-label-text: #c4d5f5;
+    background-color: var(--klic-surface);
+    background-image: radial-gradient(rgba(168,182,204,0.09) 1px, transparent 1px);
+  }
+  :root[data-theme="dark"] body.mode-factory .topchrome { background: rgba(23,33,50,.94); border-bottom-color: var(--klic-border); }
+  :root[data-theme="dark"] body.mode-factory .todo-pane,
+  :root[data-theme="dark"] body.mode-factory .inspector,
+  :root[data-theme="dark"] body.mode-factory .detail-card { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="dark"] body.mode-factory .insp-tabs,
+  :root[data-theme="dark"] body.mode-factory .todo-toolbar { background: var(--klic-soft); border-color: var(--klic-border); }
+  :root[data-theme="dark"] body.mode-factory .insp-tab,
+  :root[data-theme="dark"] body.mode-factory .node-chip,
+  :root[data-theme="dark"] body.mode-factory .scope-tab,
+  :root[data-theme="dark"] body.mode-factory .btn,
+  :root[data-theme="dark"] body.mode-factory .task-btn { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-text); box-shadow: none; border-radius: 8px; }
+  :root[data-theme="dark"] body.mode-factory .view-switcher,
+  :root[data-theme="dark"] body.mode-factory .wire-segmented { background: var(--klic-soft); border-color: var(--klic-border); }
+  :root[data-theme="dark"] body.mode-factory .view-seg.active,
+  :root[data-theme="dark"] body.mode-factory .wire-seg.active,
+  :root[data-theme="dark"] body.mode-factory .scope-tab.active,
+  :root[data-theme="dark"] body.mode-factory .insp-tab.active { background: var(--klic-selected); color: var(--klic-accent); border-color: rgba(145,182,255,.42); box-shadow: none; }
+  :root[data-theme="dark"] body.mode-factory .factory-view-title { color: var(--klic-text); }
+  :root[data-theme="dark"] body.mode-factory .factory-view-sub { color: var(--klic-muted); }
+  :root[data-theme="dark"] body.mode-factory .factory-node,
+  :root[data-theme="dark"] body.mode-factory .factory-band,
+  :root[data-theme="dark"] body.mode-factory .host-cell,
+  :root[data-theme="dark"] body.mode-factory .log-line,
+  :root[data-theme="dark"] body.mode-factory .trigger-card,
+  :root[data-theme="dark"] body.mode-factory .local-link { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="dark"] body.mode-factory .lead-console { background: #0c1320; border-top-color: var(--klic-accent); }
+  :root[data-theme="dark"] body.mode-factory .lc-head { background: var(--klic-soft); border-bottom-color: var(--klic-border); }
+  :root[data-theme="dark"] body.mode-factory .lc-title,
+  :root[data-theme="dark"] body.mode-factory .task-repo-name { color: var(--klic-text); }
+  :root[data-theme="dark"] body.mode-factory .status-bit,
+  :root[data-theme="dark"] body.mode-factory .provider-pill { background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-muted); }
+
+  /* Left & Right Side Panels — KLIC 2-layer surface hierarchy (recessed well + elevated block cards) */
+  .todo-pane {
+    background: var(--klic-well) !important;
+    border-right: 1px solid var(--klic-border) !important;
+  }
+  .todo-toolbar {
+    background: var(--klic-panel) !important;
+    border-bottom: 1px solid var(--klic-border) !important;
+  }
+  .todo-body { padding: 10px 11px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .task-repo {
+    background: var(--klic-panel);
+    border: 1px solid var(--klic-border);
+    border-radius: 10px;
+    padding: 11px 12px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  .task-repo + .task-repo { margin-top: 10px; padding-top: 11px; border-top: 1px solid var(--klic-border); }
+  .task-add {
+    margin-top: 10px; padding: 10px 12px;
+    border: 1px dashed var(--klic-control-border); border-radius: 10px;
+    background: var(--klic-panel);
+  }
+  .inspector {
+    background: var(--klic-well) !important;
+    border-left: 1px solid var(--klic-border) !important;
+  }
+  .insp-tabs, .insp-statusline {
+    background: var(--klic-panel) !important;
+    border-bottom: 1px solid var(--klic-border) !important;
+  }
+  .insp-body {
+    padding: 11px 12px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .insp-stack { display: flex; flex-direction: column; gap: 10px; }
+  .insp-block {
+    background: var(--klic-panel);
+    border: 1px solid var(--klic-border);
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex; flex-direction: column; gap: 9px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  .insp-block-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-bottom: 7px; border-bottom: 1px solid var(--klic-border);
+  }
+  .insp-block-title {
+    font-size: 10.5px; font-weight: 850; letter-spacing: .55px; text-transform: uppercase;
+    color: var(--klic-muted);
+  }
+  .insp-block-count {
+    font-family: var(--klic-mono-font); font-size: 10px; font-weight: 750;
+    color: var(--klic-muted); font-variant-numeric: tabular-nums;
+  }
+  .insp-divider { height: 1px; background: var(--klic-border); margin: 2px 0; }
+  :root[data-theme="dark"] .task-repo, :root[data-theme="dark"] .insp-block {
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+  }
+  :root[data-theme="light"] .todo-pane .detail-card { background: transparent; border: 0; box-shadow: none; }
+  :root[data-theme="light"] .inspector .detail-card { background: var(--klic-panel); border-color: var(--klic-border); }
+  :root[data-theme="light"] .studio-block { background: var(--klic-soft); border-color: var(--klic-border); }
+  :root[data-theme="dark"] .studio-block { background: var(--klic-soft); border-color: var(--klic-border); }
+
+  /* ---------- KLIC Header Controls (Decision Gate Switch, Theme & Settings Icon Buttons) ---------- */
+  .top-divider { width: 1px; height: 18px; background: var(--klic-border); flex: 0 0 auto; }
+  .gate-switch-wrap { display: inline-flex; align-items: center; flex: 0 0 auto; }
+  .klic-switch-btn {
+    display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 10px;
+    border: 1px solid var(--klic-control-border); border-radius: 999px;
+    background: var(--klic-panel); color: var(--klic-text);
+    font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap;
+    transition: border-color var(--klic-motion-fast) var(--klic-motion-ease), background var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-switch-btn:hover { border-color: var(--klic-accent); }
+  .klic-switch-btn:focus-visible, .klic-icon-btn:focus-visible, .klic-btn:focus-visible, .klic-input:focus-visible, .klic-seg-btn:focus-visible {
+    outline: 2px solid var(--klic-accent); outline-offset: 2px;
+  }
+  .klic-switch-btn:disabled { opacity: .55; cursor: not-allowed; }
+  .klic-switch-label { color: var(--klic-text); font-weight: 700; }
+  .klic-switch-track {
+    position: relative; display: inline-flex; align-items: center;
+    width: 34px; height: 19px; border-radius: 999px; padding: 2px;
+    background: var(--klic-control-border); flex: 0 0 auto;
+    transition: background var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-switch-thumb {
+    width: 15px; height: 15px; border-radius: 50%; background: #ffffff;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+    transform: translateX(0);
+    transition: transform var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-switch-btn[aria-checked="true"] .klic-switch-track { background: var(--klic-accent); }
+  .klic-switch-btn[aria-checked="true"] .klic-switch-thumb { transform: translateX(15px); }
+  .klic-switch-btn[data-mode="shadow"] .klic-switch-track { background: var(--klic-warning); }
+  .klic-switch-state {
+    font-family: var(--klic-mono-font); font-size: 10px; font-weight: 800;
+    min-width: 24px; text-align: right; color: var(--klic-muted); font-variant-numeric: tabular-nums;
+  }
+  .klic-switch-btn[aria-checked="true"] .klic-switch-state { color: var(--klic-success); }
+  .klic-switch-btn[data-mode="shadow"] .klic-switch-state { color: var(--klic-warning); }
+  .klic-switch-btn[data-demoted="true"] .klic-switch-state { color: var(--klic-danger); }
+
+  .klic-icon-btn {
+    display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0;
+    border: 1px solid var(--klic-control-border); border-radius: 8px;
+    background: var(--klic-panel); color: var(--klic-muted); cursor: pointer; flex: 0 0 auto;
+    transition: border-color var(--klic-motion-fast) var(--klic-motion-ease), color var(--klic-motion-fast) var(--klic-motion-ease), background var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-icon-btn:hover { background: var(--klic-soft); border-color: var(--klic-accent); color: var(--klic-text); }
+  .klic-icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Compact 1-line read-only summary in Decision Gate detail */
+  .dg-readonly-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    border: 1px solid var(--klic-border); border-radius: 8px; padding: 7px 10px;
+    background: var(--klic-soft); font-size: 11px; color: var(--klic-text);
+  }
+  .dg-readonly-meta { font-family: var(--klic-mono-font); font-size: 10.5px; color: var(--klic-muted); }
+
+  /* ---------- KLIC Native <dialog> Settings Modal (design.klic.co.kr/#components & #motion) ---------- */
+  dialog.klic-dialog {
+    width: min(560px, calc(100vw - 28px)); max-width: 560px; max-height: calc(100dvh - 28px);
+    padding: 0; border: 1px solid var(--klic-border); border-radius: 14px;
+    background: var(--klic-panel); color: var(--klic-text); box-shadow: var(--klic-shadow);
+    overflow: hidden;
+  }
+  dialog.klic-dialog::backdrop { background: rgba(11, 23, 43, 0.58); }
+  dialog.klic-dialog[open] {
+    display: flex; flex-direction: column;
+    animation: klicDialogIn var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  @keyframes klicDialogIn {
+    from { opacity: 0; transform: translateY(6px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .klic-dialog-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 15px 18px; border-bottom: 1px solid var(--klic-border); background: var(--klic-panel);
+  }
+  .klic-dialog-head h2 { margin: 0; font-size: 15px; font-weight: 800; color: var(--klic-text); text-wrap: balance; }
+  .klic-dialog-sub { margin-top: 2px; font-size: 11.5px; color: var(--klic-muted); }
+  .klic-dialog-body { overflow: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; }
+  .klic-section {
+    border: 1px solid var(--klic-border); border-radius: 10px;
+    background: var(--klic-soft); padding: 13px 14px; display: flex; flex-direction: column; gap: 11px;
+  }
+  .klic-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .klic-section-title { font-size: 12px; font-weight: 800; color: var(--klic-text); }
+  .klic-section-hint { font-size: 11px; color: var(--klic-muted); line-height: 1.45; }
+  .klic-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .klic-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--klic-border); background: var(--klic-panel);
+    font-family: var(--klic-mono-font); font-size: 10px; font-weight: 700; color: var(--klic-muted);
+  }
+  .klic-badge.ok { color: var(--klic-success); background: var(--klic-success-surface); border-color: rgba(4,120,87,.32); }
+  .klic-badge.warn { color: var(--klic-warning); background: var(--klic-warning-surface); border-color: rgba(180,83,9,.32); }
+  .klic-badge.err { color: var(--klic-danger); background: var(--klic-danger-surface); border-color: rgba(185,28,28,.32); }
+  .klic-seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .klic-seg.two { grid-template-columns: repeat(2, 1fr); }
+  .klic-seg-btn {
+    height: 32px; border: 1px solid var(--klic-control-border); border-radius: 8px;
+    background: var(--klic-panel); color: var(--klic-muted);
+    font-size: 11.5px; font-weight: 750; cursor: pointer;
+    transition: border-color var(--klic-motion-fast) var(--klic-motion-ease), background var(--klic-motion-fast) var(--klic-motion-ease), color var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-seg-btn:hover { border-color: var(--klic-accent); color: var(--klic-text); }
+  .klic-seg-btn[aria-pressed="true"] {
+    background: var(--klic-selected); border-color: var(--klic-accent); color: var(--klic-accent);
+  }
+  .klic-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .klic-field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .klic-label { font-size: 11.5px; font-weight: 700; color: var(--klic-text); }
+  .klic-input-row { display: flex; align-items: center; gap: 6px; }
+  .klic-input {
+    flex: 1; min-width: 0; height: 32px; padding: 0 10px;
+    border: 1px solid var(--klic-control-border); border-radius: 8px;
+    background: var(--klic-panel); color: var(--klic-text);
+    font: 12px var(--klic-mono-font); font-variant-numeric: tabular-nums;
+  }
+  .klic-input::placeholder { color: var(--klic-muted); }
+  .klic-input:disabled { opacity: .55; cursor: not-allowed; }
+  .klic-presets { display: flex; gap: 5px; flex-wrap: wrap; }
+  .klic-preset {
+    height: 24px; padding: 0 8px; border: 1px solid var(--klic-control-border); border-radius: 6px;
+    background: var(--klic-panel); color: var(--klic-muted);
+    font-family: var(--klic-mono-font); font-size: 10.5px; font-weight: 650; cursor: pointer;
+  }
+  .klic-preset:hover { border-color: var(--klic-accent); color: var(--klic-accent); }
+  .klic-preset.active { background: var(--klic-selected); border-color: var(--klic-accent); color: var(--klic-accent); }
+  .klic-dialog-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 13px 18px; border-top: 1px solid var(--klic-border); background: var(--klic-panel);
+  }
+  .klic-foot-actions { display: flex; align-items: center; gap: 8px; }
+  .klic-btn {
+    height: 32px; padding: 0 13px; border: 1px solid var(--klic-control-border); border-radius: 8px;
+    background: var(--klic-panel); color: var(--klic-text);
+    font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+    transition: background var(--klic-motion-fast) var(--klic-motion-ease), border-color var(--klic-motion-fast) var(--klic-motion-ease);
+  }
+  .klic-btn:hover:not(:disabled) { background: var(--klic-soft); border-color: var(--klic-accent); }
+  .klic-btn.primary { background: var(--klic-accent); border-color: var(--klic-accent); color: var(--klic-on-accent); }
+  .klic-btn.primary:hover:not(:disabled) { background: var(--klic-accent-hover); border-color: var(--klic-accent-hover); }
+  .klic-btn.danger { color: var(--klic-danger); border-color: rgba(185,28,28,.35); }
+  .klic-btn.danger:hover:not(:disabled) { background: var(--klic-danger-surface); border-color: var(--klic-danger); }
+  .klic-btn:disabled { opacity: .48; cursor: not-allowed; }
+  .klic-status { font-size: 11.5px; color: var(--klic-success); min-height: 16px; flex: 1; min-width: 140px; }
+  .klic-status.err { color: var(--klic-danger); }
+
+  @media (prefers-reduced-motion: reduce) {
+    dialog.klic-dialog[open], .klic-switch-thumb, .klic-switch-track, .klic-switch-btn, .klic-icon-btn, .klic-btn, .klic-seg-btn {
+      animation: none !important; transition: none !important;
+    }
+  }
 
   @media (max-width: 1220px) {
     :root { --todo-w: 300px; --insp-w: 340px; }
@@ -1176,7 +1580,25 @@
         </div>
         <nav class="scope-tabs" id="repoFilters" aria-label="scope tabs"><button class="scope-tab active" type="button">전체</button></nav>
       </div>
-      <div class="top-actions"><button class="btn" id="todoToggle" type="button" aria-pressed="true" title="왼쪽 할 일 패널 보이기/숨기기">☑ 할 일 (<span id="taskCount">0/0</span>)</button><button class="btn" id="pauseBtn" type="button">⏸ 흐름 일시정지</button></div>
+      <div class="top-actions">
+        <div class="gate-switch-wrap">
+          <button class="klic-switch-btn" id="dgGateSwitch" type="button" role="switch" aria-checked="false" aria-label="Decision Gate 켜기/끄기" title="Decision Gate (gemini-decision-2 + jev-latest 폴백) 켜기/끄기">
+            <span class="klic-switch-label">Decision Gate</span>
+            <span class="klic-switch-track" aria-hidden="true"><span class="klic-switch-thumb"></span></span>
+            <span class="klic-switch-state" id="dgGateState">OFF</span>
+          </button>
+        </div>
+        <span class="top-divider" aria-hidden="true"></span>
+        <button class="btn" id="todoToggle" type="button" aria-pressed="true" title="왼쪽 할 일 패널 보이기/숨기기">☑ 할 일 (<span id="taskCount">0/0</span>)</button>
+        <button class="btn" id="pauseBtn" type="button">⏸ 일시정지</button>
+        <button class="klic-icon-btn" id="themeToggle" type="button" aria-label="라이트 모드로 전환" aria-pressed="false" title="라이트 / 다크 모드 전환">
+          <svg id="themeIconSun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="themeIconMoon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button class="klic-icon-btn" id="settingsBtn" type="button" aria-label="기본 설정 열기" title="기본 설정 (Decision Gate · API 키 · 테마)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+        </button>
+      </div>
     </div>
     <div class="subline">
       <div class="status-strip" id="statusStrip">
@@ -1408,12 +1830,14 @@
       </div>
       <div class="insp-statusline"><span class="pulse-pill idle" id="pulsePill"><span class="pulse-dot"></span>판단 펄스</span><span class="insp-log-count">감사 로그 (<span id="logCount">0</span>)</span></div>
       <div class="insp-body">
-        <section>
-          <div class="section-title">구성 요소 탐색</div>
+        <section class="insp-block" aria-label="구성 요소 탐색">
+          <div class="insp-block-head">
+            <span class="insp-block-title">구성 요소 탐색</span>
+          </div>
           <div class="chip-grid" id="nodeChips"></div>
         </section>
         <section id="inspContent">
-          <div class="empty-detail">좌측 흐름도 또는 위 칩에서 노드를 선택하면<br/>실시간 PID · 모델 · 활동 상세를 표시합니다.</div>
+          <div class="insp-block"><div class="empty-detail">좌측 흐름도 또는 위 칩에서 노드를 선택하면<br/>실시간 PID · 모델 · 활동 상세를 표시합니다.</div></div>
         </section>
       </div>
       <div class="lc-resizer" id="lcResizer" role="separator" aria-orientation="horizontal" title="드래그로 채팅 영역 높이 조절 · 더블클릭으로 기본" hidden></div>
@@ -1456,6 +1880,116 @@
     <button type="button" class="mobile-tab" data-mtab="chat"><span class="mi">✎</span>채팅</button>
   </nav>
 </div>
+
+<dialog class="klic-dialog" id="settingsDialog" aria-labelledby="settingsDialogTitle">
+  <div class="klic-dialog-head">
+    <div>
+      <h2 id="settingsDialogTitle">기본 설정</h2>
+      <div class="klic-dialog-sub">화면 테마 · Decision Gate 전역 옵션 · 로컬 API 키</div>
+    </div>
+    <button class="klic-icon-btn" id="settingsCloseBtn" type="button" aria-label="설정 닫기">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="klic-dialog-body">
+    <section class="klic-section" aria-label="화면 테마">
+      <div class="klic-section-head">
+        <span class="klic-section-title">화면 테마</span>
+        <span class="klic-badge" id="stThemeBadge">DARK</span>
+      </div>
+      <div class="klic-seg two" role="group" aria-label="테마 선택">
+        <button class="klic-seg-btn" type="button" data-theme-pick="light" aria-pressed="false">라이트 모드</button>
+        <button class="klic-seg-btn" type="button" data-theme-pick="dark" aria-pressed="true">다크 모드</button>
+      </div>
+    </section>
+
+    <section class="klic-section" aria-label="Decision Gate 옵션">
+      <div class="klic-section-head">
+        <span class="klic-section-title">Decision Gate 전역 옵션</span>
+        <div class="klic-badges">
+          <span class="klic-badge" id="stEffBadge">실효 OFF</span>
+          <span class="klic-badge" id="stSourceBadge">환경 기본값</span>
+        </div>
+      </div>
+      <div class="klic-seg" role="group" aria-label="Decision API 동작 모드">
+        <button class="klic-seg-btn" type="button" data-st-mode="off" aria-pressed="false">OFF</button>
+        <button class="klic-seg-btn" type="button" data-st-mode="shadow" aria-pressed="false">SHADOW</button>
+        <button class="klic-seg-btn" type="button" data-st-mode="on" aria-pressed="false">ON</button>
+      </div>
+      <div class="klic-section-hint" id="stModeHelp">콜드스타트(prior) 또는 --context/--api-eval 시 API 판정을 하드 가드 뒤에서 적용합니다.</div>
+
+      <div class="klic-field">
+        <div class="klic-field-row">
+          <label class="klic-label" for="stModel">Primary 모델 (Google)</label>
+          <div class="klic-presets">
+            <button class="klic-preset" type="button" data-st-preset-primary="gemini-decision-2">gemini-decision-2</button>
+            <button class="klic-preset" type="button" data-st-preset-primary="gemini-decision-1">gemini-decision-1</button>
+          </div>
+        </div>
+        <input class="klic-input" id="stModel" type="text" placeholder="gemini-decision-2" aria-describedby="stStatus" />
+      </div>
+
+      <div class="klic-field">
+        <div class="klic-field-row">
+          <label class="klic-label" for="stFbModel">Fallback 모델 (TypeSafe Jev)</label>
+          <button class="klic-switch-btn" id="stFbSwitch" type="button" role="switch" aria-checked="true" aria-label="Jev 자동 폴백 켜기/끄기">
+            <span class="klic-switch-label">자동 폴백</span>
+            <span class="klic-switch-track" aria-hidden="true"><span class="klic-switch-thumb"></span></span>
+            <span class="klic-switch-state" id="stFbState">ON</span>
+          </button>
+        </div>
+        <div class="klic-presets">
+          <button class="klic-preset" type="button" data-st-preset-fb="jev-latest">jev-latest</button>
+        </div>
+        <input class="klic-input" id="stFbModel" type="text" placeholder="jev-latest" aria-describedby="stStatus" />
+      </div>
+
+      <div class="klic-field">
+        <label class="klic-label" for="stTimeout">요청 타임아웃 (ms · 50–30000)</label>
+        <input class="klic-input" id="stTimeout" type="number" min="50" max="30000" step="100" value="3000" aria-describedby="stStatus" />
+      </div>
+    </section>
+
+    <section class="klic-section" aria-label="API 키 관리">
+      <div class="klic-section-head">
+        <span class="klic-section-title">API 키 (로컬 secrets.env · chmod 600)</span>
+      </div>
+      <div class="klic-section-hint">키는 이 PC의 <code>~/.config/herdr-quad/secrets.env</code>에만 저장되며, 응답·로그·Git에는 절대 노출되지 않습니다.</div>
+
+      <div class="klic-field">
+        <div class="klic-field-row">
+          <label class="klic-label" for="stPrimaryKey">Gemini Decision API Key (decision-2)</label>
+          <span class="klic-badge" id="stPrimaryKeyBadge">미설정</span>
+        </div>
+        <div class="klic-input-row">
+          <input class="klic-input" id="stPrimaryKey" type="password" autocomplete="off" spellcheck="false" placeholder="새 키 입력 시에만 덮어씁니다" aria-describedby="stStatus" />
+          <button class="klic-btn" type="button" data-st-reveal="stPrimaryKey" aria-label="Gemini API 키 표시 전환">표시</button>
+          <button class="klic-btn danger" type="button" id="stClearPrimaryKey">삭제</button>
+        </div>
+      </div>
+
+      <div class="klic-field">
+        <div class="klic-field-row">
+          <label class="klic-label" for="stFallbackKey">TypeSafe Jev API Key (jev-latest)</label>
+          <span class="klic-badge" id="stFallbackKeyBadge">미설정</span>
+        </div>
+        <div class="klic-input-row">
+          <input class="klic-input" id="stFallbackKey" type="password" autocomplete="off" spellcheck="false" placeholder="새 키 입력 시에만 덮어씁니다" aria-describedby="stStatus" />
+          <button class="klic-btn" type="button" data-st-reveal="stFallbackKey" aria-label="TypeSafe Jev API 키 표시 전환">표시</button>
+          <button class="klic-btn danger" type="button" id="stClearFallbackKey">삭제</button>
+        </div>
+      </div>
+    </section>
+  </div>
+  <div class="klic-dialog-foot">
+    <div class="klic-status" id="stStatus" role="status" aria-live="polite"></div>
+    <div class="klic-foot-actions">
+      <button class="klic-btn" type="button" id="stResetBtn" title="대시보드 오버라이드를 지우고 환경 기본값으로 복원">기본값 복원</button>
+      <button class="klic-btn" type="button" id="stCancelBtn">닫기</button>
+      <button class="klic-btn primary" type="button" id="stSaveBtn">저장</button>
+    </div>
+  </div>
+</dialog>
 
 <script>
 (() => {
@@ -1703,6 +2237,8 @@
     if (toggleBtn) { toggleWireFeature(toggleBtn.getAttribute('data-wire-toggle')); return; }
     const triggerBtn = ev.target.closest('[data-local-trigger]');
     if (triggerBtn) { triggerFactoryEvent(triggerBtn.getAttribute('data-local-trigger')); return; }
+    const openSettingsBtn = ev.target.closest('[data-open-settings]');
+    if (openSettingsBtn) { openSettingsDialog(openSettingsBtn); return; }
     const liveBtn = ev.target.closest('[data-live-node]');
     if (liveBtn) { selectNode(liveBtn.getAttribute('data-live-node')); }
   });
@@ -1721,7 +2257,7 @@
     paused = !paused;
     $('app').classList.toggle('paused', paused);
     $('pauseBtn').classList.toggle('paused', paused);
-    $('pauseBtn').textContent = paused ? '▶ 흐름 재개' : '⏸ 흐름 일시정지';
+    $('pauseBtn').textContent = paused ? '▶ 재개' : '⏸ 일시정지';
     [$('wiresSvg'), $('factoryWiresSvg')].forEach(svg => {
       if (svg && svg.pauseAnimations && svg.unpauseAnimations) {
         if (paused) svg.pauseAnimations(); else svg.unpauseAnimations();
@@ -1890,6 +2426,7 @@
     renderScopeTabs(snap);
     renderStatusStrip(snap, oc, hold);
     renderProviderPills(snap);
+    syncHeaderDecisionSwitch(snap);
     $('logCount').textContent = (snap.recent_events || []).length;
     // 탭 숫자 = 지금 보이는 저장소(범위 탭 반영)의 합계.
     const taskSum = visibleTaskBlocks(snap).reduce((acc, b) => {
@@ -2459,7 +2996,6 @@
       ${footprintHtml(true)}
     </div>`;
     bindFootprintActions(target);
-    bindDecisionApiCard(target);
   }
   function footprintHtml(inTab) {
     const fp = latest && latest.footprint;
@@ -2525,7 +3061,37 @@
     });
   }
 
-  const daUi = { busy: false, dirty: false, msg: '', isErr: false, draft: null, msgTimer: null };
+  // ---------- KLIC Light/Dark Theme + Header Decision Gate Switch + Settings Modal ----------
+  const THEME_STORAGE_KEY = 'dgate.theme';
+  let currentTheme = (document.documentElement.dataset.theme === 'light') ? 'light' : 'dark';
+  function applyTheme(next) {
+    currentTheme = next === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = currentTheme;
+    try { localStorage.setItem(THEME_STORAGE_KEY, currentTheme); } catch (_) {}
+    const btn = $('themeToggle');
+    const sun = $('themeIconSun');
+    const moon = $('themeIconMoon');
+    if (btn) {
+      const isLight = currentTheme === 'light';
+      btn.setAttribute('aria-pressed', String(isLight));
+      btn.setAttribute('aria-label', isLight ? '다크 모드로 전환' : '라이트 모드로 전환');
+      btn.title = isLight ? '다크 모드로 전환' : '라이트 모드로 전환';
+    }
+    if (sun) sun.toggleAttribute('hidden', currentTheme === 'light');
+    if (moon) moon.toggleAttribute('hidden', currentTheme !== 'light');
+    const badge = $('stThemeBadge');
+    if (badge) badge.textContent = currentTheme.toUpperCase();
+    document.querySelectorAll('[data-theme-pick]').forEach(b => {
+      b.setAttribute('aria-pressed', String(b.getAttribute('data-theme-pick') === currentTheme));
+    });
+    requestAnimationFrame(() => drawWires());
+  }
+  applyTheme(currentTheme);
+  if ($('themeToggle')) {
+    $('themeToggle').addEventListener('click', () => applyTheme(currentTheme === 'light' ? 'dark' : 'light'));
+  }
+
+  const daUi = { busy: false, mode: 'off', fallbackEnabled: true, lastTrigger: null, msgTimer: null };
   function decisionApiFromSnap(snap) {
     const raw = snap && snap.decision_api;
     if (raw && typeof raw === 'object') return raw;
@@ -2536,25 +3102,120 @@
       keys: { primary_available: false, fallback_available: false, secrets_file_exists: false }
     };
   }
-  function currentDaValues(snap) {
-    const base = decisionApiFromSnap(snap);
-    if (daUi.dirty && daUi.draft) return { ...base, ...daUi.draft };
-    return base;
-  }
-  function setDaMessage(text, isErr) {
-    daUi.msg = text;
-    daUi.isErr = Boolean(isErr);
+  function setSettingsStatus(text, isErr) {
+    const el = $('stStatus');
+    if (el) {
+      el.textContent = text || '';
+      el.classList.toggle('err', Boolean(isErr));
+    }
     if (daUi.msgTimer) { clearTimeout(daUi.msgTimer); daUi.msgTimer = null; }
     if (text && !isErr) {
-      daUi.msgTimer = setTimeout(() => { daUi.msg = ''; renderInspector(); }, 3500);
+      daUi.msgTimer = setTimeout(() => {
+        const s = $('stStatus');
+        if (s && !s.classList.contains('err')) s.textContent = '';
+      }, 3500);
     }
   }
-  function saveDecisionApiConfig(payload, successLabel) {
-    if (daUi.busy) return;
+  function syncHeaderDecisionSwitch(snap) {
+    const info = decisionApiFromSnap(snap);
+    const sw = $('dgGateSwitch');
+    const st = $('dgGateState');
+    if (!sw || !st) return;
+    const isOn = info.mode === 'on' || info.mode === 'shadow';
+    sw.setAttribute('aria-checked', String(isOn));
+    sw.setAttribute('data-mode', info.mode || 'off');
+    sw.setAttribute('data-demoted', String(Boolean(info.demoted_no_key)));
+    sw.disabled = daUi.busy;
+    if (info.demoted_no_key) {
+      st.textContent = 'NO KEY';
+      sw.title = 'Decision Gate 켜짐 요청됨 — API 키가 없어 실효 OFF (⚙ 설정에서 키 입력)';
+    } else if (info.mode === 'shadow') {
+      st.textContent = 'SHADOW';
+      sw.title = `Decision Gate SHADOW (${info.model}${info.fallback_enabled ? ' → ' + info.fallback_model : ''}) · 클릭하면 끄기`;
+    } else if (info.mode === 'on') {
+      st.textContent = 'ON';
+      sw.title = `Decision Gate ON (${info.model}${info.fallback_enabled ? ' → ' + info.fallback_model : ''}) · 클릭하면 끄기`;
+    } else {
+      st.textContent = 'OFF';
+      sw.title = 'Decision Gate OFF (로컬 통계만 사용) · 클릭하면 켜기';
+    }
+  }
+  function syncSettingsForm(snap) {
+    const info = decisionApiFromSnap(snap);
+    const keys = info.keys || {};
+    daUi.mode = info.mode || 'off';
+    daUi.fallbackEnabled = info.fallback_enabled !== false;
+
+    const effBadge = $('stEffBadge');
+    if (effBadge) {
+      effBadge.textContent = info.demoted_no_key ? '실효 OFF (키 미설정)' : `실효 ${(info.effective_mode || 'off').toUpperCase()}`;
+      effBadge.className = 'klic-badge ' + (info.demoted_no_key ? 'err' : (info.effective_mode === 'on' ? 'ok' : (info.effective_mode === 'shadow' ? 'warn' : '')));
+    }
+    const srcBadge = $('stSourceBadge');
+    if (srcBadge) srcBadge.textContent = info.has_persisted_override ? '대시보드 설정' : '환경 기본값';
+    const resetBtn = $('stResetBtn');
+    if (resetBtn) resetBtn.disabled = daUi.busy || !info.has_persisted_override;
+
+    syncSettingsModeButtons();
+    if ($('stModel')) $('stModel').value = info.model || 'gemini-decision-2';
+    if ($('stFbModel')) $('stFbModel').value = info.fallback_model || 'jev-latest';
+    if ($('stTimeout')) $('stTimeout').value = String(num(info.timeout_ms || 3000));
+    syncSettingsFallbackSwitch();
+    syncSettingsPresets();
+
+    const pBadge = $('stPrimaryKeyBadge');
+    if (pBadge) {
+      pBadge.textContent = keys.primary_available ? '설정됨 ✓' : '미설정';
+      pBadge.className = 'klic-badge' + (keys.primary_available ? ' ok' : '');
+    }
+    const fBadge = $('stFallbackKeyBadge');
+    if (fBadge) {
+      fBadge.textContent = keys.fallback_available ? '설정됨 ✓' : '미설정';
+      fBadge.className = 'klic-badge' + (keys.fallback_available ? ' ok' : '');
+    }
+    if ($('stClearPrimaryKey')) $('stClearPrimaryKey').disabled = daUi.busy || !keys.primary_file;
+    if ($('stClearFallbackKey')) $('stClearFallbackKey').disabled = daUi.busy || !keys.fallback_file;
+    if ($('stPrimaryKey')) $('stPrimaryKey').value = '';
+    if ($('stFallbackKey')) $('stFallbackKey').value = '';
+  }
+  function syncSettingsModeButtons() {
+    document.querySelectorAll('[data-st-mode]').forEach(b => {
+      b.setAttribute('aria-pressed', String(b.getAttribute('data-st-mode') === daUi.mode));
+    });
+    const help = $('stModeHelp');
+    if (help) {
+      help.textContent = daUi.mode === 'on'
+        ? '콜드스타트(prior) 또는 --context/--api-eval 시 API 판정을 하드 가드 뒤에서 적용합니다.'
+        : daUi.mode === 'shadow'
+          ? 'API를 병행 호출해 불일치·정확도만 기록하며 로컬 판정은 바꾸지 않습니다.'
+          : '외부 API 호출 없이 로컬 SQLite EWMA 통계만 사용합니다(네트워크·비용 0).';
+    }
+  }
+  function syncSettingsFallbackSwitch() {
+    const sw = $('stFbSwitch');
+    const st = $('stFbState');
+    const inp = $('stFbModel');
+    if (sw) sw.setAttribute('aria-checked', String(daUi.fallbackEnabled));
+    if (st) st.textContent = daUi.fallbackEnabled ? 'ON' : 'OFF';
+    if (inp) inp.disabled = daUi.busy || !daUi.fallbackEnabled;
+  }
+  function syncSettingsPresets() {
+    const m = $('stModel') ? $('stModel').value.trim() : '';
+    const fm = $('stFbModel') ? $('stFbModel').value.trim() : '';
+    document.querySelectorAll('[data-st-preset-primary]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-st-preset-primary') === m);
+    });
+    document.querySelectorAll('[data-st-preset-fb]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-st-preset-fb') === fm);
+    });
+  }
+  function postDecisionApiConfig(payload, successLabel) {
+    if (daUi.busy) return Promise.resolve(false);
     daUi.busy = true;
-    setDaMessage('저장 중…', false);
-    renderInspector();
-    fetch('/api/decision-api/config', {
+    syncHeaderDecisionSwitch(latest);
+    if ($('stSaveBtn')) $('stSaveBtn').disabled = true;
+    setSettingsStatus('저장 중…', false);
+    return fetch('/api/decision-api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -2564,162 +3225,131 @@
         if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
         if (latestRaw && data.decision_api) latestRaw.decision_api = data.decision_api;
         if (latest && data.decision_api) latest.decision_api = data.decision_api;
-        daUi.dirty = false;
-        daUi.draft = null;
         daUi.busy = false;
-        setDaMessage(successLabel || '저장됨 — 다음 dg 호출부터 즉시 적용', false);
+        if ($('stSaveBtn')) $('stSaveBtn').disabled = false;
+        syncHeaderDecisionSwitch(latest);
+        if ($('settingsDialog') && $('settingsDialog').open) syncSettingsForm(latest);
+        setSettingsStatus(successLabel || '저장됨 — 다음 dg 호출부터 즉시 적용', false);
         renderInspector();
+        return true;
       })
       .catch(err => {
         daUi.busy = false;
-        setDaMessage(`저장 실패: ${err.message || err}`, true);
-        renderInspector();
+        if ($('stSaveBtn')) $('stSaveBtn').disabled = false;
+        syncHeaderDecisionSwitch(latest);
+        setSettingsStatus(`저장 실패: ${err.message || err}`, true);
+        return false;
       });
   }
-  function decisionApiCardHtml(snap, prefix) {
-    const server = decisionApiFromSnap(snap);
-    const val = currentDaValues(snap);
-    const keys = server.keys || {};
-    const mode = val.mode || 'off';
-    const eff = server.effective_mode || 'off';
-    const fbOn = val.fallback_enabled !== false;
-    const effBadgeCls = server.demoted_no_key ? 'warn' : (eff === 'on' ? 'on' : (eff === 'shadow' ? 'shadow' : ''));
-    const effLabel = server.demoted_no_key ? `실효 OFF (키 미설정)` : `실효 ${eff.toUpperCase()}`;
-    const sourceBadge = server.has_persisted_override ? '대시보드 설정' : '환경 기본값';
-    const modeHelp = mode === 'on'
-      ? '콜드스타트(prior) 또는 --context/--api-eval 시 API 판정을 하드 가드 뒤에서 적용합니다.'
-      : mode === 'shadow'
-        ? 'API를 병행 호출해 불일치·정확도만 기록하며 로컬 판정은 바꾸지 않습니다.'
-        : '외부 API 호출 없이 로컬 SQLite EWMA 통계만 사용합니다(네트워크·비용 0).';
-    const idP = `${prefix}DaModel`;
-    const idF = `${prefix}DaFbModel`;
-    const idT = `${prefix}DaTimeout`;
-    const idS = `${prefix}DaStatus`;
-    return `<div class="da-card" data-da-root>
-      <div class="da-head">
-        <div class="da-badges">
-          <span class="da-badge ${effBadgeCls}">${esc(effLabel)}</span>
-          <span class="da-badge">${esc(sourceBadge)}</span>
-        </div>
-        <div class="da-badges">
-          <span class="da-badge ${keys.primary_available ? 'ok' : ''}" title="GEMINI_DECISION_API_KEY">${keys.primary_available ? 'Google 키 ✓' : 'Google 키 없음'}</span>
-          <span class="da-badge ${keys.fallback_available ? 'ok' : ''}" title="TYPESAFE_API_KEY / JEV_API_KEY">${keys.fallback_available ? 'Jev 키 ✓' : 'Jev 키 없음'}</span>
-        </div>
-      </div>
-      <div class="da-mode-row" role="group" aria-label="Decision API 동작 모드">
-        <button class="da-mode-btn" type="button" data-da-mode="off" aria-pressed="${mode === 'off'}"${daUi.busy ? ' disabled' : ''}>OFF</button>
-        <button class="da-mode-btn" type="button" data-da-mode="shadow" aria-pressed="${mode === 'shadow'}"${daUi.busy ? ' disabled' : ''}>SHADOW</button>
-        <button class="da-mode-btn" type="button" data-da-mode="on" aria-pressed="${mode === 'on'}"${daUi.busy ? ' disabled' : ''}>ON</button>
-      </div>
-      <div class="da-note">${esc(modeHelp)}</div>
-      <div class="da-grid">
-        <div class="da-field">
-          <div class="da-field-head">
-            <label class="da-label" for="${idP}">Primary 모델 (Google)</label>
-            <div class="da-presets">
-              <button class="da-preset${val.model === 'gemini-decision-2' ? ' active' : ''}" type="button" data-da-preset-primary="gemini-decision-2">decision-2</button>
-              <button class="da-preset${val.model === 'gemini-decision-1' ? ' active' : ''}" type="button" data-da-preset-primary="gemini-decision-1">decision-1</button>
-            </div>
-          </div>
-          <input class="da-input" id="${idP}" data-da-field="model" type="text" value="${esc(val.model || 'gemini-decision-2')}" placeholder="gemini-decision-2" aria-describedby="${idS}"${daUi.busy ? ' disabled' : ''}>
-        </div>
-        <div class="da-field">
-          <div class="da-row-inline">
-            <label class="da-label" for="${idF}">Fallback 모델 (TypeSafe Jev)</label>
-            <button class="toggle-pill${fbOn ? ' active' : ''}" type="button" data-da-fb-toggle aria-pressed="${fbOn}"${daUi.busy ? ' disabled' : ''}>자동 폴백 ${fbOn ? 'ON' : 'OFF'}</button>
-          </div>
-          <div class="da-presets">
-            <button class="da-preset${val.fallback_model === 'jev-latest' ? ' active' : ''}" type="button" data-da-preset-fb="jev-latest">jev-latest</button>
-          </div>
-          <input class="da-input" id="${idF}" data-da-field="fallback_model" type="text" value="${esc(val.fallback_model || 'jev-latest')}" placeholder="jev-latest" aria-describedby="${idS}"${daUi.busy || !fbOn ? ' disabled' : ''}>
-        </div>
-        <div class="da-field">
-          <div class="da-field-head">
-            <label class="da-label" for="${idT}">요청 타임아웃 (ms · 50–30000)</label>
-          </div>
-          <input class="da-input" id="${idT}" data-da-field="timeout_ms" type="number" min="50" max="30000" step="100" value="${num(val.timeout_ms || 3000)}" aria-describedby="${idS}"${daUi.busy ? ' disabled' : ''}>
-        </div>
-      </div>
-      <div class="da-row-inline">
-        <div class="da-actions">
-          <button class="da-btn primary" type="button" data-da-save${daUi.busy ? ' disabled' : ''}>${daUi.busy ? '저장 중…' : '적용'}</button>
-          <button class="da-btn" type="button" data-da-reset${daUi.busy || !server.has_persisted_override ? ' disabled' : ''} title="대시보드 오버라이드를 지우고 셸 환경 기본값으로 복원">기본값 복원</button>
-        </div>
-        <div class="da-status${daUi.isErr ? ' err' : ''}" id="${idS}" role="status" aria-live="polite">${esc(daUi.msg || (daUi.dirty ? '변경됨 — 적용을 눌러 저장' : ''))}</div>
-      </div>
-    </div>`;
+  function openSettingsDialog(triggerEl) {
+    const dlg = $('settingsDialog');
+    if (!dlg) return;
+    daUi.lastTrigger = triggerEl || document.activeElement;
+    syncSettingsForm(latest);
+    setSettingsStatus('', false);
+    if (!dlg.open) dlg.showModal();
+    const firstCtrl = dlg.querySelector('[data-st-mode="on"]') || $('settingsCloseBtn');
+    if (firstCtrl) firstCtrl.focus();
   }
-  function bindDecisionApiCard(target) {
-    const root = target && target.querySelector('[data-da-root]');
-    if (!root) return;
-    const readDraft = () => {
-      const base = currentDaValues(latest);
-      const mEl = root.querySelector('[data-da-field="model"]');
-      const fbEl = root.querySelector('[data-da-field="fallback_model"]');
-      const tEl = root.querySelector('[data-da-field="timeout_ms"]');
-      return {
-        mode: base.mode || 'off',
-        model: mEl ? mEl.value.trim() : (base.model || 'gemini-decision-2'),
-        fallback_enabled: base.fallback_enabled !== false,
-        fallback_model: fbEl ? fbEl.value.trim() : (base.fallback_model || 'jev-latest'),
-        timeout_ms: tEl ? parseInt(tEl.value, 10) : num(base.timeout_ms || 3000)
-      };
-    };
-    const commitCurrent = (override, label) => {
-      const d = { ...readDraft(), ...(override || {}) };
-      if (!Number.isFinite(d.timeout_ms) || d.timeout_ms < 50 || d.timeout_ms > 30000) {
-        daUi.dirty = true;
-        daUi.draft = d;
-        setDaMessage('타임아웃은 50~30000ms 사이의 정수여야 합니다.', true);
-        renderInspector();
+  function closeSettingsDialog() {
+    const dlg = $('settingsDialog');
+    if (dlg && dlg.open) dlg.close();
+  }
+  if ($('settingsDialog')) {
+    $('settingsDialog').addEventListener('close', () => {
+      if ($('stPrimaryKey')) $('stPrimaryKey').value = '';
+      if ($('stFallbackKey')) $('stFallbackKey').value = '';
+      const t = daUi.lastTrigger || $('settingsBtn');
+      if (t && typeof t.focus === 'function') t.focus();
+    });
+    $('settingsDialog').addEventListener('click', (ev) => {
+      if (ev.target === $('settingsDialog')) closeSettingsDialog();
+    });
+  }
+  if ($('settingsBtn')) $('settingsBtn').addEventListener('click', () => openSettingsDialog($('settingsBtn')));
+  if ($('settingsCloseBtn')) $('settingsCloseBtn').addEventListener('click', closeSettingsDialog);
+  if ($('stCancelBtn')) $('stCancelBtn').addEventListener('click', closeSettingsDialog);
+  if ($('dgGateSwitch')) {
+    $('dgGateSwitch').addEventListener('click', () => {
+      const info = decisionApiFromSnap(latest);
+      const nextMode = (info.mode === 'on' || info.mode === 'shadow') ? 'off' : 'on';
+      postDecisionApiConfig({ mode: nextMode }, `Decision Gate ${nextMode.toUpperCase()}`);
+    });
+  }
+  document.querySelectorAll('[data-theme-pick]').forEach(btn => {
+    btn.addEventListener('click', () => applyTheme(btn.getAttribute('data-theme-pick')));
+  });
+  document.querySelectorAll('[data-st-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      daUi.mode = btn.getAttribute('data-st-mode') || 'off';
+      syncSettingsModeButtons();
+    });
+  });
+  if ($('stFbSwitch')) {
+    $('stFbSwitch').addEventListener('click', () => {
+      daUi.fallbackEnabled = !daUi.fallbackEnabled;
+      syncSettingsFallbackSwitch();
+    });
+  }
+  document.querySelectorAll('[data-st-preset-primary]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if ($('stModel')) $('stModel').value = btn.getAttribute('data-st-preset-primary') || '';
+      syncSettingsPresets();
+    });
+  });
+  document.querySelectorAll('[data-st-preset-fb]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if ($('stFbModel')) $('stFbModel').value = btn.getAttribute('data-st-preset-fb') || '';
+      syncSettingsPresets();
+    });
+  });
+  if ($('stModel')) $('stModel').addEventListener('input', syncSettingsPresets);
+  if ($('stFbModel')) $('stFbModel').addEventListener('input', syncSettingsPresets);
+  document.querySelectorAll('[data-st-reveal]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const inp = $(btn.getAttribute('data-st-reveal'));
+      if (!inp) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.textContent = show ? '숨김' : '표시';
+    });
+  });
+  if ($('stClearPrimaryKey')) {
+    $('stClearPrimaryKey').addEventListener('click', () => {
+      postDecisionApiConfig({ clear_primary_api_key: true }, 'Gemini Decision API 키 삭제됨');
+    });
+  }
+  if ($('stClearFallbackKey')) {
+    $('stClearFallbackKey').addEventListener('click', () => {
+      postDecisionApiConfig({ clear_fallback_api_key: true }, 'TypeSafe Jev API 키 삭제됨');
+    });
+  }
+  if ($('stResetBtn')) {
+    $('stResetBtn').addEventListener('click', () => {
+      postDecisionApiConfig({ reset: true }, '환경 기본값으로 복원됨');
+    });
+  }
+  if ($('stSaveBtn')) {
+    $('stSaveBtn').addEventListener('click', () => {
+      const timeoutVal = parseInt($('stTimeout') ? $('stTimeout').value : '3000', 10);
+      if (!Number.isFinite(timeoutVal) || timeoutVal < 50 || timeoutVal > 30000) {
+        setSettingsStatus('타임아웃은 50~30000ms 사이의 정수여야 합니다.', true);
+        if ($('stTimeout')) $('stTimeout').focus();
         return;
       }
-      saveDecisionApiConfig(d, label);
-    };
-    root.querySelectorAll('[data-da-mode]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const nextMode = btn.getAttribute('data-da-mode');
-        commitCurrent({ mode: nextMode }, `모드 ${nextMode.toUpperCase()} 적용됨`);
-      });
+      const payload = {
+        mode: daUi.mode,
+        model: $('stModel') ? $('stModel').value.trim() : 'gemini-decision-2',
+        fallback_enabled: daUi.fallbackEnabled,
+        fallback_model: $('stFbModel') ? $('stFbModel').value.trim() : 'jev-latest',
+        timeout_ms: timeoutVal
+      };
+      const pk = $('stPrimaryKey') ? $('stPrimaryKey').value.trim() : '';
+      const fk = $('stFallbackKey') ? $('stFallbackKey').value.trim() : '';
+      if (pk) payload.primary_api_key = pk;
+      if (fk) payload.fallback_api_key = fk;
+      postDecisionApiConfig(payload, '설정이 저장되었습니다');
     });
-    const fbToggle = root.querySelector('[data-da-fb-toggle]');
-    if (fbToggle) {
-      fbToggle.addEventListener('click', () => {
-        const cur = currentDaValues(latest).fallback_enabled !== false;
-        commitCurrent({ fallback_enabled: !cur }, `Jev 자동 폴백 ${!cur ? 'ON' : 'OFF'} 적용됨`);
-      });
-    }
-    root.querySelectorAll('[data-da-preset-primary]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const m = btn.getAttribute('data-da-preset-primary');
-        const el = root.querySelector('[data-da-field="model"]');
-        if (el) el.value = m;
-        commitCurrent({ model: m }, `Primary 모델 ${m} 적용됨`);
-      });
-    });
-    root.querySelectorAll('[data-da-preset-fb]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const m = btn.getAttribute('data-da-preset-fb');
-        const el = root.querySelector('[data-da-field="fallback_model"]');
-        if (el) el.value = m;
-        commitCurrent({ fallback_model: m }, `Fallback 모델 ${m} 적용됨`);
-      });
-    });
-    root.querySelectorAll('[data-da-field]').forEach(inp => {
-      inp.addEventListener('input', () => {
-        daUi.dirty = true;
-        daUi.draft = readDraft();
-        const st = root.querySelector('.da-status');
-        if (st && !daUi.isErr) st.textContent = '변경됨 — 적용을 눌러 저장';
-      });
-      inp.addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); commitCurrent(null, 'Decision API 옵션 저장됨'); }
-      });
-    });
-    const saveBtn = root.querySelector('[data-da-save]');
-    if (saveBtn) saveBtn.addEventListener('click', () => commitCurrent(null, 'Decision API 옵션 저장됨'));
-    const resetBtn = root.querySelector('[data-da-reset]');
-    if (resetBtn) resetBtn.addEventListener('click', () => saveDecisionApiConfig({ reset: true }, '환경 기본값으로 복원됨'));
   }
 
   function renderOverviewTab(target) {
@@ -2741,51 +3371,84 @@
       return 'var(--cyan)';
     };
 
-    target.innerHTML = `<div class="detail-card local-panel">
-      <div class="section-title">상태 체크 (실시간 SSE · 로컬 DB)</div>
-      <div class="local-group-label">Fork Outcomes</div>
-      <div class="overview-grid local-metrics">${[
-        metricTile('PASS', oc.pass, 'var(--teal)'),
-        metricTile('rework', oc.rework, 'var(--amber)'),
-        metricTile('fail', oc.fail, 'var(--rose)'),
-        metricTile('human', oc.waiting_human, 'var(--violet)')
-      ].join('')}</div>
-      <div class="local-group-label">Local Runtime</div>
-      <div class="overview-grid local-metrics">${[
-        metricTile('전체 fork', latest.total_forks, 'var(--cyan)'),
-        metricTile('진행중 open', latest.open_forks, 'var(--teal)'),
-        metricTile('워크트리', local.worktree_count, 'var(--violet)'),
-        metricTile('파이프라인', pipelines.total, 'var(--amber)')
-      ].join('')}</div>
-      <div class="local-group-label">Decision API 옵션</div>
-      ${decisionApiCardHtml(latest, 'ov')}
-      <div class="local-group-label">Host Disk &amp; RAM</div>
-      <div class="usage-stack">
-        ${usageBarHtml('디스크', disk.pct, `${num(disk.used_gb).toFixed(1)}/${diskTotal.toFixed(1)} GB`, 'var(--cyan)')}
-        ${usageBarHtml('여유 공간', diskFreePct, `${num(disk.free_gb).toFixed(1)} GB free`, 'var(--teal)')}
-        ${usageBarHtml('RAM', ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`, 'var(--violet)')}
+    target.innerHTML = `<div class="insp-stack local-panel">
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">Fork Outcomes · Local Runtime</span>
+          <span class="insp-block-count">실시간 SSE · DB</span>
+        </div>
+        <div class="local-group-label">Fork Outcomes</div>
+        <div class="overview-grid local-metrics">${[
+          metricTile('PASS', oc.pass, 'var(--teal)'),
+          metricTile('rework', oc.rework, 'var(--amber)'),
+          metricTile('fail', oc.fail, 'var(--rose)'),
+          metricTile('human', oc.waiting_human, 'var(--violet)')
+        ].join('')}</div>
+        <div class="insp-divider"></div>
+        <div class="local-group-label">Local Runtime</div>
+        <div class="overview-grid local-metrics">${[
+          metricTile('전체 fork', latest.total_forks, 'var(--cyan)'),
+          metricTile('진행중 open', latest.open_forks, 'var(--teal)'),
+          metricTile('워크트리', local.worktree_count, 'var(--violet)'),
+          metricTile('파이프라인', pipelines.total, 'var(--amber)')
+        ].join('')}</div>
       </div>
-      <div class="local-group-label">로컬 저장소</div>
-      <div class="repo-card"><b>${esc(local.name || 'local repo')}</b><br/>branch ${esc(local.branch || '—')} · worktrees ${num(local.worktree_count)}<div class="repo-anchor">anchor ${esc(local.head || 'commit —')}</div></div>
-      <div class="local-group-label">로컬 흐름 시뮬레이션</div>
-      <div class="trigger-grid">
-        <button class="trigger-card" type="button" data-local-trigger="dispatch"><b>Dispatch 실행</b><span>fork 발급 → Dispatch 단계</span></button>
-        <button class="trigger-card" type="button" data-local-trigger="os"><b>OS 프로세스 감지</b><span>OS 입력 → 워커 매핑</span></button>
-        <button class="trigger-card" type="button" data-local-trigger="verify"><b>Verifier 교차검증</b><span>cross-check → Verdict PASS</span></button>
-        <button class="trigger-card" type="button" data-local-trigger="rework"><b>Rework / 에스컬레이션</b><span>exit 3 → advisor · backprop</span></button>
+
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">Host Disk &amp; RAM</span>
+          <span class="insp-block-count">${num(ram.pct).toFixed(0)}% RAM</span>
+        </div>
+        <div class="usage-stack">
+          ${usageBarHtml('디스크', disk.pct, `${num(disk.used_gb).toFixed(1)}/${diskTotal.toFixed(1)} GB`, 'var(--cyan)')}
+          ${usageBarHtml('여유 공간', diskFreePct, `${num(disk.free_gb).toFixed(1)} GB free`, 'var(--teal)')}
+          ${usageBarHtml('RAM', ram.pct, `${(num(ram.used_mb) / 1024).toFixed(1)}/${num(ram.total_gb).toFixed(1)} GB`, 'var(--violet)')}
+        </div>
       </div>
-      <div class="local-group-label">로컬 파이프라인 (${num(pipelines.total)})</div>
-      <div class="local-list">${pipelineRows.length ? pipelineRows.slice(0, 8).map(p => {
-        const color = phaseColor(p.phase || '');
-        return `<div class="local-link"><div class="local-row-head"><span class="local-link-title">${esc(p.run_id || 'run')}</span><span class="phase-badge" style="color:${color};">${esc(p.phase || 'unknown')}</span></div><span class="local-link-meta">${esc(p.branch || 'branch —')} · attempt ${num(p.attempt)}</span></div>`;
-      }).join('') : '<div class="empty-detail">로컬 파이프라인 상태 파일이 없습니다.</div>'}</div>
-      <div class="local-group-label">최근 로컬 커밋 (${commits.length})</div>
-      <div class="local-list">${commits.length ? commits.slice(0, 6).map(commit =>
-        `<div class="local-link"><span class="local-link-title"><b>${esc(commit.hash || '')}</b> ${esc(commit.subject || '')}</span><span class="local-link-meta">${esc(commit.rel_time || '')}</span></div>`
-      ).join('') : '<div class="empty-detail">최근 로컬 커밋을 읽지 못했습니다.</div>'}</div>
+
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">로컬 저장소</span>
+          <span class="insp-block-count">${esc(local.branch || '—')}</span>
+        </div>
+        <div class="repo-card" style="margin-top:0;"><b>${esc(local.name || 'local repo')}</b><br/>branch ${esc(local.branch || '—')} · worktrees ${num(local.worktree_count)}<div class="repo-anchor">anchor ${esc(local.head || 'commit —')}</div></div>
+      </div>
+
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">로컬 흐름 시뮬레이션</span>
+          <span class="insp-block-count">4 triggers</span>
+        </div>
+        <div class="trigger-grid">
+          <button class="trigger-card" type="button" data-local-trigger="dispatch"><b>Dispatch 실행</b><span>fork 발급 → Dispatch 단계</span></button>
+          <button class="trigger-card" type="button" data-local-trigger="os"><b>OS 프로세스 감지</b><span>OS 입력 → 워커 매핑</span></button>
+          <button class="trigger-card" type="button" data-local-trigger="verify"><b>Verifier 교차검증</b><span>cross-check → Verdict PASS</span></button>
+          <button class="trigger-card" type="button" data-local-trigger="rework"><b>Rework / 에스컬레이션</b><span>exit 3 → advisor · backprop</span></button>
+        </div>
+      </div>
+
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">로컬 파이프라인</span>
+          <span class="insp-block-count">${num(pipelines.total)}</span>
+        </div>
+        <div class="local-list">${pipelineRows.length ? pipelineRows.slice(0, 8).map(p => {
+          const color = phaseColor(p.phase || '');
+          return `<div class="local-link"><div class="local-row-head"><span class="local-link-title">${esc(p.run_id || 'run')}</span><span class="phase-badge" style="color:${color};">${esc(p.phase || 'unknown')}</span></div><span class="local-link-meta">${esc(p.branch || 'branch —')} · attempt ${num(p.attempt)}</span></div>`;
+        }).join('') : '<div class="empty-detail">로컬 파이프라인 상태 파일이 없습니다.</div>'}</div>
+      </div>
+
+      <div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">최근 로컬 커밋</span>
+          <span class="insp-block-count">${commits.length}</span>
+        </div>
+        <div class="local-list">${commits.length ? commits.slice(0, 6).map(commit =>
+          `<div class="local-link"><span class="local-link-title"><b>${esc(commit.hash || '')}</b> ${esc(commit.subject || '')}</span><span class="local-link-meta">${esc(commit.rel_time || '')}</span></div>`
+        ).join('') : '<div class="empty-detail">최근 로컬 커밋을 읽지 못했습니다.</div>'}</div>
+      </div>
     </div>`;
     bindFootprintActions(target);
-    bindDecisionApiCard(target);
   }
 
   function liveSelectionFor(node, index) {
@@ -2868,36 +3531,52 @@
     if (key === 'verifier' && data) titles.verifier = `Verifier · ${data.name}`;
     if (key === 'worker' && data) titles.worker = data.name;
     const meta = nodeMeta(key, data);
-    let extra = '';
+    let extraBlocks = '';
     if (key === 'decision') {
-      extra = `<div class="signal-list"><div class="section-title">Decision API 옵션</div>${decisionApiCardHtml(latest, 'dt')}</div>
-        <div class="signal-list"><div class="section-title">신호 분해 · θ_sharp 70%</div>${routeBarsHtml(latest.routes || [])}</div>`;
+      const da = decisionApiFromSnap(latest);
+      const chain = da.fallback_enabled ? `${da.model} → ${da.fallback_model}` : da.model;
+      extraBlocks = `<div class="insp-block">
+        <div class="insp-block-head">
+          <span class="insp-block-title">신호 분해 · θ_sharp 70%</span>
+          <button class="task-btn" type="button" data-open-settings>⚙ 설정</button>
+        </div>
+        <div class="dg-readonly-bar"><span><b>Decision Gate</b> · ${esc((da.effective_mode || 'off').toUpperCase())} <span class="dg-readonly-meta">(${esc(chain)})</span></span></div>
+        ${routeBarsHtml(latest.routes || [])}
+      </div>`;
     }
     if (key === 'advisor' || key === 'f-step-advisor') {
       const gates = Array.isArray(latest.active_gates) && latest.active_gates.length ? latest.active_gates : fallbackGates;
-      extra = `<div class="signal-list"><div class="section-title">활성 게이트 · 프로브</div>${gates.map(g =>
-        `<div class="log-line"><b style="color:${g.active ? 'var(--violet)' : 'var(--soft)'};">${esc(g.gate || '')} · ${esc(g.label)}</b><br/>${esc(g.detail || '')} — ${g.active ? 'active' : 'idle'}</div>`
-      ).join('')}</div>`;
+      extraBlocks = `<div class="insp-block">
+        <div class="insp-block-head"><span class="insp-block-title">활성 게이트 · 프로브</span><span class="insp-block-count">${gates.length}</span></div>
+        ${gates.map(g =>
+          `<div class="log-line"><b style="color:${g.active ? 'var(--violet)' : 'var(--soft)'};">${esc(g.gate || '')} · ${esc(g.label)}</b><br/>${esc(g.detail || '')} — ${g.active ? 'active' : 'idle'}</div>`
+        ).join('')}
+      </div>`;
     }
     if ((key === 'verifier' || key === 'f-step-verifier') && (latest.verifiers || []).length > 1) {
-      extra = `<div class="signal-list"><div class="section-title">활성 Verifier 세션</div>${(latest.verifiers || []).map(v =>
-        `<div class="log-line"><b style="color:var(--gold);">${esc(v.name)}</b><br/>${esc(telemetryOf(v))}<br/>${esc(v.activity || '')}</div>`
-      ).join('')}</div>`;
+      extraBlocks = `<div class="insp-block">
+        <div class="insp-block-head"><span class="insp-block-title">활성 Verifier 세션</span><span class="insp-block-count">${(latest.verifiers || []).length}</span></div>
+        ${(latest.verifiers || []).map(v =>
+          `<div class="log-line"><b style="color:var(--gold);">${esc(v.name)}</b><br/>${esc(telemetryOf(v))}<br/>${esc(v.activity || '')}</div>`
+        ).join('')}
+      </div>`;
     }
     const logs = latest.recent_events || [];
-    const logsHtml = `<div class="signal-list"><div class="section-title">감사 로그</div>${
-      logs.length ? logs.map(l => `<div class="log-line">${esc(l)}</div>`).join('') : '<div class="empty-detail">최근 decision_events 로그가 없습니다.</div>'
-    }</div>`;
-
-    target.innerHTML = `<div class="detail-card">
-      <div class="section-title">라우팅 상세</div>
-      <div class="detail-title" style="color:${nodeColors[key] || 'var(--text)'};">${esc(titles[key] || titles.worker)}</div>
-      <div class="detail-desc">${esc(nodeDescriptions[key] || nodeDescriptions.worker)}</div>
-      ${kvHtml(meta)}
-      ${extra}
-      ${logsHtml}
+    const logsBlock = `<div class="insp-block">
+      <div class="insp-block-head"><span class="insp-block-title">감사 로그</span><span class="insp-block-count">${logs.length}</span></div>
+      ${logs.length ? logs.map(l => `<div class="log-line">${esc(l)}</div>`).join('') : '<div class="empty-detail">최근 decision_events 로그가 없습니다.</div>'}
     </div>`;
-    bindDecisionApiCard(target);
+
+    target.innerHTML = `<div class="insp-stack">
+      <div class="insp-block">
+        <div class="insp-block-head"><span class="insp-block-title">라우팅 상세</span><span class="insp-block-count">${esc(key)}</span></div>
+        <div class="detail-title" style="color:${nodeColors[key] || 'var(--text)'};">${esc(titles[key] || titles.worker)}</div>
+        <div class="detail-desc">${esc(nodeDescriptions[key] || nodeDescriptions.worker)}</div>
+        ${kvHtml(meta)}
+      </div>
+      ${extraBlocks}
+      ${logsBlock}
+    </div>`;
   }
 
   function renderInspector() {

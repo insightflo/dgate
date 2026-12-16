@@ -65,6 +65,13 @@ fn dg_with_env(args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>, cwd: O
         ));
         cmd.env("DGATE_DECISION_API_CONFIG", cfg_iso);
     }
+    if !envs.iter().any(|(k, _)| *k == "DGATE_SECRETS_FILE") {
+        let sec_iso = std::env::temp_dir().join(format!(
+            "dgate-e2e-secrets-none-{}.env",
+            std::process::id()
+        ));
+        cmd.env("DGATE_SECRETS_FILE", sec_iso);
+    }
     if !envs.iter().any(|(k, _)| *k == "DGATE_EVIDENCE_LOG") {
         let seq = EVIDENCE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         let log = std::env::temp_dir().join(format!(

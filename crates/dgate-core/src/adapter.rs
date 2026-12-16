@@ -191,6 +191,7 @@ pub fn resolve_decision_fallback_config(env: &EnvMap) -> DecisionFallbackConfig 
 }
 
 pub const DECISION_API_CONFIG_PATH_ENV: &str = "DGATE_DECISION_API_CONFIG";
+pub const DECISION_SECRETS_FILE_ENV: &str = "DGATE_SECRETS_FILE";
 
 /// 대시보드·CLI가 공유하는 영속 Decision API 옵션(`~/.local/state/dgate/decision-api.json`).
 /// 보안 불변식: API 키는 절대 이 구조체·파일에 저장하지 않는다.
@@ -260,7 +261,10 @@ pub fn decision_api_config_path(env: &EnvMap) -> PathBuf {
     state_home.join("dgate").join("decision-api.json")
 }
 
-fn decision_secrets_env_path(env: &EnvMap) -> PathBuf {
+pub fn decision_api_secrets_path(env: &EnvMap) -> PathBuf {
+    if let Some(custom) = env_nonempty(env, DECISION_SECRETS_FILE_ENV) {
+        return PathBuf::from(custom);
+    }
     let config_home = env_nonempty(env, "XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -268,6 +272,154 @@ fn decision_secrets_env_path(env: &EnvMap) -> PathBuf {
             PathBuf::from(home).join(".config")
         });
     config_home.join("herdr-quad").join("secrets.env")
+}
+
+fn validate_secret_key_value(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if trimmed.chars().count() > 512 {
+        return Err(format!("{field} must be <= 512 chars"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '`' | '$' | '\n' | '\r'))
+    {
+        return Err(format!("{field} contains unsupported characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_env_line_key_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed.strip_prefix("export ").map(str::trim_start).unwrap_or(trimmed);
+    let (k, v) = body.split_once('=')?;
+    let key = k.trim();
+    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+/// `secrets.env`에 `GEMINI_DECISION_API_KEY` / `TYPESAFE_API_KEY`를 안전하게 갱신·삭제한다.
+/// - 기존 다른 줄·주석은 그대로 보존한다.
+/// - 임시 파일에 `chmod 600` 적용 후 원자적 rename.
+/// - 키 원문은 오류 문자열이나 로그에 절대 기록하지 않는다.
+pub fn upsert_decision_api_secrets_at(
+    path: &Path,
+    primary_key: Option<&str>,
+    fallback_key: Option<&str>,
+    clear_primary: bool,
+    clear_fallback: bool,
+) -> Result<(), String> {
+    let next_primary = match primary_key {
+        Some(raw) => Some(validate_secret_key_value(raw, "primary_api_key")?),
+        None => None,
+    };
+    let next_fallback = match fallback_key {
+        Some(raw) => Some(validate_secret_key_value(raw, "fallback_api_key")?),
+        None => None,
+    };
+    if next_primary.is_none() && next_fallback.is_none() && !clear_primary && !clear_fallback {
+        return Ok(());
+    }
+
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut primary_written = false;
+    let mut fallback_written = false;
+
+    for line in existing.lines() {
+        if let Some((key, _)) = parse_env_line_key_value(line) {
+            if key == "GEMINI_DECISION_API_KEY" {
+                if clear_primary && next_primary.is_none() {
+                    continue;
+                }
+                if let Some(ref val) = next_primary {
+                    if !primary_written {
+                        out_lines.push(format!("export GEMINI_DECISION_API_KEY=\"{val}\""));
+                        primary_written = true;
+                    }
+                    continue;
+                }
+            } else if key == "TYPESAFE_API_KEY" || key == "JEV_API_KEY" {
+                if clear_fallback && next_fallback.is_none() {
+                    continue;
+                }
+                if let Some(ref val) = next_fallback {
+                    if !fallback_written {
+                        out_lines.push(format!("export TYPESAFE_API_KEY=\"{val}\""));
+                        fallback_written = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if let Some(ref val) = next_primary {
+        if !primary_written {
+            out_lines.push(format!("export GEMINI_DECISION_API_KEY=\"{val}\""));
+        }
+    }
+    if let Some(ref val) = next_fallback {
+        if !fallback_written {
+            out_lines.push(format!("export TYPESAFE_API_KEY=\"{val}\""));
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create secrets dir failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
+    let content = if out_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out_lines.join("\n"))
+    };
+    std::fs::write(&tmp, content).map_err(|e| format!("write temp secrets failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 600 secrets failed: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("commit secrets failed: {e}")
+    })?;
+    Ok(())
+}
+
+fn load_secrets_env_keys_into(env: &mut EnvMap, secrets_path: &Path) {
+    let Ok(raw) = std::fs::read_to_string(secrets_path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let Some((key, val)) = parse_env_line_key_value(line) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        if matches!(key, "GEMINI_DECISION_API_KEY" | "TYPESAFE_API_KEY" | "JEV_API_KEY") {
+            env.insert(key.to_string(), val.to_string());
+        } else if key == "DECISION_API" && env_nonempty(env, "DECISION_API").is_none() {
+            env.insert(key.to_string(), val.to_string());
+        }
+    }
 }
 
 fn validate_model_identifier(raw: &str, field: &str) -> Result<String, String> {
@@ -408,9 +560,11 @@ pub fn apply_persisted_overrides(env: &EnvMap, persisted: &DecisionApiPersistedC
     merged
 }
 
-/// 현재 프로세스 env + 영속 `decision-api.json` 오버레이를 결합해 반환한다.
+/// 현재 프로세스 env + `secrets.env` 키 + 영속 `decision-api.json` 오버레이를 결합해 반환한다.
 pub fn process_env_map_with_config() -> EnvMap {
-    let env = process_env_map();
+    let mut env = process_env_map();
+    let secrets_path = decision_api_secrets_path(&env);
+    load_secrets_env_keys_into(&mut env, &secrets_path);
     let path = decision_api_config_path(&env);
     let persisted = load_decision_api_persisted_at(&path);
     apply_persisted_overrides(&env, &persisted)
@@ -452,7 +606,7 @@ pub fn detect_decision_api_key_presence(env: &EnvMap) -> DecisionApiKeyPresence 
     let primary_env = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
     let fallback_env = env_nonempty(env, "TYPESAFE_API_KEY").is_some()
         || env_nonempty(env, "JEV_API_KEY").is_some();
-    let secrets_path = decision_secrets_env_path(env);
+    let secrets_path = decision_api_secrets_path(env);
     let (secrets_file_exists, primary_file, fallback_file, _) =
         scan_secrets_env_presence(&secrets_path);
     DecisionApiKeyPresence {
@@ -471,7 +625,7 @@ pub fn resolve_decision_api_status(
     persisted: &DecisionApiPersistedConfig,
 ) -> DecisionApiEffectiveStatus {
     let merged = apply_persisted_overrides(env, persisted);
-    let secrets_path = decision_secrets_env_path(env);
+    let secrets_path = decision_api_secrets_path(env);
     let (secrets_file_exists, primary_file, fallback_file, file_mode) =
         scan_secrets_env_presence(&secrets_path);
     let primary_env = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
@@ -2190,6 +2344,40 @@ mod tests {
 
         reset_decision_api_persisted_at(&cfg_path).expect("reset ok");
         assert!(!cfg_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_secrets_preserves_lines_sets_0600_and_clears_cleanly() {
+        let dir = temp_dir("adapter-secrets");
+        let sp = dir.join("herdr-quad").join("secrets.env");
+        std::fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        std::fs::write(&sp, "# comment\nexport DECISION_API=on\nexport OTHER_VAR=keep\n").unwrap();
+
+        upsert_decision_api_secrets_at(&sp, Some("GKEY-test-12345"), Some("TSKEY-test-67890"), false, false)
+            .expect("upsert ok");
+        let raw = std::fs::read_to_string(&sp).unwrap();
+        assert!(raw.contains("# comment"));
+        assert!(raw.contains("export OTHER_VAR=keep"));
+        assert!(raw.contains("export GEMINI_DECISION_API_KEY=\"GKEY-test-12345\""));
+        assert!(raw.contains("export TYPESAFE_API_KEY=\"TSKEY-test-67890\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secrets.env must be chmod 600");
+        }
+
+        // Update primary + clear fallback
+        upsert_decision_api_secrets_at(&sp, Some("GKEY-updated-999"), None, false, true).expect("update+clear ok");
+        let raw2 = std::fs::read_to_string(&sp).unwrap();
+        assert!(raw2.contains("GKEY-updated-999"));
+        assert!(!raw2.contains("TSKEY-test-67890"));
+        assert!(raw2.contains("export OTHER_VAR=keep"));
+
+        // Reject shell injection chars
+        assert!(upsert_decision_api_secrets_at(&sp, Some("bad\"key"), None, false, false).is_err());
+        assert!(upsert_decision_api_secrets_at(&sp, Some("bad\nkey"), None, false, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
