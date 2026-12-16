@@ -56,6 +56,15 @@ fn dg_with_env(args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>, cwd: O
     cmd.env_remove("DECISION_API_MODEL");
     cmd.env_remove("DECISION_API_FALLBACK_BASE_URL");
     cmd.env_remove("DECISION_API_FALLBACK_MODEL");
+    cmd.env_remove("DECISION_API_FALLBACK_DISABLED");
+    cmd.env_remove("DECISION_API_FALLBACK");
+    if !envs.iter().any(|(k, _)| *k == "DGATE_DECISION_API_CONFIG") {
+        let cfg_iso = std::env::temp_dir().join(format!(
+            "dgate-e2e-decision-api-none-{}.json",
+            std::process::id()
+        ));
+        cmd.env("DGATE_DECISION_API_CONFIG", cfg_iso);
+    }
     if !envs.iter().any(|(k, _)| *k == "DGATE_EVIDENCE_LOG") {
         let seq = EVIDENCE_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         let log = std::env::temp_dir().join(format!(

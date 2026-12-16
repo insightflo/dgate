@@ -22,9 +22,10 @@
 //!   (`ok:false`)와 로컬 판정 폴백을 반환한다.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::engine::{escalate_risk, DecisionBasis, RiskLevel, RouteId};
@@ -39,7 +40,7 @@ pub fn process_env_map() -> EnvMap {
     std::env::vars().collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionApiMode {
     Off,
@@ -189,10 +190,335 @@ pub fn resolve_decision_fallback_config(env: &EnvMap) -> DecisionFallbackConfig 
     DecisionFallbackConfig { base_url, model, timeout_ms, api_key }
 }
 
+pub const DECISION_API_CONFIG_PATH_ENV: &str = "DGATE_DECISION_API_CONFIG";
+
+/// 대시보드·CLI가 공유하는 영속 Decision API 옵션(`~/.local/state/dgate/decision-api.json`).
+/// 보안 불변식: API 키는 절대 이 구조체·파일에 저장하지 않는다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionApiPersistedConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DecisionApiMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+impl DecisionApiPersistedConfig {
+    pub fn has_any_override(&self) -> bool {
+        self.mode.is_some()
+            || self.model.is_some()
+            || self.fallback_enabled.is_some()
+            || self.fallback_model.is_some()
+            || self.timeout_ms.is_some()
+    }
+}
+
+/// Primary/Fallback API 키 존재 여부만 담는 구조체 — 키 원문은 절대 보관하지 않는다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DecisionApiKeyPresence {
+    pub primary_env: bool,
+    pub primary_file: bool,
+    pub primary_available: bool,
+    pub fallback_env: bool,
+    pub fallback_file: bool,
+    pub fallback_available: bool,
+    pub secrets_file_exists: bool,
+}
+
+/// 대시보드 및 상태 API용 해석 결과 스냅숏.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DecisionApiEffectiveStatus {
+    pub mode: DecisionApiMode,
+    pub effective_mode: DecisionApiMode,
+    pub demoted_no_key: bool,
+    pub model: String,
+    pub fallback_enabled: bool,
+    pub fallback_model: String,
+    pub timeout_ms: u64,
+    pub has_persisted_override: bool,
+    pub updated_at_ms: Option<i64>,
+    pub keys: DecisionApiKeyPresence,
+}
+
+pub fn decision_api_config_path(env: &EnvMap) -> PathBuf {
+    if let Some(custom) = env_nonempty(env, DECISION_API_CONFIG_PATH_ENV) {
+        return PathBuf::from(custom);
+    }
+    let state_home = env_nonempty(env, "XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = env_nonempty(env, "HOME").unwrap_or("");
+            PathBuf::from(home).join(".local").join("state")
+        });
+    state_home.join("dgate").join("decision-api.json")
+}
+
+fn decision_secrets_env_path(env: &EnvMap) -> PathBuf {
+    let config_home = env_nonempty(env, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = env_nonempty(env, "HOME").unwrap_or("");
+            PathBuf::from(home).join(".config")
+        });
+    config_home.join("herdr-quad").join("secrets.env")
+}
+
+fn validate_model_identifier(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if trimmed.chars().count() > 128 {
+        return Err(format!("{field} must be <= 128 chars"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+    {
+        return Err(format!("{field} contains invalid characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_decision_api_persisted(
+    cfg: &DecisionApiPersistedConfig,
+) -> Result<DecisionApiPersistedConfig, String> {
+    let model = match cfg.model.as_deref() {
+        Some(m) => Some(validate_model_identifier(m, "model")?),
+        None => None,
+    };
+    let fallback_model = match cfg.fallback_model.as_deref() {
+        Some(m) => Some(validate_model_identifier(m, "fallback_model")?),
+        None => None,
+    };
+    if let Some(t) = cfg.timeout_ms {
+        if !(TIMEOUT_MIN_MS..=TIMEOUT_MAX_MS).contains(&t) {
+            return Err(format!(
+                "timeout_ms must be between {TIMEOUT_MIN_MS} and {TIMEOUT_MAX_MS}"
+            ));
+        }
+    }
+    Ok(DecisionApiPersistedConfig {
+        mode: cfg.mode,
+        model,
+        fallback_enabled: cfg.fallback_enabled,
+        fallback_model,
+        timeout_ms: cfg.timeout_ms,
+        updated_at_ms: cfg.updated_at_ms,
+    })
+}
+
+pub fn load_decision_api_persisted_at(path: &Path) -> DecisionApiPersistedConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DecisionApiPersistedConfig::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<DecisionApiPersistedConfig>(&raw) else {
+        return DecisionApiPersistedConfig::default();
+    };
+    validate_decision_api_persisted(&parsed).unwrap_or_default()
+}
+
+pub fn save_decision_api_persisted_at(
+    path: &Path,
+    cfg: &DecisionApiPersistedConfig,
+) -> Result<DecisionApiPersistedConfig, String> {
+    let mut validated = validate_decision_api_persisted(cfg)?;
+    if validated.updated_at_ms.is_none() {
+        validated.updated_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as i64);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&validated)
+        .map_err(|e| format!("serialize config failed: {e}"))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{body}\n")).map_err(|e| format!("write temp config failed: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("commit config failed: {e}")
+    })?;
+    Ok(validated)
+}
+
+pub fn reset_decision_api_persisted_at(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove config failed: {e}")),
+    }
+}
+
+pub fn is_decision_fallback_disabled(env: &EnvMap) -> bool {
+    if let Some(v) = env_nonempty(env, "DECISION_API_FALLBACK_DISABLED") {
+        let l = v.to_ascii_lowercase();
+        if matches!(l.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    if let Some(v) = env_nonempty(env, "DECISION_API_FALLBACK") {
+        let l = v.to_ascii_lowercase();
+        if matches!(l.as_str(), "0" | "false" | "no" | "off") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 영속 설정을 env 맵에 오버레이한다(대시보드 설정이 셸 기본값보다 우선, 명시 CLI 플래그는 호출부에서 최우선).
+pub fn apply_persisted_overrides(env: &EnvMap, persisted: &DecisionApiPersistedConfig) -> EnvMap {
+    let mut merged = env.clone();
+    if let Some(mode) = persisted.mode {
+        merged.insert("DECISION_API".to_string(), mode.as_str().to_string());
+    }
+    if let Some(model) = persisted.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        merged.insert("DECISION_API_MODEL".to_string(), model.to_string());
+    }
+    if let Some(fb_model) = persisted
+        .fallback_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        merged.insert("DECISION_API_FALLBACK_MODEL".to_string(), fb_model.to_string());
+    }
+    if let Some(timeout_ms) = persisted.timeout_ms {
+        let clamped = timeout_ms.clamp(TIMEOUT_MIN_MS, TIMEOUT_MAX_MS);
+        merged.insert("DECISION_API_TIMEOUT_MS".to_string(), clamped.to_string());
+        merged.insert("DECISION_API_FALLBACK_TIMEOUT_MS".to_string(), clamped.to_string());
+    }
+    if let Some(enabled) = persisted.fallback_enabled {
+        if enabled {
+            merged.remove("DECISION_API_FALLBACK_DISABLED");
+            merged.insert("DECISION_API_FALLBACK".to_string(), "on".to_string());
+        } else {
+            merged.insert("DECISION_API_FALLBACK_DISABLED".to_string(), "1".to_string());
+            merged.insert("DECISION_API_FALLBACK".to_string(), "off".to_string());
+        }
+    }
+    merged
+}
+
+/// 현재 프로세스 env + 영속 `decision-api.json` 오버레이를 결합해 반환한다.
+pub fn process_env_map_with_config() -> EnvMap {
+    let env = process_env_map();
+    let path = decision_api_config_path(&env);
+    let persisted = load_decision_api_persisted_at(&path);
+    apply_persisted_overrides(&env, &persisted)
+}
+
+fn scan_secrets_env_presence(path: &Path) -> (bool, bool, bool, Option<DecisionApiMode>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (false, false, false, None);
+    };
+    let mut primary = false;
+    let mut fallback = false;
+    let mut file_mode = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").map(str::trim_start).unwrap_or(trimmed);
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "GEMINI_DECISION_API_KEY" {
+            primary = true;
+        } else if key == "TYPESAFE_API_KEY" || key == "JEV_API_KEY" {
+            fallback = true;
+        } else if key == "DECISION_API" {
+            file_mode = DecisionApiMode::parse(&val.to_ascii_lowercase());
+        }
+    }
+    (true, primary, fallback, file_mode)
+}
+
+pub fn detect_decision_api_key_presence(env: &EnvMap) -> DecisionApiKeyPresence {
+    let primary_env = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
+    let fallback_env = env_nonempty(env, "TYPESAFE_API_KEY").is_some()
+        || env_nonempty(env, "JEV_API_KEY").is_some();
+    let secrets_path = decision_secrets_env_path(env);
+    let (secrets_file_exists, primary_file, fallback_file, _) =
+        scan_secrets_env_presence(&secrets_path);
+    DecisionApiKeyPresence {
+        primary_env,
+        primary_file,
+        primary_available: primary_env || primary_file,
+        fallback_env,
+        fallback_file,
+        fallback_available: fallback_env || fallback_file,
+        secrets_file_exists,
+    }
+}
+
+pub fn resolve_decision_api_status(
+    env: &EnvMap,
+    persisted: &DecisionApiPersistedConfig,
+) -> DecisionApiEffectiveStatus {
+    let merged = apply_persisted_overrides(env, persisted);
+    let secrets_path = decision_secrets_env_path(env);
+    let (secrets_file_exists, primary_file, fallback_file, file_mode) =
+        scan_secrets_env_presence(&secrets_path);
+    let primary_env = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
+    let fallback_env = env_nonempty(env, "TYPESAFE_API_KEY").is_some()
+        || env_nonempty(env, "JEV_API_KEY").is_some();
+    let keys = DecisionApiKeyPresence {
+        primary_env,
+        primary_file,
+        primary_available: primary_env || primary_file,
+        fallback_env,
+        fallback_file,
+        fallback_available: fallback_env || fallback_file,
+        secrets_file_exists,
+    };
+    let primary_cfg = resolve_decision_api_config(&merged);
+    let fallback_cfg = resolve_decision_fallback_config(&merged);
+    let fallback_enabled = !is_decision_fallback_disabled(&merged);
+    let raw_mode = env_nonempty(&merged, "DECISION_API")
+        .map(|s| s.to_ascii_lowercase())
+        .and_then(|s| DecisionApiMode::parse(&s))
+        .or(file_mode)
+        .unwrap_or(DecisionApiMode::Off);
+    let has_usable_key =
+        keys.primary_available || (fallback_enabled && keys.fallback_available);
+    let effective_mode = if raw_mode != DecisionApiMode::Off && has_usable_key {
+        raw_mode
+    } else {
+        DecisionApiMode::Off
+    };
+    DecisionApiEffectiveStatus {
+        mode: raw_mode,
+        effective_mode,
+        demoted_no_key: raw_mode != DecisionApiMode::Off && !has_usable_key,
+        model: primary_cfg.model,
+        fallback_enabled,
+        fallback_model: fallback_cfg.model,
+        timeout_ms: primary_cfg.timeout_ms,
+        has_persisted_override: persisted.has_any_override(),
+        updated_at_ms: persisted.updated_at_ms,
+        keys,
+    }
+}
+
 /// `DECISION_API` 파싱 + 무키 강등 규칙.
 /// - `override_mode`가 주어지면(`--decision-api` CLI 값) 그 값을 우선한다.
 /// - 정상값(`shadow`|`on`)이 아니면 `off`.
-/// - `shadow`/`on`이어도 primary(`GEMINI_DECISION_API_KEY`)와 fallback(`TYPESAFE_API_KEY`/`JEV_API_KEY`)
+/// - `shadow`/`on`이어도 primary(`GEMINI_DECISION_API_KEY`)와 활성화된 fallback(`TYPESAFE_API_KEY`/`JEV_API_KEY`)
 ///   키가 모두 부재·공백이면 `off`로 강등한다(네트워크 I/O·비용 0).
 pub fn parse_decision_api_mode(env: &EnvMap, override_mode: Option<DecisionApiMode>) -> DecisionApiMode {
     let raw = match override_mode {
@@ -207,8 +533,9 @@ pub fn parse_decision_api_mode(env: &EnvMap, override_mode: Option<DecisionApiMo
         return DecisionApiMode::Off;
     }
     let has_primary = env_nonempty(env, "GEMINI_DECISION_API_KEY").is_some();
-    let has_fallback = env_nonempty(env, "TYPESAFE_API_KEY").is_some()
-        || env_nonempty(env, "JEV_API_KEY").is_some();
+    let has_fallback = !is_decision_fallback_disabled(env)
+        && (env_nonempty(env, "TYPESAFE_API_KEY").is_some()
+            || env_nonempty(env, "JEV_API_KEY").is_some());
     if has_primary || has_fallback {
         mode
     } else {
@@ -765,7 +1092,8 @@ pub fn create_decision_adapter(mode: DecisionApiMode, env: &EnvMap) -> Box<dyn D
     }
     let primary = resolve_decision_api_config(env);
     let fallback = resolve_decision_fallback_config(env);
-    match (!primary.api_key.is_empty(), !fallback.api_key.is_empty()) {
+    let use_fallback = !is_decision_fallback_disabled(env) && !fallback.api_key.is_empty();
+    match (!primary.api_key.is_empty(), use_fallback) {
         (true, true) => {
             let secrets = vec![primary.api_key.clone(), fallback.api_key.clone()];
             Box::new(FallbackDecisionAdapter::new(
@@ -1795,6 +2123,74 @@ mod tests {
         assert_eq!(res.model, "jev-latest");
         assert!(!res.fallback_used, "단독 Jev 실행은 폴백 전환이 아님");
         assert_eq!(jev_srv.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn persisted_config_roundtrip_validation_and_fallback_disable() {
+        let dir = temp_dir("adapter-cfg");
+        let cfg_path = dir.join("decision-api.json");
+        let cfg = DecisionApiPersistedConfig {
+            mode: Some(DecisionApiMode::Shadow),
+            model: Some("gemini-decision-2".to_string()),
+            fallback_enabled: Some(false),
+            fallback_model: Some("jev-latest".to_string()),
+            timeout_ms: Some(4500),
+            updated_at_ms: None,
+        };
+        let saved = save_decision_api_persisted_at(&cfg_path, &cfg).expect("save ok");
+        assert!(saved.updated_at_ms.is_some());
+        let loaded = load_decision_api_persisted_at(&cfg_path);
+        assert_eq!(loaded.mode, Some(DecisionApiMode::Shadow));
+        assert_eq!(loaded.fallback_enabled, Some(false));
+        assert_eq!(loaded.timeout_ms, Some(4500));
+
+        // Validation rejects out-of-range timeout and unsafe model chars
+        assert!(save_decision_api_persisted_at(
+            &cfg_path,
+            &DecisionApiPersistedConfig { timeout_ms: Some(10), ..Default::default() }
+        ).is_err());
+        assert!(save_decision_api_persisted_at(
+            &cfg_path,
+            &DecisionApiPersistedConfig { model: Some("bad model;rm".to_string()), ..Default::default() }
+        ).is_err());
+
+        // Persisted overrides take effect over base env; fallback_enabled=false disables Jev even with key
+        let mut env = EnvMap::new();
+        env.insert("DECISION_API".to_string(), "on".to_string());
+        env.insert("TYPESAFE_API_KEY".to_string(), TEST_JEV_KEY.to_string());
+        let merged = apply_persisted_overrides(&env, &loaded);
+        assert!(is_decision_fallback_disabled(&merged));
+        assert_eq!(parse_decision_api_mode(&merged, None), DecisionApiMode::Off, "primary 키 없고 fallback 비활성 → off");
+        let mut env_both = env.clone();
+        env_both.insert("GEMINI_DECISION_API_KEY".to_string(), TEST_KEY.to_string());
+        let merged_both = apply_persisted_overrides(&env_both, &loaded);
+        assert_eq!(parse_decision_api_mode(&merged_both, None), DecisionApiMode::Shadow);
+
+        // secrets.env detection works even when launchd env lacks keys/mode
+        let xdg_cfg = dir.join("xdg");
+        std::fs::create_dir_all(xdg_cfg.join("herdr-quad")).unwrap();
+        std::fs::write(
+            xdg_cfg.join("herdr-quad").join("secrets.env"),
+            "export GEMINI_DECISION_API_KEY=\"k1\"\nexport DECISION_API=on\nexport TYPESAFE_API_KEY=\"k2\"\n",
+        )
+        .unwrap();
+        let mut launchd_env = EnvMap::new();
+        launchd_env.insert("XDG_CONFIG_HOME".to_string(), xdg_cfg.to_string_lossy().into_owned());
+        let status_default = resolve_decision_api_status(&launchd_env, &DecisionApiPersistedConfig::default());
+        assert_eq!(status_default.mode, DecisionApiMode::On);
+        assert_eq!(status_default.effective_mode, DecisionApiMode::On);
+        assert!(status_default.keys.primary_file && status_default.keys.fallback_file);
+        assert!(!status_default.has_persisted_override);
+
+        let status_override = resolve_decision_api_status(&launchd_env, &loaded);
+        assert_eq!(status_override.mode, DecisionApiMode::Shadow);
+        assert_eq!(status_override.effective_mode, DecisionApiMode::Shadow);
+        assert!(!status_override.fallback_enabled);
+        assert!(status_override.has_persisted_override);
+
+        reset_decision_api_persisted_at(&cfg_path).expect("reset ok");
+        assert!(!cfg_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

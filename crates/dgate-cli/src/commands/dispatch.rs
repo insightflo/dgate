@@ -1008,7 +1008,7 @@ pub fn cmd_dispatch(args: &ParsedArgs, json: bool) -> CmdResult {
     };
 
     // Decision API — off는 plain planDispatch와 완전 동일, dry-run은 프로브 생략
-    let env_map = adapter::process_env_map();
+    let env_map = adapter::process_env_map_with_config();
     let mode_override = raw_mode.as_deref().and_then(adapter::DecisionApiMode::parse);
     let mode = adapter::parse_decision_api_mode(&env_map, mode_override);
     let plan = if mode == DecisionApiMode::Off || input.dry_run {

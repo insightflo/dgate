@@ -959,6 +959,51 @@
   body.mode-factory .task-add-row select, body.mode-factory .task-add-row input { background: #ffffff; border-color: #d5dee9; color: #0f172a; }
   body.mode-factory .local-error { background: #fef2f2; color: #b91c1c; }
   body.mode-factory .repo-card { background: #f0fdf4; border-color: #bbf7d0; }
+  .da-card { border: 1px solid var(--line); border-radius: 10px; background: rgba(148,163,184,.045); padding: 10px; display: flex; flex-direction: column; gap: 9px; }
+  .da-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .da-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .da-badge { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; font-family: var(--mono); font-size: 9.5px; font-weight: 750; color: var(--soft); }
+  .da-badge.on { border-color: rgba(45,212,191,.5); color: var(--teal); background: rgba(45,212,191,.10); }
+  .da-badge.shadow { border-color: rgba(245,158,11,.5); color: var(--amber); background: rgba(245,158,11,.10); }
+  .da-badge.warn { border-color: rgba(244,63,94,.5); color: var(--rose); background: rgba(244,63,94,.10); }
+  .da-badge.ok { border-color: rgba(45,212,191,.38); color: var(--teal); }
+  .da-mode-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .da-mode-btn { border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--soft); padding: 6px 8px; font-family: var(--mono); font-size: 10.5px; font-weight: 800; cursor: pointer; text-transform: uppercase; transition: border-color .15s, color .15s, background .15s; }
+  .da-mode-btn:hover { border-color: var(--cyan); color: var(--text); }
+  .da-mode-btn:focus-visible, .da-preset:focus-visible, .da-btn:focus-visible, .da-input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+  .da-mode-btn[aria-pressed="true"][data-da-mode="off"] { border-color: rgba(148,163,184,.65); color: var(--text); background: rgba(148,163,184,.16); }
+  .da-mode-btn[aria-pressed="true"][data-da-mode="shadow"] { border-color: rgba(245,158,11,.7); color: var(--amber); background: rgba(245,158,11,.14); }
+  .da-mode-btn[aria-pressed="true"][data-da-mode="on"] { border-color: rgba(45,212,191,.7); color: var(--teal); background: rgba(45,212,191,.14); }
+  .da-grid { display: grid; grid-template-columns: 1fr; gap: 7px; }
+  .da-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .da-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .da-label { color: var(--soft); font-size: 10px; font-weight: 750; }
+  .da-input { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--text); padding: 6px 8px; font: 11px var(--mono); font-variant-numeric: tabular-nums; }
+  .da-input:disabled { opacity: .55; cursor: not-allowed; }
+  .da-presets { display: flex; gap: 4px; flex-wrap: wrap; }
+  .da-preset { border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--muted); padding: 2px 6px; font-family: var(--mono); font-size: 9.5px; cursor: pointer; }
+  .da-preset:hover { border-color: var(--cyan); color: var(--cyan); }
+  .da-preset.active { border-color: rgba(56,189,248,.55); color: var(--cyan); background: rgba(56,189,248,.10); }
+  .da-row-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .da-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .da-btn { border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--text); padding: 5px 10px; font-size: 10.5px; font-weight: 750; cursor: pointer; }
+  .da-btn.primary { border-color: rgba(45,212,191,.6); background: rgba(45,212,191,.14); color: var(--teal); }
+  .da-btn.primary:hover { background: rgba(45,212,191,.22); }
+  .da-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+  .da-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .da-note { color: var(--muted); font-size: 10px; line-height: 1.4; }
+  .da-status { font-size: 10.5px; line-height: 1.35; min-height: 14px; color: var(--teal); }
+  .da-status.err { color: var(--rose); }
+  body.mode-factory .da-card { background: #f8fafc; border-color: #dbe4ef; }
+  body.mode-factory .da-input { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
+  body.mode-factory .da-mode-btn, body.mode-factory .da-btn, body.mode-factory .da-preset { background: #ffffff; border-color: #cbd5e1; color: #334155; }
+  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="on"] { background: #ecfdf5; border-color: #10b981; color: #047857; }
+  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="shadow"] { background: #fffbeb; border-color: #f59e0b; color: #b45309; }
+  body.mode-factory .da-mode-btn[aria-pressed="true"][data-da-mode="off"] { background: #e2e8f0; border-color: #94a3b8; color: #0f172a; }
+  body.mode-factory .da-btn.primary { background: #0f172a; border-color: #0f172a; color: #ffffff; }
+  body.mode-factory .da-badge.on { background: #ecfdf5; border-color: #10b981; color: #047857; }
+  body.mode-factory .da-badge.shadow { background: #fffbeb; border-color: #f59e0b; color: #b45309; }
+  body.mode-factory .da-badge.warn { background: #fef2f2; border-color: #ef4444; color: #b91c1c; }
 
   @media (max-width: 1220px) {
     :root { --todo-w: 300px; --insp-w: 340px; }
@@ -1877,7 +1922,7 @@
   // 선택은 복사 뒤에도 남아 있을 수 있어, 클릭으로 풀릴 때까지 멈춤이 유지된다(리드 콘솔의 ⏸와 같은 동작).
   function userHoldsUi() {
     const ae = document.activeElement;
-    if (ae && ae !== document.body && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true;
+    if (ae && ae !== document.body && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) return true;
     const sel = window.getSelection();
     return Boolean(sel && sel.rangeCount && !sel.isCollapsed && String(sel).length > 0);
   }
@@ -2414,6 +2459,7 @@
       ${footprintHtml(true)}
     </div>`;
     bindFootprintActions(target);
+    bindDecisionApiCard(target);
   }
   function footprintHtml(inTab) {
     const fp = latest && latest.footprint;
@@ -2479,6 +2525,203 @@
     });
   }
 
+  const daUi = { busy: false, dirty: false, msg: '', isErr: false, draft: null, msgTimer: null };
+  function decisionApiFromSnap(snap) {
+    const raw = snap && snap.decision_api;
+    if (raw && typeof raw === 'object') return raw;
+    return {
+      mode: 'off', effective_mode: 'off', demoted_no_key: false,
+      model: 'gemini-decision-2', fallback_enabled: true, fallback_model: 'jev-latest',
+      timeout_ms: 3000, has_persisted_override: false,
+      keys: { primary_available: false, fallback_available: false, secrets_file_exists: false }
+    };
+  }
+  function currentDaValues(snap) {
+    const base = decisionApiFromSnap(snap);
+    if (daUi.dirty && daUi.draft) return { ...base, ...daUi.draft };
+    return base;
+  }
+  function setDaMessage(text, isErr) {
+    daUi.msg = text;
+    daUi.isErr = Boolean(isErr);
+    if (daUi.msgTimer) { clearTimeout(daUi.msgTimer); daUi.msgTimer = null; }
+    if (text && !isErr) {
+      daUi.msgTimer = setTimeout(() => { daUi.msg = ''; renderInspector(); }, 3500);
+    }
+  }
+  function saveDecisionApiConfig(payload, successLabel) {
+    if (daUi.busy) return;
+    daUi.busy = true;
+    setDaMessage('저장 중…', false);
+    renderInspector();
+    fetch('/api/decision-api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+      .then(async r => {
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+        if (latestRaw && data.decision_api) latestRaw.decision_api = data.decision_api;
+        if (latest && data.decision_api) latest.decision_api = data.decision_api;
+        daUi.dirty = false;
+        daUi.draft = null;
+        daUi.busy = false;
+        setDaMessage(successLabel || '저장됨 — 다음 dg 호출부터 즉시 적용', false);
+        renderInspector();
+      })
+      .catch(err => {
+        daUi.busy = false;
+        setDaMessage(`저장 실패: ${err.message || err}`, true);
+        renderInspector();
+      });
+  }
+  function decisionApiCardHtml(snap, prefix) {
+    const server = decisionApiFromSnap(snap);
+    const val = currentDaValues(snap);
+    const keys = server.keys || {};
+    const mode = val.mode || 'off';
+    const eff = server.effective_mode || 'off';
+    const fbOn = val.fallback_enabled !== false;
+    const effBadgeCls = server.demoted_no_key ? 'warn' : (eff === 'on' ? 'on' : (eff === 'shadow' ? 'shadow' : ''));
+    const effLabel = server.demoted_no_key ? `실효 OFF (키 미설정)` : `실효 ${eff.toUpperCase()}`;
+    const sourceBadge = server.has_persisted_override ? '대시보드 설정' : '환경 기본값';
+    const modeHelp = mode === 'on'
+      ? '콜드스타트(prior) 또는 --context/--api-eval 시 API 판정을 하드 가드 뒤에서 적용합니다.'
+      : mode === 'shadow'
+        ? 'API를 병행 호출해 불일치·정확도만 기록하며 로컬 판정은 바꾸지 않습니다.'
+        : '외부 API 호출 없이 로컬 SQLite EWMA 통계만 사용합니다(네트워크·비용 0).';
+    const idP = `${prefix}DaModel`;
+    const idF = `${prefix}DaFbModel`;
+    const idT = `${prefix}DaTimeout`;
+    const idS = `${prefix}DaStatus`;
+    return `<div class="da-card" data-da-root>
+      <div class="da-head">
+        <div class="da-badges">
+          <span class="da-badge ${effBadgeCls}">${esc(effLabel)}</span>
+          <span class="da-badge">${esc(sourceBadge)}</span>
+        </div>
+        <div class="da-badges">
+          <span class="da-badge ${keys.primary_available ? 'ok' : ''}" title="GEMINI_DECISION_API_KEY">${keys.primary_available ? 'Google 키 ✓' : 'Google 키 없음'}</span>
+          <span class="da-badge ${keys.fallback_available ? 'ok' : ''}" title="TYPESAFE_API_KEY / JEV_API_KEY">${keys.fallback_available ? 'Jev 키 ✓' : 'Jev 키 없음'}</span>
+        </div>
+      </div>
+      <div class="da-mode-row" role="group" aria-label="Decision API 동작 모드">
+        <button class="da-mode-btn" type="button" data-da-mode="off" aria-pressed="${mode === 'off'}"${daUi.busy ? ' disabled' : ''}>OFF</button>
+        <button class="da-mode-btn" type="button" data-da-mode="shadow" aria-pressed="${mode === 'shadow'}"${daUi.busy ? ' disabled' : ''}>SHADOW</button>
+        <button class="da-mode-btn" type="button" data-da-mode="on" aria-pressed="${mode === 'on'}"${daUi.busy ? ' disabled' : ''}>ON</button>
+      </div>
+      <div class="da-note">${esc(modeHelp)}</div>
+      <div class="da-grid">
+        <div class="da-field">
+          <div class="da-field-head">
+            <label class="da-label" for="${idP}">Primary 모델 (Google)</label>
+            <div class="da-presets">
+              <button class="da-preset${val.model === 'gemini-decision-2' ? ' active' : ''}" type="button" data-da-preset-primary="gemini-decision-2">decision-2</button>
+              <button class="da-preset${val.model === 'gemini-decision-1' ? ' active' : ''}" type="button" data-da-preset-primary="gemini-decision-1">decision-1</button>
+            </div>
+          </div>
+          <input class="da-input" id="${idP}" data-da-field="model" type="text" value="${esc(val.model || 'gemini-decision-2')}" placeholder="gemini-decision-2" aria-describedby="${idS}"${daUi.busy ? ' disabled' : ''}>
+        </div>
+        <div class="da-field">
+          <div class="da-row-inline">
+            <label class="da-label" for="${idF}">Fallback 모델 (TypeSafe Jev)</label>
+            <button class="toggle-pill${fbOn ? ' active' : ''}" type="button" data-da-fb-toggle aria-pressed="${fbOn}"${daUi.busy ? ' disabled' : ''}>자동 폴백 ${fbOn ? 'ON' : 'OFF'}</button>
+          </div>
+          <div class="da-presets">
+            <button class="da-preset${val.fallback_model === 'jev-latest' ? ' active' : ''}" type="button" data-da-preset-fb="jev-latest">jev-latest</button>
+          </div>
+          <input class="da-input" id="${idF}" data-da-field="fallback_model" type="text" value="${esc(val.fallback_model || 'jev-latest')}" placeholder="jev-latest" aria-describedby="${idS}"${daUi.busy || !fbOn ? ' disabled' : ''}>
+        </div>
+        <div class="da-field">
+          <div class="da-field-head">
+            <label class="da-label" for="${idT}">요청 타임아웃 (ms · 50–30000)</label>
+          </div>
+          <input class="da-input" id="${idT}" data-da-field="timeout_ms" type="number" min="50" max="30000" step="100" value="${num(val.timeout_ms || 3000)}" aria-describedby="${idS}"${daUi.busy ? ' disabled' : ''}>
+        </div>
+      </div>
+      <div class="da-row-inline">
+        <div class="da-actions">
+          <button class="da-btn primary" type="button" data-da-save${daUi.busy ? ' disabled' : ''}>${daUi.busy ? '저장 중…' : '적용'}</button>
+          <button class="da-btn" type="button" data-da-reset${daUi.busy || !server.has_persisted_override ? ' disabled' : ''} title="대시보드 오버라이드를 지우고 셸 환경 기본값으로 복원">기본값 복원</button>
+        </div>
+        <div class="da-status${daUi.isErr ? ' err' : ''}" id="${idS}" role="status" aria-live="polite">${esc(daUi.msg || (daUi.dirty ? '변경됨 — 적용을 눌러 저장' : ''))}</div>
+      </div>
+    </div>`;
+  }
+  function bindDecisionApiCard(target) {
+    const root = target && target.querySelector('[data-da-root]');
+    if (!root) return;
+    const readDraft = () => {
+      const base = currentDaValues(latest);
+      const mEl = root.querySelector('[data-da-field="model"]');
+      const fbEl = root.querySelector('[data-da-field="fallback_model"]');
+      const tEl = root.querySelector('[data-da-field="timeout_ms"]');
+      return {
+        mode: base.mode || 'off',
+        model: mEl ? mEl.value.trim() : (base.model || 'gemini-decision-2'),
+        fallback_enabled: base.fallback_enabled !== false,
+        fallback_model: fbEl ? fbEl.value.trim() : (base.fallback_model || 'jev-latest'),
+        timeout_ms: tEl ? parseInt(tEl.value, 10) : num(base.timeout_ms || 3000)
+      };
+    };
+    const commitCurrent = (override, label) => {
+      const d = { ...readDraft(), ...(override || {}) };
+      if (!Number.isFinite(d.timeout_ms) || d.timeout_ms < 50 || d.timeout_ms > 30000) {
+        daUi.dirty = true;
+        daUi.draft = d;
+        setDaMessage('타임아웃은 50~30000ms 사이의 정수여야 합니다.', true);
+        renderInspector();
+        return;
+      }
+      saveDecisionApiConfig(d, label);
+    };
+    root.querySelectorAll('[data-da-mode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-da-mode');
+        commitCurrent({ mode: nextMode }, `모드 ${nextMode.toUpperCase()} 적용됨`);
+      });
+    });
+    const fbToggle = root.querySelector('[data-da-fb-toggle]');
+    if (fbToggle) {
+      fbToggle.addEventListener('click', () => {
+        const cur = currentDaValues(latest).fallback_enabled !== false;
+        commitCurrent({ fallback_enabled: !cur }, `Jev 자동 폴백 ${!cur ? 'ON' : 'OFF'} 적용됨`);
+      });
+    }
+    root.querySelectorAll('[data-da-preset-primary]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const m = btn.getAttribute('data-da-preset-primary');
+        const el = root.querySelector('[data-da-field="model"]');
+        if (el) el.value = m;
+        commitCurrent({ model: m }, `Primary 모델 ${m} 적용됨`);
+      });
+    });
+    root.querySelectorAll('[data-da-preset-fb]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const m = btn.getAttribute('data-da-preset-fb');
+        const el = root.querySelector('[data-da-field="fallback_model"]');
+        if (el) el.value = m;
+        commitCurrent({ fallback_model: m }, `Fallback 모델 ${m} 적용됨`);
+      });
+    });
+    root.querySelectorAll('[data-da-field]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        daUi.dirty = true;
+        daUi.draft = readDraft();
+        const st = root.querySelector('.da-status');
+        if (st && !daUi.isErr) st.textContent = '변경됨 — 적용을 눌러 저장';
+      });
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); commitCurrent(null, 'Decision API 옵션 저장됨'); }
+      });
+    });
+    const saveBtn = root.querySelector('[data-da-save]');
+    if (saveBtn) saveBtn.addEventListener('click', () => commitCurrent(null, 'Decision API 옵션 저장됨'));
+    const resetBtn = root.querySelector('[data-da-reset]');
+    if (resetBtn) resetBtn.addEventListener('click', () => saveDecisionApiConfig({ reset: true }, '환경 기본값으로 복원됨'));
+  }
+
   function renderOverviewTab(target) {
     const local = localRepoData(latest);
     const pipelines = localPipelineData(latest);
@@ -2514,6 +2757,8 @@
         metricTile('워크트리', local.worktree_count, 'var(--violet)'),
         metricTile('파이프라인', pipelines.total, 'var(--amber)')
       ].join('')}</div>
+      <div class="local-group-label">Decision API 옵션</div>
+      ${decisionApiCardHtml(latest, 'ov')}
       <div class="local-group-label">Host Disk &amp; RAM</div>
       <div class="usage-stack">
         ${usageBarHtml('디스크', disk.pct, `${num(disk.used_gb).toFixed(1)}/${diskTotal.toFixed(1)} GB`, 'var(--cyan)')}
@@ -2540,6 +2785,7 @@
       ).join('') : '<div class="empty-detail">최근 로컬 커밋을 읽지 못했습니다.</div>'}</div>
     </div>`;
     bindFootprintActions(target);
+    bindDecisionApiCard(target);
   }
 
   function liveSelectionFor(node, index) {
@@ -2624,7 +2870,8 @@
     const meta = nodeMeta(key, data);
     let extra = '';
     if (key === 'decision') {
-      extra = `<div class="signal-list"><div class="section-title">신호 분해 · θ_sharp 70%</div>${routeBarsHtml(latest.routes || [])}</div>`;
+      extra = `<div class="signal-list"><div class="section-title">Decision API 옵션</div>${decisionApiCardHtml(latest, 'dt')}</div>
+        <div class="signal-list"><div class="section-title">신호 분해 · θ_sharp 70%</div>${routeBarsHtml(latest.routes || [])}</div>`;
     }
     if (key === 'advisor' || key === 'f-step-advisor') {
       const gates = Array.isArray(latest.active_gates) && latest.active_gates.length ? latest.active_gates : fallbackGates;
@@ -2650,6 +2897,7 @@
       ${extra}
       ${logsHtml}
     </div>`;
+    bindDecisionApiCard(target);
   }
 
   function renderInspector() {

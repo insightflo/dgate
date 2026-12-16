@@ -144,7 +144,7 @@ pub fn parse_decision_api_flags(args: &ParsedArgs) -> Result<ApiFlags, DgError> 
             ))));
         }
     }
-    let env = adapter::process_env_map();
+    let env = adapter::process_env_map_with_config();
     let mode_override = raw.as_deref().and_then(adapter::DecisionApiMode::parse);
     Ok(ApiFlags {
         mode: adapter::parse_decision_api_mode(&env, mode_override),
@@ -179,7 +179,7 @@ pub fn audit_to_value(audit: &adapter::DecisionApiAudit) -> Value {
 
 /// TS `apiSuffix` 조합용 audit JSON 표기(사람 출력의 `p=…` 대응은 위 함수).
 pub fn env_map() -> adapter::EnvMap {
-    adapter::process_env_map()
+    adapter::process_env_map_with_config()
 }
 
 /// TS `parseRisk` — low|medium|high.

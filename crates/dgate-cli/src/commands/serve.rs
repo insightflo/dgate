@@ -34,6 +34,7 @@ use crate::commands::lead_wake::{
 };
 use crate::util::prelude::*;
 use crate::commands::footprint::PipelineScopeLookup;
+use dgate_core::adapter::{self, DecisionApiMode};
 use dgate_core::db::{open_db_safe, resolve_project_identity, OpenDbOptions};
 use dgate_core::footprint::{
     audit_workers, compact, load_latest, save_snapshot, scan, FootprintConfig, FootprintSnapshot,
@@ -1396,12 +1397,19 @@ fn build_web_snapshot(
         }),
     ];
 
+    let decision_api_env = adapter::process_env_map();
+    let decision_api_persisted =
+        adapter::load_decision_api_persisted_at(&adapter::decision_api_config_path(&decision_api_env));
+    let decision_api_status =
+        adapter::resolve_decision_api_status(&decision_api_env, &decision_api_persisted);
+
     let snap = json!({
         "timestamp": format_hms_utc_offset(now_ms()),
         "scope": scope,
         "db_live": db_live,
         "total_forks": total_forks,
         "open_forks": open_forks,
+        "decision_api": decision_api_status,
         "outcomes": {
             "pass": outcomes.pass,
             "rework": outcomes.rework,
@@ -1647,6 +1655,177 @@ fn dispatch_wake_async(
         }
         activity.touch_http();
     });
+}
+
+fn decision_api_status_at(cfg_path: &Path) -> adapter::DecisionApiEffectiveStatus {
+    let env = adapter::process_env_map();
+    let persisted = adapter::load_decision_api_persisted_at(cfg_path);
+    adapter::resolve_decision_api_status(&env, &persisted)
+}
+
+fn handle_decision_api_config_get(stream: &mut TcpStream, cfg_path: &Path) {
+    let status = decision_api_status_at(cfg_path);
+    write_json_response(
+        stream,
+        "200 OK",
+        json!({ "ok": true, "decision_api": status }).to_string(),
+    );
+}
+
+fn handle_decision_api_config_post(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &HttpRequest,
+    port: u16,
+    activity: &Arc<PollActivity>,
+    cfg_path: &Path,
+) {
+    if !is_local_json_write(req, port) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            json!({"error": "local JSON request required"}).to_string(),
+        );
+        return;
+    }
+    let Some(body) = read_body(reader, req, MAX_TODO_LOCATION_BODY) else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "body required"}).to_string(),
+        );
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&body) else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "invalid JSON body"}).to_string(),
+        );
+        return;
+    };
+    let Some(obj) = v.as_object() else {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            json!({"error": "JSON object required"}).to_string(),
+        );
+        return;
+    };
+
+    if obj.get("reset").and_then(Value::as_bool) == Some(true) {
+        if let Err(msg) = adapter::reset_decision_api_persisted_at(cfg_path) {
+            write_json_response(
+                stream,
+                "500 Internal Server Error",
+                json!({"error": msg}).to_string(),
+            );
+            return;
+        }
+        activity.touch_http();
+        let status = decision_api_status_at(cfg_path);
+        write_json_response(
+            stream,
+            "200 OK",
+            json!({ "ok": true, "reset": true, "decision_api": status }).to_string(),
+        );
+        return;
+    }
+
+    let mut next = adapter::load_decision_api_persisted_at(cfg_path);
+    next.updated_at_ms = None;
+
+    if let Some(raw_mode) = obj.get("mode") {
+        let Some(s) = raw_mode.as_str() else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "mode must be off|shadow|on"}).to_string(),
+            );
+            return;
+        };
+        let Some(parsed) = DecisionApiMode::parse(&s.trim().to_ascii_lowercase()) else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": format!("invalid mode \"{s}\" (allowed: off|shadow|on)")}).to_string(),
+            );
+            return;
+        };
+        next.mode = Some(parsed);
+    }
+
+    if let Some(raw_model) = obj.get("model") {
+        let Some(s) = raw_model.as_str() else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "model must be a string"}).to_string(),
+            );
+            return;
+        };
+        let trimmed = s.trim();
+        next.model = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    }
+
+    if let Some(raw_fb_enabled) = obj.get("fallback_enabled") {
+        let Some(b) = raw_fb_enabled.as_bool() else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "fallback_enabled must be boolean"}).to_string(),
+            );
+            return;
+        };
+        next.fallback_enabled = Some(b);
+    }
+
+    if let Some(raw_fb_model) = obj.get("fallback_model") {
+        let Some(s) = raw_fb_model.as_str() else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "fallback_model must be a string"}).to_string(),
+            );
+            return;
+        };
+        let trimmed = s.trim();
+        next.fallback_model = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    }
+
+    if let Some(raw_timeout) = obj.get("timeout_ms") {
+        let parsed_t = raw_timeout
+            .as_u64()
+            .or_else(|| raw_timeout.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+        let Some(t) = parsed_t else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": "timeout_ms must be a positive integer"}).to_string(),
+            );
+            return;
+        };
+        next.timeout_ms = Some(t);
+    }
+
+    match adapter::save_decision_api_persisted_at(cfg_path, &next) {
+        Ok(_) => {
+            activity.touch_http();
+            let status = decision_api_status_at(cfg_path);
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({ "ok": true, "decision_api": status }).to_string(),
+            );
+        }
+        Err(msg) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": msg}).to_string(),
+            );
+        }
+    }
 }
 
 fn handle_wake_toggle(
@@ -2394,11 +2573,21 @@ fn handle_client(
         handle_wake_now(&mut stream, &mut reader, &req, port, &shared_json, &wake_mgr, &activity);
         return;
     }
+    if req.method == "POST" && path == "/api/decision-api/config" {
+        let cfg_path = adapter::decision_api_config_path(&adapter::process_env_map());
+        handle_decision_api_config_post(&mut stream, &mut reader, &req, port, &activity, &cfg_path);
+        return;
+    }
     if req.method == "POST" {
         write_json_response(&mut stream, "404 Not Found", json!({"error": "unknown POST endpoint"}).to_string());
         return;
     }
 
+    if req.method == "GET" && path == "/api/decision-api/config" {
+        let cfg_path = adapter::decision_api_config_path(&adapter::process_env_map());
+        handle_decision_api_config_get(&mut stream, &cfg_path);
+        return;
+    }
     if req.method == "GET" && path == "/api/lead/screen" {
         handle_lead_screen(&mut stream, &req, &shared_json);
         return;
@@ -2754,6 +2943,7 @@ mod tests {
     fn embedded_web_html_contains_sse_endpoint() {
         assert!(WEB_HTML.contains("/api/stream"));
         assert!(WEB_HTML.contains("/api/snapshot"));
+        assert!(WEB_HTML.contains("/api/decision-api/config"));
         assert!(WEB_HTML.contains("EventSource"));
     }
 
@@ -3184,6 +3374,68 @@ mod tests {
             "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCf-Connecting-Ip: 203.0.113.5\r\n\r\n"
         ));
         assert!(proxied_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{proxied_resp}");
+    }
+
+    #[test]
+    fn decision_api_config_endpoints_guard_save_validate_and_reset() {
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+        let cfg_path = state_dir.path().join("decision-api.json");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        let act = Arc::new(PollActivity::new());
+
+        let send_post = |host: &str, body: &str| -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let (mut server_stream, _) = listener.accept().expect("accept");
+            let raw = format!(
+                "POST /api/decision-api/config HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(raw.as_bytes()).expect("write req");
+            let (req, mut reader) = read_request_target(&mut server_stream).expect("parse req");
+            handle_decision_api_config_post(&mut server_stream, &mut reader, &req, port, &act, &cfg_path);
+            let _ = server_stream.shutdown(std::net::Shutdown::Both);
+            drop(reader);
+            drop(server_stream);
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).expect("read resp");
+            resp
+        };
+
+        // 1) 외부 Host 차단 → 403
+        let blocked = send_post("evil.example", r#"{"mode":"shadow"}"#);
+        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
+
+        // 2) 정상 저장 → 200 OK + 파일 영속화
+        let local = format!("127.0.0.1:{port}");
+        let body = json!({
+            "mode": "shadow",
+            "model": "gemini-decision-2",
+            "fallback_enabled": true,
+            "fallback_model": "jev-latest",
+            "timeout_ms": 2500
+        })
+        .to_string();
+        let ok = send_post(&local, &body);
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.contains(r#""ok":true"#) && ok.contains(r#""mode":"shadow""#), "{ok}");
+        let loaded = adapter::load_decision_api_persisted_at(&cfg_path);
+        assert_eq!(loaded.mode, Some(DecisionApiMode::Shadow));
+        assert_eq!(loaded.model.as_deref(), Some("gemini-decision-2"));
+        assert_eq!(loaded.fallback_enabled, Some(true));
+        assert_eq!(loaded.fallback_model.as_deref(), Some("jev-latest"));
+        assert_eq!(loaded.timeout_ms, Some(2500));
+
+        // 3) 잘못된 값 → 400 Bad Request
+        let bad_mode = send_post(&local, r#"{"mode":"turbo"}"#);
+        assert!(bad_mode.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad_mode}");
+        let bad_timeout = send_post(&local, r#"{"timeout_ms":5}"#);
+        assert!(bad_timeout.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad_timeout}");
+
+        // 4) reset → 200 OK + 파일 제거
+        let reset = send_post(&local, r#"{"reset":true}"#);
+        assert!(reset.starts_with("HTTP/1.1 200 OK\r\n"), "{reset}");
+        assert!(!cfg_path.exists());
     }
 
     #[test]
