@@ -374,6 +374,80 @@ def run_gate(bin_path: Path, screenshot_dir: Path | None) -> int:
                         chip_cr >= 4.5,
                         f"q-chip contrast={chip_cr:.2f}:1",
                     )
+
+                # DOM-wide Light Mode surface & text contrast audit (catches any dark slab / unreadable text!)
+                light_audit = page.evaluate(
+                    """() => {
+                      function parseRgba(s) {
+                        const m = /rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/.exec(s || '');
+                        if (!m) return null;
+                        return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+                      }
+                      function blend(fg, bg) {
+                        const a = fg.a;
+                        return {
+                          r: Math.round(fg.r * a + bg.r * (1 - a)),
+                          g: Math.round(fg.g * a + bg.g * (1 - a)),
+                          b: Math.round(fg.b * a + bg.b * (1 - a)),
+                          a: 1
+                        };
+                      }
+                      function lum(c) {
+                        const ch = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+                        return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+                      }
+                      function cr(c1, c2) {
+                        const l1 = Math.max(lum(c1), lum(c2)), l2 = Math.min(lum(c1), lum(c2));
+                        return (l1 + 0.05) / (l2 + 0.05);
+                      }
+                      function effectiveBg(el) {
+                        const chain = [];
+                        let cur = el;
+                        while (cur && cur.nodeType === 1) {
+                          const c = parseRgba(getComputedStyle(cur).backgroundColor);
+                          if (c && c.a > 0) chain.push(c);
+                          cur = cur.parentElement;
+                        }
+                        let acc = { r: 251, g: 252, b: 254, a: 1 };
+                        for (let i = chain.length - 1; i >= 0; i--) acc = blend(chain[i], acc);
+                        return acc;
+                      }
+                      const darkSlabs = [];
+                      const lowContrast = [];
+                      const targets = [
+                        '.workers-box', '.workers-box-label', '.workers-count', '.empty-state',
+                        '.card', '.role-pill', '.count-pill', '.addr-pill', '.pid-badge',
+                        '.probe-box', '.probe-item', '.gate-copy', '.ready-pill',
+                        '.insp-block', '.task-repo', '.dg-readonly-bar'
+                      ];
+                      for (const sel of targets) {
+                        for (const el of document.querySelectorAll(sel)) {
+                          const rect = el.getBoundingClientRect();
+                          if (rect.width < 4 || rect.height < 4) continue;
+                          const cs = getComputedStyle(el);
+                          if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+                          const bg = effectiveBg(el);
+                          const fg = parseRgba(cs.color);
+                          if (rect.width >= 100 && rect.height >= 40 && lum(bg) < 0.35) {
+                            darkSlabs.push(`${sel}(lum=${lum(bg).toFixed(2)}, bg=rgb(${bg.r},${bg.g},${bg.b}))`);
+                          }
+                          const directText = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+                          if (directText && fg) {
+                            const ratio = cr(fg, bg);
+                            if (ratio < 4.0) {
+                              lowContrast.push(`${sel}(cr=${ratio.toFixed(2)}:1, text=${el.textContent.trim().slice(0, 24)})`);
+                            }
+                          }
+                        }
+                      }
+                      return { darkSlabs, lowContrast };
+                    }"""
+                )
+                gate.check(
+                    "light-mode-no-dark-slabs-or-low-contrast",
+                    not light_audit["darkSlabs"] and not light_audit["lowContrast"],
+                    f"darkSlabs={light_audit['darkSlabs']}, lowContrast={light_audit['lowContrast']}",
+                )
                 gate.check(
                     "side-panel-block-separation-light",
                     light_colors["inspBg"] != light_colors["blkBg"]

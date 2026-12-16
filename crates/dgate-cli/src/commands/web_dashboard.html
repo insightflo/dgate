@@ -202,7 +202,7 @@
   /* 좌(할 일)/우(인스펙터) 사이드 너비 — 기본값은 넓게, 드래그(col-resizer)로 바꾸면 localStorage에 저장 */
   :root { --todo-w: 380px; --insp-w: 440px; }
   .main { min-height: 0; display: grid; grid-template-columns: var(--todo-w) 6px minmax(0, 1fr) 6px var(--insp-w); }
-  body.todo-collapsed .main { grid-template-columns: 0 0 minmax(0, 1fr) 6px var(--insp-w); }
+  body.todo-collapsed .main { grid-template-columns: minmax(0, 1fr) 6px var(--insp-w); }
   .col-resizer { position: relative; cursor: col-resize; background: transparent; touch-action: none; z-index: 3; }
   .col-resizer::before { content: ""; position: absolute; inset: 0 2px; background: var(--border); transition: background .16s; }
   .col-resizer:hover::before, .col-resizer.dragging::before { background: var(--cyan); }
@@ -1094,9 +1094,46 @@
   :root[data-theme="light"] .card.teal { border-color: rgba(4,120,87,.42); }
   :root[data-theme="light"] .card.cyan { border-color: rgba(36,95,194,.42); }
   :root[data-theme="light"] .card.violet { border-color: rgba(91,71,194,.42); }
-  :root[data-theme="light"] .card.dim { background: var(--klic-soft); border-color: var(--klic-border); box-shadow: none; }
-  :root[data-theme="light"] .worker-chip, :root[data-theme="light"] .probe-item, :root[data-theme="light"] .route-pill { background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-text); }
+  :root[data-theme="light"] .card.dim, :root[data-theme="light"] .card.dimmed { background: var(--klic-soft); border-color: var(--klic-border); box-shadow: none; }
+  :root[data-theme="light"] .workers-box {
+    background: var(--klic-soft);
+    border: 1px dashed rgba(36, 95, 194, 0.36);
+    box-shadow: none;
+  }
+  :root[data-theme="light"] .workers-box-label {
+    background: var(--klic-panel);
+    border-color: rgba(36, 95, 194, 0.36);
+    color: var(--klic-accent);
+    box-shadow: 0 1px 3px rgba(19, 44, 70, 0.08);
+  }
+  :root[data-theme="light"] .workers-count {
+    background: var(--klic-panel);
+    border-color: var(--klic-border);
+    color: var(--klic-muted);
+  }
+  :root[data-theme="light"] .empty-state { color: var(--klic-muted); }
+  :root[data-theme="light"] .role-pill, :root[data-theme="light"] .count-pill, :root[data-theme="light"] .role-badge {
+    background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-muted);
+  }
+  :root[data-theme="light"] .role-pill.amber { background: var(--klic-warning-surface); border-color: rgba(180,83,9,.32); color: var(--klic-warning); }
+  :root[data-theme="light"] .role-pill.gold { background: var(--klic-warning-surface); border-color: rgba(161,98,7,.32); color: #854d0e; }
+  :root[data-theme="light"] .pid-badge { background: var(--klic-selected); border-color: rgba(36,95,194,.28); color: var(--klic-accent); }
+  :root[data-theme="light"] .probe-box { background: var(--klic-soft); border-color: rgba(91,71,194,.24); }
+  :root[data-theme="light"] .probe-state { background: #94a3b8; }
+  :root[data-theme="light"] .probe-item { background: transparent; border-color: transparent; color: var(--klic-text); }
+  :root[data-theme="light"] .probe-item.active { color: #5b47c2; font-weight: 750; }
+  :root[data-theme="light"] .gate-copy { background: var(--klic-soft); border-color: rgba(91,71,194,.20); color: var(--klic-muted); }
+  :root[data-theme="light"] .ready-pill { background: #f3f0ff; border-color: rgba(91,71,194,.32); color: #5b47c2; }
+  :root[data-theme="light"] .worker-chip, :root[data-theme="light"] .route-pill { background: var(--klic-soft); border-color: var(--klic-border); color: var(--klic-text); }
   :root[data-theme="light"] .addr-pill { color: var(--klic-accent); border-color: rgba(36,95,194,.28); background: var(--klic-selected); }
+  :root[data-theme="light"] .lc-cmd .cmd-list { background: var(--klic-panel); border-color: var(--klic-border); box-shadow: var(--klic-shadow); }
+  :root[data-theme="light"] .lc-cmd .cmd-item { color: var(--klic-text); }
+  :root[data-theme="light"] .lc-cmd .cmd-item.on, :root[data-theme="light"] .lc-cmd .cmd-item:hover { background: var(--klic-selected); color: var(--klic-accent); }
+  :root[data-theme="light"] .lc-out .lc-r-user.lc-mine { background: #dbeafe; border-left-color: #245fc2; color: #1e3a8a; }
+  :root[data-theme="light"] .lc-out .lc-code { color: #9a3412; }
+  :root[data-theme="light"] .lc-chip.error { color: var(--klic-danger); border-color: rgba(185,28,28,.35); }
+  :root[data-theme="light"] .lc-resizer, :root[data-theme="light"] .todo-wt-resizer { background: #e2e8f0; border-color: var(--klic-border); }
+  :root[data-theme="light"] .todo-wt-dock { background: var(--klic-soft); border-top: 1px solid var(--klic-border); }
   :root[data-theme="light"] .inspector { background: var(--klic-panel); border-left-color: var(--klic-border); box-shadow: -8px 0 24px rgba(19,44,70,.04); }
   :root[data-theme="light"] .insp-tabs { border-bottom-color: var(--klic-border); background: var(--klic-soft); }
   :root[data-theme="light"] .insp-tab { background: var(--klic-panel); border-color: var(--klic-border); color: var(--klic-muted); }
