@@ -673,7 +673,12 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     let (todo_configured_location, todo_progress) =
         dgate_core::task_progress::read_effective_task_progress(&input.repo_dir);
     let has_todo = todo_progress.is_some();
-    let todo_gate_action = if has_todo {
+    let todo_remaining = todo_progress
+        .as_ref()
+        .map(|p| p.total.saturating_sub(p.done))
+        .unwrap_or(0);
+    let has_open_todo = todo_remaining > 0;
+    let todo_gate_action = if has_open_todo {
         "ok"
     } else if !deferred && decision == "split" {
         "inject_todo_request"
@@ -684,11 +689,12 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
     };
     let todo_gate_json = json!({
         "hasTodo": has_todo,
+        "hasOpenTodo": has_open_todo,
         "configuredLocation": todo_configured_location,
         "source": todo_progress.as_ref().map(|p| p.source_name.as_str()),
         "done": todo_progress.as_ref().map(|p| p.done).unwrap_or(0),
         "total": todo_progress.as_ref().map(|p| p.total).unwrap_or(0),
-        "remaining": todo_progress.as_ref().map(|p| p.total.saturating_sub(p.done)).unwrap_or(0),
+        "remaining": todo_remaining,
         "action": todo_gate_action,
     });
     let brief_note = if brief_path.is_some() {
@@ -746,10 +752,15 @@ fn plan_dispatch_inner(input: &PlanInput, api: Option<&ApiOverride>) -> Dispatch
         session_name = Some(expected_session.clone());
         let lead_contract = resolve_role_contract_path(&input.repo_dir, &orch_root, "lead")
             .unwrap_or_else(|| ".herdr/roles/lead.md".to_string());
-        // 배차 전 TODO 게이트: 워커 투입을 거부하지 않고, TODO 미등록 저장소면 리드 프롬프트에
-        // 자동 깨우기형 `[dgate TODO 작성 요청]`을 주입한다(브리프 문장은 끝에 유지).
-        let todo_request_note = if has_todo {
+        // 배차 전 TODO 게이트: 워커 투입을 거부하지 않고, TODO 미등록 또는 기존 TODO 전부 완료(미완료 0건)
+        // 저장소면 리드 프롬프트에 자동 깨우기형 `[dgate TODO 작성 요청]`을 주입한다(브리프 문장은 끝에 유지).
+        let todo_request_note = if has_open_todo {
             String::new()
+        } else if let Some(ref tp) = todo_progress {
+            format!(
+                " [dgate TODO 작성 요청] 이 저장소의 기존 TODO({}, {}/{})는 모두 완료 상태(미완료 0건)입니다. 새 코드 수정·워커 배차 전에 먼저 진행할 작업 항목을 체크박스(`- [ ] ...`)로 TODO에 추가한 뒤 작업을 진행하라.",
+                tp.source_name, tp.done, tp.total
+            )
         } else if let Some(ref loc) = todo_configured_location {
             format!(
                 " [dgate TODO 작성 요청] 이 저장소에 등록된 TODO 위치({loc})에 체크박스 항목이 없습니다. 코드 수정·워커 배차 전에 먼저 해당 위치에 체크박스(`- [ ] ...`) 형식의 TODO 항목을 작성한 뒤 작업을 진행하라."
@@ -1683,15 +1694,30 @@ blast_radius: 테스트 경로 전반
             brief.display()
         )));
 
-        // 3) 체크박스 TODO 파일이 등록되면 주입 없이 ok 판정
-        std::fs::write(repo.path().join("TODO.md"), "- [ ] 첫 번째 작업\n").unwrap();
+        // 3) 기존 TODO가 전부 완료(미완료 0건)여도 새 배차 시 TODO 작성 요청을 주입한다.
+        std::fs::write(repo.path().join("TODO.md"), "- [x] 이미 끝난 작업\n").unwrap();
         inp.brief_file = None;
+        let plan_all_done = plan_dispatch_inner(&inp, None);
+        assert!(plan_all_done.ok);
+        let prompt_all_done = plan_all_done.hc_commands[0].last().unwrap();
+        assert!(
+            prompt_all_done.contains("[dgate TODO 작성 요청]"),
+            "기존 항목이 전부 완료된 저장소도 새 배차 시 TODO 작성 요청 주입 필요: {prompt_all_done}"
+        );
+        let j_all_done = plan_to_json(&plan_all_done);
+        assert_eq!(j_all_done["todoGate"]["hasTodo"], json!(true));
+        assert_eq!(j_all_done["todoGate"]["hasOpenTodo"], json!(false));
+        assert_eq!(j_all_done["todoGate"]["action"], json!("inject_todo_request"));
+
+        // 4) 미완료 체크박스 TODO 항목이 등록되면 주입 없이 ok 판정
+        std::fs::write(repo.path().join("TODO.md"), "- [x] 이미 끝난 작업\n- [ ] 첫 번째 작업\n").unwrap();
         let plan_ok = plan_dispatch_inner(&inp, None);
         assert!(plan_ok.ok);
         let prompt_ok = plan_ok.hc_commands[0].last().unwrap();
         assert!(!prompt_ok.contains("[dgate TODO 작성 요청]"));
         let j_ok = plan_to_json(&plan_ok);
         assert_eq!(j_ok["todoGate"]["hasTodo"], json!(true));
+        assert_eq!(j_ok["todoGate"]["hasOpenTodo"], json!(true));
         assert_eq!(j_ok["todoGate"]["action"], json!("ok"));
         assert_eq!(j_ok["todoGate"]["source"], json!("TODO.md"));
         assert_eq!(j_ok["todoGate"]["remaining"], json!(1));

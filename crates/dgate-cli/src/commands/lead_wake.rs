@@ -1,9 +1,10 @@
 //! TODO 잔여 + 하위 에이전트 미실행 감지 시 살아 있는 리드를 깨우는 상태머신(`dg serve`).
 //!
-//! 발동 의도 — **리드 혼자 살아 있고 하위 에이전트(워커)가 0개인 세 가지 상태를 자동 유도**:
+//! 발동 의도 — **리드 정체 또는 TODO 미등록 작업 상태를 자동 유도**:
 //! 1. **리드 유휴 (`lead_idle`)**: 미완료 TODO ≥ 1건 + 하위 에이전트 0개 + 리드도 `done`/`idle` 유휴.
 //! 2. **리드 단독 작업 (`lead_solo`)**: 미완료 TODO ≥ 2건(병렬 수행 가능) + 하위 에이전트 0개 + 리드 혼자 작업 중.
-//! 3. **TODO 미등록 (`missing_todo`)**: 등록·감지된 체크박스 TODO 파일 자체가 없음 + 하위 에이전트 0개 + 살아 있는 리드 존재 → `[dgate 자동 TODO 작성 요청]` 발송.
+//! 3. **TODO 미등록 (`missing_todo`)**: 등록·감지된 체크박스 TODO 파일 자체가 없음 + 살아 있는 리드 존재 → `[dgate 자동 TODO 작성 요청]` 발송.
+//! 4. **미등록 신규 작업 (`untracked_work`)**: 기존 TODO는 전부 완료(미완료 0건)인데 리드 또는 하위 워커가 활성 작업 중 → `[dgate 자동 TODO 작성 요청]` 발송.
 //!
 //! 안전 원칙:
 //! - **기본 OFF**: `--auto-wake` 또는 웹 UI 저장소별 토글로 켠 저장소만 자동 발송.
@@ -108,11 +109,8 @@ impl RepoWakeObservation {
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
-    /// 현재 관측 상태가 자동 깨우기 대상이면 사유(`"lead_idle"`, `"lead_solo"`, `"missing_todo"`)를 반환한다.
+    /// 현재 관측 상태가 자동 깨우기 대상이면 사유(`"lead_idle"`, `"lead_solo"`, `"missing_todo"`, `"untracked_work"`)를 반환한다.
     pub fn auto_wake_reason(&self) -> Option<&'static str> {
-        if self.active_sub_agents > 0 {
-            return None;
-        }
         let lead = self.live_lead.as_ref()?;
         if !self.has_todo() {
             // 체크박스 TODO 파일 자체가 없고 살아 있는 리드가 존재 → TODO 작성 요청 자동 발송 대상
@@ -120,6 +118,14 @@ impl RepoWakeObservation {
         }
         let remaining = self.remaining();
         if remaining == 0 {
+            // 기존 TODO는 전부 완료됐는데 리드 또는 하위 워커가 새 작업을 진행 중 → TODO 작성 요청
+            return if lead.active || self.active_sub_agents > 0 {
+                Some("untracked_work")
+            } else {
+                None
+            };
+        }
+        if self.active_sub_agents > 0 {
             return None;
         }
         if !lead.active {
@@ -142,7 +148,7 @@ pub struct PendingWake {
     pub message: String,
     pub remaining: usize,
     pub mode: &'static str,
-    /// `"lead_idle"` | `"lead_solo"` | `"missing_todo"`
+    /// `"lead_idle"` | `"lead_solo"` | `"missing_todo"` | `"untracked_work"`
     pub reason: &'static str,
     pub attempt: u32,
     pub max_consecutive: u32,
@@ -307,8 +313,10 @@ impl WakeManager {
             let has_todo = obs.has_todo();
             let enabled = st.enabled.unwrap_or(self.config.default_enabled);
 
-            // TODO 미등록 → 등록 전환 시 연속 깨우기 상한·유예 타이머를 즉시 리셋한다.
-            if st.last_had_todo == Some(false) && has_todo {
+            // TODO 미등록 → 등록 전환 또는 미완료 0건(untracked_work) → 신규 미완료 TODO 추가 시 카운터·유예 리셋.
+            if (st.last_had_todo == Some(false) && has_todo)
+                || (st.last_remaining == Some(0) && remaining > 0)
+            {
                 st.consecutive_wakes = 0;
                 st.idle_since_ms = None;
             }
@@ -318,21 +326,24 @@ impl WakeManager {
             let mut cooldown_rem_secs = 0u64;
             let trigger_reason = obs.auto_wake_reason();
 
-            let state_label = if has_todo && remaining == 0 {
+            let state_label = if has_todo && remaining == 0 && trigger_reason.is_none() {
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
                 st.last_remaining = Some(0);
                 "complete"
-            } else if obs.active_sub_agents > 0 {
-                // 하위 에이전트가 병렬·실제 작업 중 → 타이머·상한 즉시 리셋.
+            } else if has_todo && remaining > 0 && obs.active_sub_agents > 0 {
+                // 미완료 TODO가 등록된 상태에서 하위 에이전트가 병렬·실제 작업 중 → 타이머·상한 즉시 리셋.
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
-                st.last_remaining = if has_todo { Some(remaining) } else { None };
+                st.last_remaining = Some(remaining);
                 "working"
             } else if let Some(ref lead) = obs.live_lead {
                 if let Some(reason) = trigger_reason {
                     // TODO 개수가 줄었으면 진전이 있었으므로 연속 깨움 카운터를 리셋한다.
-                    if has_todo && st.last_remaining.is_some_and(|prev| remaining < prev) {
+                    if has_todo
+                        && remaining > 0
+                        && st.last_remaining.is_some_and(|prev| prev > 0 && remaining < prev)
+                    {
                         st.consecutive_wakes = 0;
                     }
                     st.last_remaining = if has_todo { Some(remaining) } else { None };
@@ -517,10 +528,12 @@ impl WakeManager {
         };
         let has_todo = obs.has_todo();
         let remaining = obs.remaining();
-        if has_todo && remaining == 0 && !force {
+        let lead_working = obs.live_lead.as_ref().map(|l| l.active).unwrap_or(false);
+        let untracked_active = has_todo && remaining == 0 && (lead_working || obs.active_sub_agents > 0);
+        if has_todo && remaining == 0 && !untracked_active && !force {
             return Err(("no_todo", "미완료 TODO 항목이 없습니다.".to_string()));
         }
-        if has_todo && obs.active_sub_agents > 0 && !force {
+        if has_todo && remaining > 0 && obs.active_sub_agents > 0 && !force {
             return Err((
                 "busy",
                 format!(
@@ -530,10 +543,7 @@ impl WakeManager {
             ));
         }
         let (target_addr, lead_active) = match explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(addr) => (
-                addr.to_string(),
-                obs.live_lead.as_ref().map(|l| l.active).unwrap_or(false),
-            ),
+            Some(addr) => (addr.to_string(), lead_working),
             None => match obs.live_lead.as_ref() {
                 Some(lead) => (lead.address.clone(), lead.active),
                 None => {
@@ -547,6 +557,8 @@ impl WakeManager {
         };
         let reason = if !has_todo {
             "missing_todo"
+        } else if remaining == 0 {
+            "untracked_work"
         } else if lead_active {
             "lead_solo"
         } else {
@@ -604,7 +616,7 @@ impl WakeManager {
     }
 }
 
-/// 리드 터미널(`hc send`)로 전달할 상황별 깨우기 메시지(`lead_solo` | `lead_idle` | `missing_todo`).
+/// 리드 터미널(`hc send`)로 전달할 상황별 깨우기 메시지(`lead_solo` | `lead_idle` | `missing_todo` | `untracked_work`).
 pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -> String {
     if reason == "missing_todo" {
         let tag = if mode == "auto" {
@@ -620,6 +632,27 @@ pub fn build_wake_message(obs: &RepoWakeObservation, mode: &str, reason: &str) -
                 obs.repo_key
             ),
             "등록이 끝나면 TODO 항목에 따라 작업을 이어서 진행해 주세요.".to_string(),
+        ]
+        .join("\n");
+    }
+    if reason == "untracked_work" {
+        let tag = if mode == "auto" {
+            "[dgate 자동 TODO 작성 요청]"
+        } else {
+            "[dgate TODO 작성 요청]"
+        };
+        let src = obs
+            .source_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        return [
+            format!(
+                "{tag} {}의 기존 TODO{}({}/{})는 모두 완료 상태(미완료 0건)이나 현재 리드 또는 하위 워커가 미등록 작업을 진행 중입니다.",
+                obs.repo_name, src, obs.done, obs.total
+            ),
+            "현재 진행 중인 새 작업·후속 항목을 체크박스(`- [ ] ...`) 형식으로 TODO 파일에 먼저 등록한 뒤 작업을 이어서 진행해 주세요.".to_string(),
         ]
         .join("\n");
     }
@@ -1133,5 +1166,52 @@ mod tests {
         assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["has_todo"], true);
         assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["state"], "lead_working");
         assert_eq!(s2["repos"]["/tmp/no-todo-repo"]["consecutive_wakes"], 0);
+    }
+
+    #[test]
+    fn completed_todo_with_active_lead_or_subagent_triggers_untracked_work_request() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 60,
+            solo_grace_secs: 180,
+            cooldown_secs: 300,
+            max_consecutive: 2,
+        });
+        // 기존 150/150 전부 완료 + 리드 유휴 + 하위 0 → complete (깨우지 않음)
+        let idle_done = obs(0, 0, Some(("t66m", false)));
+        let (s_done, due_done) = mgr.evaluate(&[idle_done], 1_000_000);
+        assert!(due_done.is_empty());
+        assert_eq!(s_done["repos"]["/tmp/sample-repo"]["state"], "complete");
+
+        // 기존 150/150 전부 완료(remaining=0)인데 하위 워커 1개가 실행 중(미등록 작업!) → untracked_work 유예 → 자동 요청!
+        let active_untracked = obs(0, 1, Some(("t66m", false)));
+        let (s0, due0) = mgr.evaluate(&[active_untracked.clone()], 2_000_000);
+        assert!(due0.is_empty());
+        assert_eq!(s0["repos"]["/tmp/sample-repo"]["state"], "grace");
+        assert_eq!(s0["repos"]["/tmp/sample-repo"]["trigger_reason"], "untracked_work");
+
+        let (s1, due1) = mgr.evaluate(&[active_untracked.clone()], 2_060_000);
+        assert_eq!(due1.len(), 1);
+        assert_eq!(due1[0].lead_address, "t66m");
+        assert_eq!(due1[0].reason, "untracked_work");
+        assert!(due1[0].message.contains("[dgate 자동 TODO 작성 요청]"));
+        assert!(due1[0].message.contains("미등록 작업을 진행 중"));
+        assert_eq!(s1["repos"]["/tmp/sample-repo"]["state"], "waking");
+        mgr.finish_wake("/tmp/sample-repo", "t66m", "auto", "untracked_work", true, None, 2_061_000);
+
+        // 수동 TODO 작성 요청도 untracked_work로 허용된다.
+        let manual = mgr
+            .begin_manual_wake("/tmp/sample-repo", None, false)
+            .expect("manual wake should allow requesting TODO for untracked active work");
+        assert_eq!(manual.reason, "untracked_work");
+        assert!(manual.message.contains("[dgate TODO 작성 요청]"));
+        mgr.finish_wake("/tmp/sample-repo", "t66m", "manual", "untracked_work", true, None, 2_062_000);
+
+        // 새 미완료 TODO 2건이 추가되면 정상 working 상태로 복귀 + consecutive_wakes 리셋
+        let tracked = obs(2, 1, Some(("t66m", false)));
+        let (s2, due2) = mgr.evaluate(&[tracked], 2_070_000);
+        assert!(due2.is_empty());
+        assert_eq!(s2["repos"]["/tmp/sample-repo"]["state"], "working");
+        assert_eq!(s2["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
     }
 }

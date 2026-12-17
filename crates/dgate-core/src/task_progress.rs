@@ -10,7 +10,7 @@
 //! 예시가 진행률을 오염시키는 것을 막는다.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -81,8 +81,8 @@ impl TaskProgress {
     }
 }
 
-/// 읽기전용 파일 읽기 상한(바이트) — 대용량 마크다운의 전부를 읽지 않는다.
-const MAX_READ_BYTES: usize = 64 * 1024;
+/// 읽기전용 파일 읽기 상한(바이트) — 1MiB 초과 시 파일 뒤쪽 1MiB(최신 항목)를 읽는다.
+const MAX_READ_BYTES: usize = 1024 * 1024;
 /// 하위 디렉터리 1개당 스캔 최대 파일 수.
 const MAX_FILES_PER_DIR: usize = 32;
 /// 목록으로 보존할 최대 항목 수.
@@ -211,20 +211,38 @@ fn normalize_source_name(source_name: &str) -> String {
 
 fn progress_from_file(path: &Path, source_name: &str) -> Option<TaskProgress> {
     let mut file = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; MAX_READ_BYTES];
+    let file_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let truncated_head = file_len > MAX_READ_BYTES as u64;
+    if truncated_head {
+        let _ = file.seek(SeekFrom::Start(file_len - MAX_READ_BYTES as u64));
+    }
+    let cap = (file_len as usize).min(MAX_READ_BYTES);
+    let mut buf = vec![0u8; cap.max(1)];
     let mut n = 0usize;
     loop {
+        if n == buf.len() {
+            if buf.len() >= MAX_READ_BYTES {
+                break;
+            }
+            buf.resize((buf.len() * 2).min(MAX_READ_BYTES), 0);
+        }
         let read = file.read(&mut buf[n..]).ok()?;
         if read == 0 {
             break;
         }
         n += read;
-        if n == MAX_READ_BYTES {
-            break;
-        }
     }
     buf.truncate(n);
-    let content = String::from_utf8_lossy(&buf);
+    let slice = if truncated_head {
+        // 뒤쪽 1MiB를 읽었을 때 첫 불완전 줄을 건너뛰어 UTF-8·체크박스 오파싱 방지.
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let content = String::from_utf8_lossy(slice);
     let mut items = scan_checklist(&content);
     let total = items.len();
     if total == 0 {
@@ -1078,5 +1096,26 @@ mod tests {
             read_todo_location_file(&repo.0).as_deref(),
             Some("ops-notes/2026-12-17-todo.md")
         );
+    }
+
+    #[test]
+    fn reads_open_items_past_64kib_in_large_todo_files() {
+        let repo = TempRepo::new("large-todo");
+        let mut md = String::with_capacity(90_000);
+        for i in 0..200 {
+            md.push_str(&format!(
+                "- [x] OLD-{i:03} {}\n",
+                "완료된 기존 작업 상세 기록 ".repeat(12)
+            ));
+        }
+        md.push_str("- [ ] FOC-04 새 미완료 작업 1\n");
+        md.push_str("- [ ] FOC-05 새 미완료 작업 2\n");
+        assert!(md.len() > 64 * 1024, "test fixture must exceed 64KiB");
+        repo.write("TODO.md", &md);
+        let tp = read_repo_task_progress(&repo.0).expect("should parse large TODO.md");
+        assert_eq!(tp.done, 200);
+        assert_eq!(tp.total, 202);
+        assert_eq!(tp.total - tp.done, 2);
+        assert!(tp.items.iter().any(|it| !it.done && it.text.contains("FOC-04")));
     }
 }
