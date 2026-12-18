@@ -329,6 +329,7 @@ fn effort_to_gauge(effort: Option<&str>) -> Option<String> {
         "low" => "▮▯▯▯ low",
         "medium" => "▮▮▯▯ medium",
         "high" => "▮▮▮▯ high",
+        "xhigh" => "▮▮▮▮ xhigh",
         "max" => "▮▮▮▮ max+",
         _ => return None,
     };
@@ -2998,6 +2999,7 @@ mod tests {
     #[test]
     fn effort_gauge_maps_known_levels() {
         assert_eq!(effort_to_gauge(Some("high")).as_deref(), Some("▮▮▮▯ high"));
+        assert_eq!(effort_to_gauge(Some("xhigh")).as_deref(), Some("▮▮▮▮ xhigh"));
         assert_eq!(effort_to_gauge(Some("max")).as_deref(), Some("▮▮▮▮ max+"));
         assert_eq!(effort_to_gauge(None), None);
         assert_eq!(effort_to_gauge(Some("bogus")), None);

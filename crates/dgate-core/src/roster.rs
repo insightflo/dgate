@@ -333,7 +333,17 @@ fn builtin_agy_quad() -> RosterProfile {
     let mut roles = HashMap::new();
     roles.insert(
         RoleSlot::Lead,
-        RoleWorkerSpec::new(WorkerCliKind::Agy, None, Some("gemini-4-argon-high"), None, Some("auto"), false, false, None, 5.0),
+        RoleWorkerSpec::new(
+            WorkerCliKind::Agy,
+            None,
+            Some("gemini-pro-orchestrator-neon"),
+            None,
+            Some("auto"),
+            false,
+            false,
+            None,
+            5.0,
+        ),
     );
     roles.insert(
         RoleSlot::Explore,
@@ -352,7 +362,7 @@ fn builtin_agy_quad() -> RosterProfile {
         RoleWorkerSpec::new(WorkerCliKind::Agy, None, Some("gemini-4-carbon-high"), None, None, true, false, None, 8.0),
     );
     RosterProfile {
-        description: Some("선택 프로필 — Argon(lead)/Carbon(advisor)/Neon(verifier) agy 3세션 상시".into()),
+        description: Some("선택 프로필 — Orchestrator-Neon(lead)/Carbon(advisor)/Neon(verifier) agy 3세션 상시".into()),
         fallback_profile: Some("quota-saver".into()),
         daily_turn_budgets: Some(BTreeMap::from([("agy".to_string(), 20)])),
         roles,
@@ -770,6 +780,45 @@ fn effective_prompt(opts: &BuildWorkerCommandOptions) -> String {
     opts.prompt.to_string()
 }
 
+/// AGY Orchestrator 모델(`gemini-pro-orchestrator*`)은 단독 `--effort`를 받지 않는다.
+fn is_agy_orchestrator_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m == "gemini-pro-orchestrator" || m.starts_with("gemini-pro-orchestrator-")
+}
+
+/// AGY 모델 ID 끝에 이미 에포트 접미사(`-low`|`-medium`|`-high`|`-xhigh`|`-max`)가 붙어 있는지 판별.
+fn has_agy_effort_suffix(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    ["-low", "-medium", "-high", "-xhigh", "-max"]
+        .iter()
+        .any(|suf| m.ends_with(suf))
+}
+
+/// `extra_args`에서 `--effort <val>` / `--effort=<val>` 플래그를 안전하게 제거한다.
+fn strip_effort_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--effort" {
+            // 다음 인자가 값(플래그가 아님)이면 함께 건너뛴다.
+            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with("--effort=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// 역할 스펙 → 워커 CLI argv.
 /// - `pi`: `--no-extensions --no-mcp --no-approve` 항상 포함. `readonly`면
 ///   `--tools read,grep,find,ls` 자동 적용(§6.1 Layer 3). 사용자 roster가 `extraArgs`로
@@ -827,9 +876,10 @@ pub fn build_worker_command(spec: &RoleWorkerSpec, opts: &BuildWorkerCommandOpti
         }
         WorkerCliKind::Agy => {
             let mut argv = vec![resolve_worker_bin(WorkerCliKind::Agy, spec.bin.as_deref())];
-            if let Some(m) = &spec.model {
+            let model_str = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(m) = model_str {
                 argv.push("--model".into());
-                argv.push(m.clone());
+                argv.push(m.to_string());
             }
             let mode = if spec.readonly == Some(true) {
                 "plan"
@@ -841,7 +891,24 @@ pub fn build_worker_command(spec: &RoleWorkerSpec, opts: &BuildWorkerCommandOpti
             argv.push("--mode".into());
             argv.push(mode.into());
             argv.push("--dangerously-skip-permissions".into());
-            argv.extend(extras.iter().cloned());
+            let strip_effort = model_str
+                .map(|m| is_agy_orchestrator_model(m) || has_agy_effort_suffix(m))
+                .unwrap_or(false);
+            let sanitized_extras = if strip_effort {
+                strip_effort_flags(&extras)
+            } else {
+                extras.clone()
+            };
+            let has_effort_flag = sanitized_extras
+                .iter()
+                .any(|a| a == "--effort" || a.starts_with("--effort="));
+            if !strip_effort && !has_effort_flag {
+                if let Some(th) = spec.thinking.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    argv.push("--effort".into());
+                    argv.push(th.to_string());
+                }
+            }
+            argv.extend(sanitized_extras);
             argv.push("-i".into());
             if !prompt.is_empty() {
                 argv.push(prompt);
@@ -998,7 +1065,10 @@ mod tests {
         assert_eq!(aq.fallback_profile.as_deref(), Some("quota-saver"));
         assert_eq!(aq.daily_turn_budgets.as_ref().unwrap()["agy"], 20);
         assert_eq!(aq.roles[&RoleSlot::Lead].cli, WorkerCliKind::Agy);
-        assert_eq!(aq.roles[&RoleSlot::Lead].model.as_deref(), Some("gemini-4-argon-high"));
+        assert_eq!(
+            aq.roles[&RoleSlot::Lead].model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
         assert_eq!(aq.roles[&RoleSlot::Verifier].model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(aq.roles[&RoleSlot::Advisor].model.as_deref(), Some("gemini-4-carbon-high"));
         assert_eq!(aq.roles[&RoleSlot::Coder].cli, WorkerCliKind::Devin);
@@ -1094,7 +1164,7 @@ mod tests {
             &file,
             serde_json::json!({
                 "profiles": {
-                    "quota-saver": { "roles": { "coder": { "cli": "agy", "model": "gemini-4-argon-high" } } },
+                    "quota-saver": { "roles": { "coder": { "cli": "agy", "model": "gemini-4-neon-high" } } },
                     "my-profile": { "roles": { "lead": { "cli": "claude", "model": "c-1" } } },
                     "invalid-slots": { "description": "no roles" },
                     "not-object": "x"
@@ -1107,7 +1177,7 @@ mod tests {
         assert_eq!(loaded.source, RosterSourceKind::Flag);
         let qs = &loaded.config.profiles["quota-saver"];
         assert_eq!(qs.roles[&RoleSlot::Coder].cli, WorkerCliKind::Agy);
-        assert_eq!(qs.roles[&RoleSlot::Coder].model.as_deref(), Some("gemini-4-argon-high"));
+        assert_eq!(qs.roles[&RoleSlot::Coder].model.as_deref(), Some("gemini-4-neon-high"));
         // 미지정 슬롯은 내장 상속
         assert_eq!(qs.roles[&RoleSlot::Lead].cli, WorkerCliKind::Pi);
         assert_eq!(qs.roles[&RoleSlot::Lead].thinking.as_deref(), Some("max"));
@@ -1386,5 +1456,45 @@ mod tests {
         let p = global_roster_path();
         assert!(p.ends_with("herdr-quad/roster.json"));
         assert!(p.is_absolute());
+    }
+
+    #[test]
+    fn agy_command_strips_effort_for_orchestrator_and_suffixed_models() {
+        // Orchestrator 모델: extra_args의 --effort 와 spec.thinking 모두 제거
+        let orch_spec = RoleWorkerSpec {
+            cli: WorkerCliKind::Agy,
+            bin: Some("/opt/agy".into()),
+            model: Some("gemini-pro-orchestrator-neon".into()),
+            thinking: Some("high".into()),
+            extra_args: Some(vec!["--effort".into(), "high".into(), "--sandbox".into()]),
+            ..Default::default()
+        };
+        let argv = build_worker_command(&orch_spec, &BuildWorkerCommandOptions { prompt: "go", ..Default::default() });
+        assert!(!argv.iter().any(|a| a == "--effort" || a.starts_with("--effort=")));
+        assert!(argv.iter().any(|a| a == "--sandbox"));
+
+        // 접미사 포함 모델: 충돌/중복 --effort 제거
+        let suffixed_spec = RoleWorkerSpec {
+            cli: WorkerCliKind::Agy,
+            bin: Some("/opt/agy".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            thinking: Some("medium".into()),
+            extra_args: Some(vec!["--effort=low".into()]),
+            ..Default::default()
+        };
+        let argv2 = build_worker_command(&suffixed_spec, &BuildWorkerCommandOptions { prompt: "go", ..Default::default() });
+        assert!(!argv2.iter().any(|a| a == "--effort" || a.starts_with("--effort=")));
+
+        // 베이스 모델(접미사 없음): spec.thinking → --effort 전달
+        let base_spec = RoleWorkerSpec {
+            cli: WorkerCliKind::Agy,
+            bin: Some("/opt/agy".into()),
+            model: Some("gemini-4-neon".into()),
+            thinking: Some("xhigh".into()),
+            ..Default::default()
+        };
+        let argv3 = build_worker_command(&base_spec, &BuildWorkerCommandOptions { prompt: "go", ..Default::default() });
+        let idx = argv3.iter().position(|a| a == "--effort").expect("--effort present");
+        assert_eq!(argv3[idx + 1], "xhigh");
     }
 }

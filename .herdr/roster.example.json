@@ -14,11 +14,11 @@
       }
     },
     "custom-agy-devin": {
-      "description": "선택 프로필 — agy의 Argon/Neon/Carbon 계열을 쓰되 코딩은 devin에 맡기는 하이브리드. 일일 agy 예산 초과 시 quota-saver로 자동 강등",
+      "description": "선택 프로필 — agy의 Orchestrator-Neon/Neon/Carbon 계열을 쓰되 코딩은 devin에 맡기는 하이브리드. 일일 agy 예산 초과 시 quota-saver로 자동 강등",
       "fallbackProfile": "quota-saver",
       "dailyTurnBudgets": { "agy": 20, "pi": 120, "devin": 80 },
       "roles": {
-        "lead":     { "cli": "agy", "model": "gemini-4-argon-high", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
+        "lead":     { "cli": "agy", "model": "gemini-pro-orchestrator-neon", "permissionMode": "auto", "pricing": { "relativeCost": 5.0 } },
         "coder":    { "cli": "devin", "permissionMode": "auto", "pricing": { "relativeCost": 3.0 } },
         "explore":  { "cli": "pi", "model": "deepseek-v4.1-flash", "thinking": "medium", "readonly": true, "pricing": { "relativeCost": 1.0 } },
         "verifier": { "cli": "agy", "model": "gemini-4-neon-high", "readonly": true, "pricing": { "relativeCost": 1.5 } },
