@@ -447,6 +447,9 @@ fn tasks_json_of(tp: Option<&dgate_core::task_progress::TaskProgress>) -> Value 
                 "total": tp.total,
                 "pct": tp.pct,
                 "items": items,
+                // 개수는 전체를 세지만 목록은 `MAX_ITEMS`에서 잘린다 — 빠진 개수를 알려
+                // 대시보드가 미완료 항목 없음으로 오판하지 않게 한다.
+                "omitted": tp.total.saturating_sub(tp.items.len()),
             })
         }
         None => Value::Null,
@@ -3207,6 +3210,36 @@ mod tests {
     }
 
     #[test]
+    fn tasks_json_reports_omitted_items_when_list_is_capped() {
+        use dgate_core::task_progress::{TaskItem, TaskProgress};
+        // 개수(done/total)는 전체를 세지만 목록은 상한(MAX_ITEMS)에서 잘린다 — 빠진 개수를 노출해
+        // 대시보드가 미완료 항목이 목록에 없다고 오판하지 않게 한다.
+        let capped = TaskProgress {
+            source_name: "TODO.md".to_string(),
+            done: 5,
+            total: 8,
+            pct: 62,
+            items: vec![TaskItem { text: "a".to_string(), done: true }; 4],
+        };
+        let v = tasks_json_of(Some(&capped));
+        assert_eq!(v["total"], 8);
+        assert_eq!(v["items"].as_array().unwrap().len(), 4);
+        assert_eq!(v["omitted"], 4);
+
+        let full = TaskProgress {
+            source_name: "TODO.md".to_string(),
+            done: 1,
+            total: 2,
+            pct: 50,
+            items: vec![
+                TaskItem { text: "a".to_string(), done: true },
+                TaskItem { text: "b".to_string(), done: false },
+            ],
+        };
+        assert_eq!(tasks_json_of(Some(&full))["omitted"], 0);
+    }
+
+    #[test]
     fn embedded_web_html_contains_mobile_compact_chat_contract() {
         for needle in [
             "body.mtab-chat .topchrome",
@@ -3219,6 +3252,7 @@ mod tests {
             "dgate.lead.mobQuick",
             "dgate.lead.mobMeta",
             "--mob-vvh",
+            "data-task-omitted",
         ] {
             assert!(
                 WEB_HTML.contains(needle),

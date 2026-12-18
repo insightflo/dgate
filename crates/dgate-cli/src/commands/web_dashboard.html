@@ -4640,7 +4640,11 @@
         : filter === 'done'
           ? '<div class="task-more">완료된 항목이 없습니다<button class="task-btn task-empty-action" type="button" data-task-act="filter" data-filter="all">전체 보기</button></div>'
           : '<div class="task-more">표시할 항목이 없습니다</div>';
-      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${filterMeta}</div>
+      const omitted = num(t.omitted);
+      const omittedNote = omitted > 0
+        ? `<span class="task-filter-meta" data-task-omitted="${omitted}" title="할 일 파일이 목록 상한을 네어 이 수만큼 목록에서 빠졌습니다. 개수(완료/전체)는 빠진 항목까지 포함한 값입니다.">목록 상한으로 ${omitted}개 빠짐</span>`
+        : '';
+      body = `<div class="task-head"><span><span class="task-ratio">${done} / ${total}</span> 완료 · ${pct}%</span>${filterMeta}${omittedNote}</div>
       <div class="bar-track task-track"><div class="bar-fill" style="width:${pct}%;background:${color};color:${color};"></div></div>
       <div class="task-source" title="${esc(t.source_name || '')}">${esc(t.source_name || '')}</div>
       <div class="task-list">${rows}</div>

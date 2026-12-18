@@ -85,8 +85,15 @@ impl TaskProgress {
 const MAX_READ_BYTES: usize = 1024 * 1024;
 /// 하위 디렉터리 1개당 스캔 최대 파일 수.
 const MAX_FILES_PER_DIR: usize = 32;
-/// 목록으로 보존할 최대 항목 수.
-const MAX_ITEMS: usize = 500;
+/// 목록으로 보관할 최대 항목 수.
+///
+/// 개수(done/total)는 상관없이 전체를 세고, 이 상한을 넘는 항목은 파일 뒤쪽부터 목록에서 빠진다.
+/// 할 일 파일은 보통 끝쪽에 미완료 항목이 쌓이므로 상한이 낮으면 미완료가 목록에서 사라진다
+/// (500일 때 561건 파일에서 미완료 7건이 전부 빠졌던 사례).
+/// 항목 1건은 제목을 [`MAX_ITEM_TEXT_CHARS`]로 잘라 보내므로 크기가 묶여 있고, 읽기 상한
+/// ([`MAX_READ_BYTES`]) 1MiB 안에서는 약 2,700건을 넘지 못한다 — 5,000은 사실상 읽은 전부를 보낸다는 뜻이다.
+/// 빠지는 경우에도 조용히 사라지지 않도록 웹 JSON에 빠진 개수(`omitted`)를 함께 싣는다.
+const MAX_ITEMS: usize = 5000;
 /// 항목 본문 최대 글자 수.
 const MAX_ITEM_TEXT_CHARS: usize = 160;
 
