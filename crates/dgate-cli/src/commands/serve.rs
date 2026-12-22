@@ -3471,6 +3471,17 @@ mod tests {
     }
 
     #[test]
+    fn repo_scope_tab_opens_stage_instead_of_chat() {
+        // 상단 프로젝트(범위) 탭 클릭 처리기: 모바일 레이아웃에서 기본 열림은 채팅이 아니라 흐름이어야 한다.
+        let at = WEB_HTML
+            .find("repoFilter = el.getAttribute('data-repo');")
+            .expect("repo tab click handler");
+        let handler = &WEB_HTML[at..at + 900];
+        assert!(handler.contains("setMobileTab('stage')"), "프로젝트 탭 클릭 시 흐름 탭으로 열어야 한다");
+        assert!(!handler.contains("setMobileTab('chat')"), "프로젝트 탭 클릭이 채팅 탭을 강제하면 안 된다");
+    }
+
+    #[test]
     fn embedded_web_html_contains_mobile_compact_chat_contract() {
         for needle in [
             "body.mtab-chat .topchrome",
