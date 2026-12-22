@@ -2165,26 +2165,182 @@ impl HttpRequest {
 }
 
 /// 요청줄 + 헤더까지만 읽는다(본문은 `read_body`로). GET/POST 외에는 None.
-fn read_request_target(stream: &mut TcpStream) -> Option<(HttpRequest, BufReader<TcpStream>)> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next()?.to_string();
-    if method != "GET" && method != "POST" {
-        return None;
+/// 요청 첫 줄·헤더를 읽지 못한 사유. 405 응답과 함께 한 줄 로그로 남긴다.
+/// 헤더는 **이름까지만** 담는다 — 값(JWT·쿠키)은 로그에 절대 쓰지 않는다.
+#[derive(Debug)]
+struct RequestReadFail {
+    reason: String,
+    /// 받은 요청 첫 줄(120자로 제한). 첫 줄을 못 읽으면 None.
+    first_line: Option<String>,
+    header_names: Vec<String>,
+    read_bytes: usize,
+}
+
+impl RequestReadFail {
+    fn new() -> Self {
+        Self { reason: String::new(), first_line: None, header_names: Vec::new(), read_bytes: 0 }
     }
-    let target = parts.next()?;
+
+    fn set_reason(&mut self, reason: impl Into<String>) {
+        self.reason = reason.into();
+    }
+
+    /// 405가 나온 이유를 한 줄로 — 실제로 서버에 무엇이 도착했는지 추적하는 유일한 단서다.
+    fn log_line(&self, peer: Option<String>, elapsed_ms: u128) -> String {
+        format!(
+            "[dg serve] 405 request-read failed: reason=\"{}\" first_line={:?} headers_read=[{}] bytes_read={} peer={} elapsed_ms={}",
+            self.reason,
+            self.first_line,
+            self.header_names.join(","),
+            self.read_bytes,
+            peer.unwrap_or_else(|| "?".to_string()),
+            elapsed_ms
+        )
+    }
+}
+
+/// 읽기 오류의 종류를 사람이 읽을 수 있게 — UTF-8 불가·시간 초과는 흔한 원인이라 따로 표시한다.
+fn io_read_reason(e: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::InvalidData => "io InvalidData (non-UTF-8 bytes in request head)".to_string(),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => "io timeout waiting for request bytes".to_string(),
+        ErrorKind::ConnectionReset => "io ConnectionReset".to_string(),
+        other => format!("io {other:?}"),
+    }
+}
+
+/// 서버가 목표로 하는 열린 파일(소켓 포함) 한도. 연결마다 소켓 본체 + 읽기용 복제 2개를 쓰고
+/// SSE 스트림은 연결이 오래 살므로 launchd 기본 상한(256)으로는 오래 떠 있으면 바닥난다 —
+/// 한도에 닿으면 새 연결의 소켓 복제가 즉시 실패해 외부 요청이 전부 405가 된다.
+const NOFILE_TARGET: u64 = 65536;
+
+/// 올릴 소프트 한도. 경계(hard) 한도가 유한하면 그와 목표 중 작은 값, 이미 충분하면 None(유지).
+fn desired_nofile_soft(cur: u64, hard: Option<u64>) -> Option<u64> {
+    let cap = hard.map_or(NOFILE_TARGET, |h| h.min(NOFILE_TARGET));
+    (cur < cap).then_some(cap)
+}
+
+/// 열린 파일 수가 한도의 70% 이상인가 — 이 구간부터 새 연결이 무작위로 405가 되기 시작한다.
+fn fd_pressure(open: u64, soft: u64) -> bool {
+    soft > 0 && open * 10 >= soft * 7
+}
+
+/// 이 프로세스가 현재 열고 있는 파일(소켓·파이프 포함) 수. `/dev/fd`가 없으면 None.
+fn open_fd_count() -> Option<u64> {
+    let entries = std::fs::read_dir("/dev/fd").ok()?;
+    Some(entries.filter_map(Result::ok).count() as u64)
+}
+
+#[cfg(unix)]
+fn current_nofile_soft() -> Option<u64> {
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return None;
+        }
+        Some(rl.rlim_cur as u64)
+    }
+}
+
+#[cfg(not(unix))]
+fn current_nofile_soft() -> Option<u64> {
+    None
+}
+
+/// 소프트 한도를 [`desired_nofile_soft`]만큼 올린다. (변경 전, 변경 후) — 실패해도 서버는 계속 뜬다.
+#[cfg(unix)]
+fn raise_nofile_limit() -> (u64, u64) {
+    let before = current_nofile_soft().unwrap_or(0);
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            let hard = if rl.rlim_max as u64 == libc::RLIM_INFINITY as u64 {
+                None
+            } else {
+                Some(rl.rlim_max as u64)
+            };
+            if let Some(target) = desired_nofile_soft(rl.rlim_cur as u64, hard) {
+                rl.rlim_cur = target as libc::rlim_t;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
+    (before, current_nofile_soft().unwrap_or(before))
+}
+
+#[cfg(not(unix))]
+fn raise_nofile_limit() -> (u64, u64) {
+    (0, 0)
+}
+
+/// 첫 줄·헤더를 읽고, 실패 시 사유를 돌려준다.
+fn read_request_target_diag(
+    stream: &mut TcpStream,
+) -> Result<(HttpRequest, BufReader<TcpStream>), RequestReadFail> {
+    let mut fail = RequestReadFail::new();
+    // 소켓 복제는 파일 디스크립터를 하나 더 쓴다 — 프로세스 FD 한도(launchd 기본 256)에 걸리면 여기서 즉시 실패한다.
+    let cloned = stream.try_clone().map_err(|e| {
+        let mut f = RequestReadFail::new();
+        f.set_reason(format!("socket clone failed: {e} (open FD limit?)"));
+        f
+    })?;
+    let mut reader = BufReader::new(cloned);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => {
+            fail.set_reason("eof before request line");
+            return Err(fail);
+        }
+        Ok(n) => fail.read_bytes = n,
+        Err(e) => {
+            fail.set_reason(format!("{} (request line)", io_read_reason(&e)));
+            return Err(fail);
+        }
+    }
+    let shown: String = line.trim_end().chars().take(120).collect();
+    fail.first_line = Some(shown);
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        fail.set_reason("empty request line");
+        return Err(fail);
+    };
+    if method != "GET" && method != "POST" {
+        fail.set_reason(format!("unsupported method {method}"));
+        return Err(fail);
+    }
+    let method = method.to_string();
+    let Some(target) = parts.next() else {
+        fail.set_reason("missing request target");
+        return Err(fail);
+    };
     let mut split = target.splitn(2, '?');
-    let path = split.next()?.to_string();
+    let path = match split.next() {
+        Some(p) => p.to_string(),
+        None => {
+            fail.set_reason("empty request target");
+            return Err(fail);
+        }
+    };
     let query = split.next().map(str::to_string);
     let mut headers = Vec::new();
     let mut saw_end = false;
     for _ in 0..128 {
         let mut h = String::new();
-        if reader.read_line(&mut h).ok()? == 0 {
-            saw_end = true;
-            break;
+        match reader.read_line(&mut h) {
+            Ok(0) => {
+                saw_end = true;
+                break;
+            }
+            Ok(n) => fail.read_bytes += n,
+            Err(e) => {
+                fail.set_reason(format!(
+                    "{} (after {} header lines)",
+                    io_read_reason(&e),
+                    headers.len()
+                ));
+                return Err(fail);
+            }
         }
         let h = h.trim_end().to_string();
         if h.is_empty() {
@@ -2192,13 +2348,19 @@ fn read_request_target(stream: &mut TcpStream) -> Option<(HttpRequest, BufReader
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+            let name = k.trim().to_string();
+            // 이름은 진단용으로 상한까지만, 값은 저장조차 하지 않는다.
+            if fail.header_names.len() < 48 {
+                fail.header_names.push(name.clone());
+            }
+            headers.push((name, v.trim().to_string()));
         }
     }
     if !saw_end {
-        return None;
+        fail.set_reason("header lines exceed 128");
+        return Err(fail);
     }
-    Some((HttpRequest { method, path, query, headers }, reader))
+    Ok((HttpRequest { method, path, query, headers }, reader))
 }
 
 /// Content-Length 본문(상한 초과 시 None). 짧은 JSON 하나만 받는다.
@@ -2548,12 +2710,19 @@ fn handle_client(
     port: u16,
 ) {
     activity.touch_http();
+    let started = std::time::Instant::now();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let Some((req, mut reader)) = read_request_target(&mut stream) else {
-        let _ = stream.write_all(
-            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
+    // 첫 줄·헤더를 읽지 못하면 405 — 원인을 한 줄 남긴다(어떤 요청이 와도 405가 반복되면 이 로그가 유일한 단서).
+    let (req, mut reader) = match read_request_target_diag(&mut stream) {
+        Ok(parsed) => parsed,
+        Err(fail) => {
+            let peer = stream.peer_addr().map(|a| a.to_string()).ok();
+            eprintln!("{}", fail.log_line(peer, started.elapsed().as_millis()));
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
     };
     // Cloudflare Access 이중 검증 — 활성화 시 프록시·외부 Host의 모든 GET/SSE/POST에 RS256 JWT 강제.
     if let Some(ref verifier) = cf_access {
@@ -2837,6 +3006,12 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let db_path = db_flag(args);
 
     let addr = format!("127.0.0.1:{port}");
+    // 리스너를 열기 전에 먼저 — 한도가 낮으면 수락한 연결조차 복제하지 못해 405가 된다.
+    let (fd_before, fd_after) = raise_nofile_limit();
+    let fd_soft_limit = current_nofile_soft();
+    if fd_after > fd_before {
+        println!("[dg serve] open-file limit raised: soft {fd_before} → {fd_after} (SSE·요청 연결이 오래 살아도 405로 끊기지 않도록)");
+    }
     let listener = TcpListener::bind(&addr)
         .map_err(|e| DgError::Fatal(format!("localhost {addr} 바인드 실패: {e}")))?;
 
@@ -2956,6 +3131,7 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
     let bg_repo_dir = repo_dir.clone();
     let bg_activity = Arc::clone(&activity);
     let bg_wake = Arc::clone(&wake_mgr);
+    let mut fd_warned = false;
     std::thread::spawn(move || loop {
         bg_activity.wait_next(poll_ms);
         let (snap, due_wakes) = build_web_snapshot(
@@ -2978,6 +3154,17 @@ pub fn cmd_serve(args: &ParsedArgs, _json: bool) -> CmdResult {
         }
         for pending in due_wakes {
             dispatch_wake_async(Arc::clone(&bg_wake), pending, Arc::clone(&bg_activity));
+        }
+        // 열린 파일이 한도에 근접하면 경고 한 번 — 한도에 닿으면 새 연결이 전부 405(소켓 복제 실패)다.
+        if let (Some(open), Some(soft)) = (open_fd_count(), fd_soft_limit) {
+            if fd_pressure(open, soft) {
+                if !fd_warned {
+                    fd_warned = true;
+                    eprintln!("[dg serve] warning: open files {open}/{soft} (≥70%) — at the limit every new connection fails with 405; look for leaked sockets/pipes");
+                }
+            } else {
+                fd_warned = false;
+            }
         }
     });
 
@@ -3237,6 +3424,50 @@ mod tests {
             ],
         };
         assert_eq!(tasks_json_of(Some(&full))["omitted"], 0);
+    }
+
+    #[test]
+    fn nofile_soft_target_respects_hard_cap_and_current() {
+        // launchd 기본 256 → 목표 65,536, 경계 한도가 더 낮으면 그 값, 이미 충분하면 유지(None).
+        assert_eq!(desired_nofile_soft(256, None), Some(NOFILE_TARGET));
+        assert_eq!(desired_nofile_soft(256, Some(10_240)), Some(10_240));
+        assert_eq!(desired_nofile_soft(256, Some(256)), None);
+        assert_eq!(desired_nofile_soft(NOFILE_TARGET + 1, None), None);
+    }
+
+    #[test]
+    fn fd_pressure_triggers_at_70_percent() {
+        assert!(!fd_pressure(179, 256));
+        assert!(fd_pressure(180, 256));
+        assert!(fd_pressure(256, 256));
+        assert!(!fd_pressure(14, 65_536));
+    }
+
+    #[test]
+    fn request_read_failure_names_reason_without_header_values() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (mut server_stream, _) = listener.accept().expect("accept");
+        client
+            .write_all(b"OPTIONS /api/x HTTP/1.1\r\nHost: a\r\nCookie: SECRET=1\r\nX-Ok: v\r\n\r\n")
+            .expect("write req");
+        let fail = read_request_target_diag(&mut server_stream).err().expect("unsupported method must fail");
+        assert!(fail.reason.contains("unsupported method OPTIONS"), "{}", fail.reason);
+        let line = fail.log_line(Some("127.0.0.1:5555".to_string()), 12);
+        assert!(line.starts_with("[dg serve] 405 request-read failed:"), "{line}");
+        assert!(line.contains("peer=127.0.0.1:5555") && line.contains("elapsed_ms=12"), "{line}");
+        // 진단 로그는 헤더 이름까지만 남기고 값(JWT·쿠키)은 절대 쓰지 않는다.
+        assert!(!line.contains("SECRET=1"), "{line}");
+    }
+
+    #[test]
+    fn request_read_failure_reports_eof_before_request_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (mut server_stream, _) = listener.accept().expect("accept");
+        client.shutdown(std::net::Shutdown::Write).expect("half-close");
+        let fail = read_request_target_diag(&mut server_stream).err().expect("eof must fail");
+        assert!(fail.reason.contains("eof before request line"), "{}", fail.reason);
     }
 
     #[test]
@@ -3506,7 +3737,7 @@ mod tests {
                 body.len()
             );
             client.write_all(raw.as_bytes()).expect("write req");
-            let (req, mut reader) = read_request_target(&mut server_stream).expect("parse req");
+            let (req, mut reader) = read_request_target_diag(&mut server_stream).expect("parse req");
             handle_decision_api_config_post(
                 &mut server_stream,
                 &mut reader,
