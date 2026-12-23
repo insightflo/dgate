@@ -341,8 +341,9 @@ const SHELL_AGENTS: [&str; 9] = [
 ];
 
 /// parent 매칭 판정에 쓰는 워커 CLI 에이전트 목록.
-const PARENT_MATCH_AGENTS: [&str; 7] = [
-    "pi", "devin", "claude", "codex", "gemini", "opencode", "hermes",
+/// `claude-code` — herdr가 claude 세션 터미널에 붙이는 에이전트 라벨(바이너리명 `claude`와 다름).
+const PARENT_MATCH_AGENTS: [&str; 8] = [
+    "pi", "devin", "claude", "claude-code", "codex", "gemini", "opencode", "hermes",
 ];
 
 /// 워커 세션명 접두 — herdr-quad-launch/dispatch가 만드는 이름 규약.
@@ -395,10 +396,11 @@ pub fn is_worker_terminal(t: &HcTerminalSummary) -> bool {
 
 /// 최상위 활성 AI 에이전트 세션으로 인정하는 에이전트 집합 — 관측 대상 확장용.
 /// 셸(zsh/bash/…)·python3·dgate-gui는 절대 포함하지 않는다.
-const TOP_LEVEL_AI_AGENTS: [&str; 9] = [
+const TOP_LEVEL_AI_AGENTS: [&str; 10] = [
     "antigravity",
     "pi",
     "claude",
+    "claude-code",
     "codex",
     "devin",
     "gemini",
@@ -1401,8 +1403,9 @@ fn re_env_assign_arg() -> &'static regex::Regex {
 }
 
 /// 파서가 인정하는 워커 CLI 집합 — parent 매칭 7종에 agy를 더한다.
-const WORKER_CLI_SET: [&str; 8] = [
-    "pi", "devin", "claude", "codex", "gemini", "agy", "opencode", "hermes",
+/// `claude-code`는 herdr 에이전트 라벨 폴백용(argv 바이너리명은 여전히 `claude`).
+const WORKER_CLI_SET: [&str; 9] = [
+    "pi", "devin", "claude", "claude-code", "codex", "gemini", "agy", "opencode", "hermes",
 ];
 
 /// 토큰(절대경로 포함)의 basename — CLI 이름 추출용.
@@ -3402,6 +3405,7 @@ mod tests {
             "antigravity",
             "pi",
             "claude",
+            "claude-code",
             "codex",
             "devin",
             "gemini",
@@ -3424,6 +3428,20 @@ mod tests {
         // is_worker_terminal 동작 불변 — 관측 확장이 워커 판정을 바꾸지 않는다
         let w = summary("w-1", "pi", "live", None);
         assert!(is_observable_terminal(&w) && is_worker_terminal(&w));
+    }
+
+    #[test]
+    fn herdr_claude_code_agent_is_observable_as_lead() {
+        // 회귀(2026-12-23): herdr가 claude 세션의 agent 라벨을 "claude-code"로 보고한다.
+        // TOP_LEVEL_AI_AGENTS에 없으면 이름 없· parent 없· working인 실제 리드 터미널(예: t155)이
+        // is_observable_terminal조차 통과 못 해 대시보드에서 완전히 사라진다.
+        let t = top_summary("t155", "claude-code", Some("working"));
+        assert!(is_active_top_level_session(&t), "claude-code는 최상위 리드 후보여야 한다");
+        assert!(is_observable_terminal(&t), "claude-code 터미널은 관측되어야 한다");
+        // PARENT_MATCH_AGENTS 폴백 — parent 있는 claude-code 자식 터미널도 워커로 관측된다.
+        let mut child = top_summary("coder-x", "claude-code", Some("working"));
+        child.parent = Some("lead-addr".into());
+        assert!(is_worker_terminal(&child), "parent 있는 claude-code는 워커로 관측되어야 한다");
     }
 
     #[test]
