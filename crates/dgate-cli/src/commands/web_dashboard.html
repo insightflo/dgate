@@ -2129,7 +2129,13 @@
     const leadSet = candidates.filter(l => inScope(l) || owners.has(l.address) || clusterOwners.has(l.address));
     const lead = leadSet[0] || null;
     const leadAddrs = new Set(leadSet.map(l => l.address));
-    const workers = (latestRaw.workers || []).filter(w => leadAddrs.has(w.cluster_lead));
+    // 스코프 워커는 두 갈래를 다 본다: (1) 그 저장소 안의 워커 자체(repo_tag 일치 — scopedWorkers와 동일 기준),
+    // (2) 스코프 리드가 띄운 워커(cluster_lead·owner_address 소속).
+    // 종전엔 (2)의 cluster_lead만 봐서 dg wrap 워커처럼 cluster_lead=null·owner_address 소속인 경우
+    // 그 저장소에서 열심히 일해도 목록에서 전부 사라졌다("0 active").
+    const workers = (latestRaw.workers || []).filter(
+      (w) => inScope(w) || leadAddrs.has(w.cluster_lead) || leadAddrs.has(w.owner_address),
+    );
     latest = {
       ...latestRaw,
       lead,
