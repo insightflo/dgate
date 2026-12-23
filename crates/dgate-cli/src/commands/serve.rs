@@ -2202,11 +2202,14 @@ impl RequestReadFail {
 /// 읽기 오류의 종류를 사람이 읽을 수 있게 — UTF-8 불가·시간 초과는 흔한 원인이라 따로 표시한다.
 fn io_read_reason(e: &std::io::Error) -> String {
     use std::io::ErrorKind;
+    // raw_os_error를 함께 남긴다 — macOS는 read 경합에서 ECONNRESET 대신 EPROTOTYPE(41)·EBADF(9)
+    // 같은 매핑 안 된 errno를 돌려주는 경우가 있어 kind만으론 원인이 “Uncategorized”로 뭉개진다.
+    let errno = e.raw_os_error().map(|n| format!(" (errno {n})")).unwrap_or_default();
     match e.kind() {
-        ErrorKind::InvalidData => "io InvalidData (non-UTF-8 bytes in request head)".to_string(),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => "io timeout waiting for request bytes".to_string(),
-        ErrorKind::ConnectionReset => "io ConnectionReset".to_string(),
-        other => format!("io {other:?}"),
+        ErrorKind::InvalidData => format!("io InvalidData (non-UTF-8 bytes in request head){errno}"),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => format!("io timeout waiting for request bytes{errno}"),
+        ErrorKind::ConnectionReset => format!("io ConnectionReset{errno}"),
+        other => format!("io {other:?}{errno}"),
     }
 }
 
