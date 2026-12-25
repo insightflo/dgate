@@ -1670,15 +1670,8 @@ fn hc_send_wake_guarded(addr: &str, message: &str) -> HcWakeSendResult {
             }
         }
         Err(e) if e.starts_with("timeout") => HcWakeSendResult::TimedOut,
-        Err(e) => {
-            if is_hc_send_blocked_refusal(&e) {
-                HcWakeSendResult::SkippedBlocked(format!(
-                    "리드 터미널이 대화형 대기 상태라 전송이 거절되었습니다: {e}"
-                ))
-            } else {
-                HcWakeSendResult::ExecError(e)
-            }
-        }
+        // OS/spawn 오류(Permission denied (os error 13), EACCES 등)는 블록 스킵이 아닌 Failed로 처리해 쿨다운·상한을 적용한다.
+        Err(e) => HcWakeSendResult::ExecError(e),
     }
 }
 
@@ -4163,6 +4156,44 @@ mod tests {
             assert!(!cand.active, "status {status} should set active=false");
             assert_eq!(obs[0].auto_wake_reason(), None, "status {status} must skip auto_wake");
         }
+
+        // 동일 repo root에 blocked 리드와 unblocked 리드가 함께 있으면 unblocked 리드를 우선 선택한다.
+        let make_lead = |addr: &str, status: &str| LiveWorkerInfo {
+            slot: LiveWorkerSlot::Lead,
+            badge: "lead".to_string(),
+            short_model: "agy".to_string(),
+            model_name: "agy".to_string(),
+            address: addr.to_string(),
+            owner_address: None,
+            terminal_address: None,
+            name: addr.to_string(),
+            cwd: Some(canon_str.clone()),
+            repo_tag: "wake-blocked-lead".to_string(),
+            activity: String::new(),
+            status: Some(status.to_string()),
+            turn: None,
+            cli: "agy".to_string(),
+            model: None,
+            effort: None,
+            subagent_warning: None,
+            recent_io: Vec::new(),
+            recent_output: Vec::new(),
+        };
+        let multi_workers = vec![make_lead("t_blocked", "blocked"), make_lead("t_idle", "idle")];
+        let multi_leads = vec![&multi_workers[0], &multi_workers[1]];
+        let multi_obs = collect_wake_observations(
+            &canon,
+            &local_repo,
+            &[],
+            &multi_workers,
+            &multi_leads,
+            &snapshotter,
+            &mut cache,
+        );
+        let chosen = multi_obs[0].live_lead.as_ref().expect("lead present");
+        assert_eq!(chosen.address, "t_idle");
+        assert!(!chosen.blocked);
+        assert!(!chosen.active);
     }
 
     #[test]

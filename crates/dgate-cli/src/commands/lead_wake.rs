@@ -139,56 +139,104 @@ pub fn hc_get_blocked_reason(raw: &str) -> Option<String> {
     }
 }
 
-fn collect_json_strings(val: &Value, out: &mut Vec<String>) {
+fn is_blocked_refusal_code(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "blocked"
+            | "needs_input"
+            | "dialog"
+            | "permission"
+            | "permission_prompt"
+            | "permission_dialog"
+            | "question"
+            | "ask_question"
+            | "askquestion"
+            | "auth"
+            | "auth_required"
+    )
+}
+
+fn collect_refusal_text(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => out.push(s.clone()),
-        Value::Array(arr) => {
-            for item in arr {
-                collect_json_strings(item, out);
-            }
-        }
         Value::Object(obj) => {
-            for v in obj.values() {
-                collect_json_strings(v, out);
+            for key in ["error", "reason", "message"] {
+                if let Some(v) = obj.get(key) {
+                    collect_refusal_text(v, out);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// `hc send` 실패/거절 응답(JSON 또는 일반 텍스트)이 대화형 블록 거절인지 판정한다.
+/// `hc send` 응답(JSON 또는 일반 텍스트)이 OS 권한 오류가 아닌 대화형 블록 거절인지 엄격히 판정한다.
+/// OS/spawn 오류(`Permission denied (os error 13)`, HTTP `401 unauthorized` 등)는 호출부에서 건네지 않는다.
 pub fn is_hc_send_blocked_refusal(raw: &str) -> bool {
-    let haystack = if let Ok(v) = serde_json::from_str::<Value>(raw) {
+    let text = if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        if v.get("blocked").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if hc_get_blocked_reason(raw).is_some() {
+            return true;
+        }
+        for key in ["code", "kind"] {
+            if v.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(is_blocked_refusal_code)
+            {
+                return true;
+            }
+        }
+        if let Some(err_obj) = v.get("error").and_then(Value::as_object) {
+            for key in ["code", "kind"] {
+                if err_obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(is_blocked_refusal_code)
+                {
+                    return true;
+                }
+            }
+        }
         let mut parts = Vec::new();
-        for key in ["error", "reason", "code", "message", "status"] {
+        for key in ["error", "reason", "message"] {
             if let Some(val) = v.get(key) {
-                collect_json_strings(val, &mut parts);
+                collect_refusal_text(val, &mut parts);
             }
         }
         if parts.is_empty() {
-            raw.to_string()
-        } else {
-            parts.join(" ")
+            return false;
         }
+        parts.join(" ")
     } else {
         raw.to_string()
     };
-    let lower = haystack.to_ascii_lowercase();
-    if lower.contains("blocked")
-        || lower.contains("dialog")
-        || lower.contains("question")
-        || lower.contains("permission")
-        || lower.contains("needs_input")
-        || lower.contains("needs input")
-    {
-        return true;
+
+    let lower = text.to_ascii_lowercase();
+    for phrase in [
+        "permission prompt",
+        "permission dialog",
+        "waiting for",
+        "needs input",
+        "needs_input",
+        "askquestion",
+        "ask_question",
+        "auth prompt",
+        "auth dialog",
+        "auth required",
+        "auth_required",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
     }
     lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|tok| {
             matches!(
                 tok,
-                "auth" | "authentication" | "auth_required" | "unauthenticated" | "unauthorized"
+                "blocked" | "dialog" | "question" | "needs_input" | "askquestion" | "ask_question" | "auth_required"
             )
         })
 }
@@ -299,6 +347,8 @@ struct RepoWakeState {
     last_wake_reason: Option<&'static str>,
     last_wake_ok: Option<bool>,
     last_wake_error: Option<String>,
+    last_blocked_skip_ms: Option<i64>,
+    last_blocked_skip_error: Option<String>,
     consecutive_wakes: u32,
     last_remaining: Option<usize>,
     last_had_todo: Option<bool>,
@@ -590,6 +640,8 @@ impl WakeManager {
                     "last_wake_reason": st.last_wake_reason,
                     "last_wake_ok": st.last_wake_ok,
                     "last_wake_error": st.last_wake_error,
+                    "last_blocked_skip_ms": st.last_blocked_skip_ms,
+                    "last_blocked_skip_error": st.last_blocked_skip_error,
                 }),
             );
         }
@@ -629,6 +681,8 @@ impl WakeManager {
                         "last_wake_reason": st.last_wake_reason,
                         "last_wake_ok": st.last_wake_ok,
                         "last_wake_error": st.last_wake_error,
+                        "last_blocked_skip_ms": st.last_blocked_skip_ms,
+                        "last_blocked_skip_error": st.last_blocked_skip_error,
                     }),
                 );
             }
@@ -670,14 +724,41 @@ impl WakeManager {
         };
         let has_todo = obs.has_todo();
         let remaining = obs.remaining();
-        if obs.live_lead.as_ref().is_some_and(|l| l.blocked) {
-            return Err((
-                "blocked",
-                "리드 터미널이 사용자 응답·권한 대기(blocked) 상태라 깨우기 메시지를 보내지 않았습니다."
-                    .to_string(),
-            ));
-        }
         let lead_working = obs.live_lead.as_ref().map(|l| l.active).unwrap_or(false);
+        let (target_addr, lead_active) = match explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => {
+                // 명시된 대상이 주 리드이고 블록된 경우에만 거절한다 — 다른 비블록 보조 리드는 수동 깨우기 허용.
+                if obs
+                    .live_lead
+                    .as_ref()
+                    .is_some_and(|l| l.address == addr && l.blocked)
+                {
+                    return Err((
+                        "blocked",
+                        "리드 터미널이 사용자 응답·권한 대기(blocked) 상태라 깨우기 메시지를 보내지 않았습니다."
+                            .to_string(),
+                    ));
+                }
+                (addr.to_string(), lead_working)
+            }
+            None => match obs.live_lead.as_ref() {
+                Some(lead) if lead.blocked => {
+                    return Err((
+                        "blocked",
+                        "리드 터미널이 사용자 응답·권한 대기(blocked) 상태라 깨우기 메시지를 보내지 않았습니다."
+                            .to_string(),
+                    ));
+                }
+                Some(lead) => (lead.address.clone(), lead.active),
+                None => {
+                    return Err((
+                        "no_lead",
+                        "이 저장소에 살아 있는 리드 세션(hc)이 없습니다. 새 세션은 자동 기동하지 않습니다."
+                            .to_string(),
+                    ));
+                }
+            },
+        };
         let untracked_active = has_todo && remaining == 0 && (lead_working || obs.active_sub_agents > 0);
         if has_todo && remaining == 0 && !untracked_active && !force {
             return Err(("no_todo", "미완료 TODO 항목이 없습니다.".to_string()));
@@ -691,19 +772,6 @@ impl WakeManager {
                 ),
             ));
         }
-        let (target_addr, lead_active) = match explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(addr) => (addr.to_string(), lead_working),
-            None => match obs.live_lead.as_ref() {
-                Some(lead) => (lead.address.clone(), lead.active),
-                None => {
-                    return Err((
-                        "no_lead",
-                        "이 저장소에 살아 있는 리드 세션(hc)이 없습니다. 새 세션은 자동 기동하지 않습니다."
-                            .to_string(),
-                    ));
-                }
-            },
-        };
         let reason = if !has_todo {
             "missing_todo"
         } else if remaining == 0 {
@@ -732,7 +800,8 @@ impl WakeManager {
     }
 
     /// `hc send` 실행 완료 후 상태를 갱신하고 `in_flight` 잠금을 해제한다.
-    /// `WakeOutcome::SkippedBlocked`인 경우 `consecutive_wakes`와 쿨다운(`last_wake_ms`)을 소모하지 않고 유예만 리셋한다.
+    /// `WakeOutcome::SkippedBlocked`인 경우 기존 `last_wake_*` 타임스탬프 쌍·`consecutive_wakes`·쿨다운을 보존하고
+    /// `last_blocked_skip_*` 필드만 별도로 기록하며 유예 타이머만 리셋한다.
     pub fn finish_wake(
         &self,
         repo_key: &str,
@@ -749,12 +818,12 @@ impl WakeManager {
         let st = inner.states.entry(repo_key.to_string()).or_default();
         st.in_flight = false;
         st.idle_since_ms = None;
-        st.last_wake_addr = Some(addr.to_string());
-        st.last_wake_mode = Some(mode);
-        st.last_wake_reason = Some(reason);
         match outcome {
             WakeOutcome::Sent => {
                 st.last_wake_ms = Some(now_ms);
+                st.last_wake_addr = Some(addr.to_string());
+                st.last_wake_mode = Some(mode);
+                st.last_wake_reason = Some(reason);
                 st.last_wake_ok = Some(true);
                 st.last_wake_error = error;
                 st.wake_count = st.wake_count.saturating_add(1);
@@ -765,11 +834,14 @@ impl WakeManager {
                 }
             }
             WakeOutcome::SkippedBlocked => {
-                st.last_wake_ok = Some(false);
-                st.last_wake_error = error;
+                st.last_blocked_skip_ms = Some(now_ms);
+                st.last_blocked_skip_error = error;
             }
             WakeOutcome::Failed => {
                 st.last_wake_ms = Some(now_ms);
+                st.last_wake_addr = Some(addr.to_string());
+                st.last_wake_mode = Some(mode);
+                st.last_wake_reason = Some(reason);
                 st.last_wake_ok = Some(false);
                 st.last_wake_error = error;
                 if mode == "auto" {
@@ -1414,14 +1486,60 @@ mod tests {
         let obj_kind_blocked = r#"{"address":"t3","state":"live","status":{"state":"paused","kind":"needs_input"}}"#;
         assert_eq!(hc_get_blocked_reason(obj_kind_blocked).as_deref(), Some("needs_input"));
 
-        // hc send refusal detection (JSON & plain text)
-        assert!(is_hc_send_blocked_refusal(r#"{"ok":false,"error":"terminal is blocked on dialog"}"#));
-        assert!(is_hc_send_blocked_refusal(r#"{"error":{"code":"permission_denied","message":"awaiting approval"}}"#));
+        // hc send refusal detection (positive dialog markers)
+        assert!(is_hc_send_blocked_refusal(r#"{"ok":false,"blocked":true}"#));
+        assert!(is_hc_send_blocked_refusal(r#"{"ok":false,"error":"blocked","kind":"permission"}"#));
+        assert!(is_hc_send_blocked_refusal(r#"{"error":{"code":"permission_prompt","message":"awaiting user"}}"#));
         assert!(is_hc_send_blocked_refusal(r#"{"reason":"AskQuestion prompt open"}"#));
+        assert!(is_hc_send_blocked_refusal("terminal is blocked on permission dialog"));
+        assert!(is_hc_send_blocked_refusal("AskQuestion"));
         assert!(is_hc_send_blocked_refusal("refused: auth_required"));
         assert!(is_hc_send_blocked_refusal("program is blocked waiting for auth"));
+
+        // hc send refusal detection (negative — must hit Failed + cooldown/cap, NOT SkippedBlocked)
+        assert!(!is_hc_send_blocked_refusal("hc 실행 실패: Permission denied (os error 13)"));
+        assert!(!is_hc_send_blocked_refusal("401 unauthorized"));
+        assert!(!is_hc_send_blocked_refusal("dialogue"));
+        assert!(!is_hc_send_blocked_refusal("questionable"));
+        assert!(!is_hc_send_blocked_refusal(r#"{"error":{"code":"permission_denied","message":"EACCES"}}"#));
         assert!(!is_hc_send_blocked_refusal(r#"{"ok":false,"error":"author metadata missing"}"#));
         assert!(!is_hc_send_blocked_refusal(r#"{"ok":false,"error":"terminal not found"}"#));
+    }
+
+    #[test]
+    fn begin_manual_wake_allows_unblocked_explicit_secondary_lead() {
+        let mgr = WakeManager::new(WakeConfig::default());
+        let o = RepoWakeObservation {
+            repo_key: "/tmp/sample-repo".to_string(),
+            repo_name: "sample-repo".to_string(),
+            source_name: Some("TODO.md".to_string()),
+            done: 1,
+            total: 4,
+            open_samples: vec!["task 1".to_string()],
+            active_sub_agents: 0,
+            live_lead: Some(LeadCandidate {
+                address: "t10".to_string(),
+                cli: "antigravity".to_string(),
+                active: false,
+                blocked: true,
+            }),
+        };
+        let _ = mgr.evaluate(&[o], 1_000_000);
+        // 기본(primary) 리드는 blocked로 거절
+        assert_eq!(
+            mgr.begin_manual_wake("/tmp/sample-repo", None, true).unwrap_err().0,
+            "blocked"
+        );
+        // 명시적으로 blocked primary 리드를 지정해도 거절
+        assert_eq!(
+            mgr.begin_manual_wake("/tmp/sample-repo", Some("t10"), true).unwrap_err().0,
+            "blocked"
+        );
+        // 비블록 보조 리드를 명시 지정하면 수동 깨우기 허용
+        let secondary = mgr
+            .begin_manual_wake("/tmp/sample-repo", Some("t11"), false)
+            .expect("explicit unblocked secondary lead should be allowed");
+        assert_eq!(secondary.lead_address, "t11");
     }
 
     #[test]
@@ -1515,23 +1633,38 @@ mod tests {
     }
 
     #[test]
-    fn finish_wake_skipped_blocked_preserves_consecutive_wakes_and_resets_grace() {
+    fn finish_wake_skipped_blocked_preserves_prior_wake_fields_and_resets_grace() {
         let mgr = WakeManager::new(WakeConfig {
             default_enabled: true,
             idle_grace_secs: 60,
             solo_grace_secs: 180,
             cooldown_secs: 300,
-            max_consecutive: 2,
+            max_consecutive: 3,
         });
         let idle = obs(2, 0, Some(("t10", false)));
 
-        // 유예 경과 → 발송 예약(in_flight=true)
+        // 1) 정상 1차 발송 완료 → consecutive_wakes=1, wake_count=1, last_wake_* 설정
         let _ = mgr.evaluate(&[idle.clone()], 1_000_000);
         let (_, due1) = mgr.evaluate(&[idle.clone()], 1_060_000);
         assert_eq!(due1.len(), 1);
         assert_eq!(due1[0].attempt, 1);
+        mgr.finish_wake(
+            "/tmp/sample-repo",
+            "t10",
+            "auto",
+            "lead_idle",
+            WakeOutcome::Sent,
+            None,
+            1_061_000,
+        );
 
-        // 전송 직전 TOCTOU 가드에서 blocked 감지 → SkippedBlocked
+        // 2) 쿨다운(300s) + 유예(60s) 경과 후 2차 예약(in_flight=true, attempt=2)
+        let _ = mgr.evaluate(&[idle.clone()], 1_361_000);
+        let (_, due2) = mgr.evaluate(&[idle.clone()], 1_421_000);
+        assert_eq!(due2.len(), 1);
+        assert_eq!(due2[0].attempt, 2);
+
+        // 3) 전송 직전 TOCTOU 가드에서 blocked 감지 → SkippedBlocked
         mgr.finish_wake(
             "/tmp/sample-repo",
             "t10",
@@ -1539,23 +1672,30 @@ mod tests {
             "lead_idle",
             WakeOutcome::SkippedBlocked,
             Some("blocked on question".to_string()),
-            1_061_000,
+            1_422_000,
         );
 
-        // consecutive_wakes·wake_count·cooldown 모두 소모되지 않고 새 유예(60s)부터 재시작된다.
-        let (s_after, due_immediately) = mgr.evaluate(&[idle.clone()], 1_062_000);
+        // 기존 last_wake_* 타임스탬프 쌍·consecutive_wakes(1)·wake_count(1)이 그대로 보존되고
+        // 스킵 정보는 last_blocked_skip_*에만 별도로 기록되며 새 유예(60s)부터 재시작된다.
+        let (s_after, due_immediately) = mgr.evaluate(&[idle.clone()], 1_423_000);
+        let repo = &s_after["repos"]["/tmp/sample-repo"];
         assert!(due_immediately.is_empty());
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["state"], "grace");
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["grace_remaining_secs"], 60);
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["wake_count"], 0);
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["last_wake_ms"], Value::Null);
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["last_wake_ok"], false);
-        assert_eq!(s_after["repos"]["/tmp/sample-repo"]["last_wake_error"], "blocked on question");
+        assert_eq!(repo["state"], "grace");
+        assert_eq!(repo["grace_remaining_secs"], 60);
+        assert_eq!(repo["consecutive_wakes"], 1);
+        assert_eq!(repo["wake_count"], 1);
+        assert_eq!(repo["last_wake_ms"], 1_061_000);
+        assert_eq!(repo["last_wake_addr"], "t10");
+        assert_eq!(repo["last_wake_mode"], "auto");
+        assert_eq!(repo["last_wake_reason"], "lead_idle");
+        assert_eq!(repo["last_wake_ok"], true);
+        assert_eq!(repo["last_wake_error"], Value::Null);
+        assert_eq!(repo["last_blocked_skip_ms"], 1_422_000);
+        assert_eq!(repo["last_blocked_skip_error"], "blocked on question");
 
-        // 새 유예 60초 경과 시 여전히 attempt=1로 재시도 가능
-        let (_, due_retry) = mgr.evaluate(&[idle], 1_122_000);
+        // 새 유예 60초 경과 시 여전히 attempt=2로 재시도 가능
+        let (_, due_retry) = mgr.evaluate(&[idle], 1_483_000);
         assert_eq!(due_retry.len(), 1);
-        assert_eq!(due_retry[0].attempt, 1);
+        assert_eq!(due_retry[0].attempt, 2);
     }
 }
