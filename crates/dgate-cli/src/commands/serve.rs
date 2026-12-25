@@ -28,9 +28,10 @@ use crate::commands::cf_access::{
     is_loopback_host, is_loopback_origin, CfAccessConfig, CfAccessVerifier,
 };
 use crate::commands::lead_wake::{
-    default_wake_state_path, LeadCandidate, PendingWake, RepoWakeObservation, WakeConfig,
-    WakeManager, DEFAULT_COOLDOWN_SECS, DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE,
-    DEFAULT_SOLO_GRACE_SECS,
+    default_wake_state_path, hc_get_blocked_reason, is_hc_send_blocked_refusal,
+    is_wake_active_status, is_wake_blocked_status, LeadCandidate, PendingWake,
+    RepoWakeObservation, WakeConfig, WakeManager, WakeOutcome, DEFAULT_COOLDOWN_SECS,
+    DEFAULT_IDLE_GRACE_SECS, DEFAULT_MAX_CONSECUTIVE, DEFAULT_SOLO_GRACE_SECS,
 };
 use crate::util::prelude::*;
 use crate::commands::footprint::PipelineScopeLookup;
@@ -1537,20 +1538,30 @@ fn collect_wake_observations(
                 matched_leads.push((l, root_match));
             }
         }
-        let lead_is_active =
-            |l: &LiveWorkerInfo| !matches!(l.status.as_deref(), Some("done" | "idle" | "error"));
-        // 경로 일치 우선, 같은 경로면 현재 단독 작업 중인 리드(active)를 우선 타깃으로 삼는다.
-        matched_leads.sort_by_key(|(l, exact)| (if *exact { 0 } else { 1 }, if lead_is_active(l) { 0 } else { 1 }));
+        // 경로 일치 우선, 같은 경로면 블록되지 않은 리드 → 현재 단독 작업 중인 리드(active)를 우선 타깃으로 삼는다.
+        matched_leads.sort_by_key(|(l, exact)| {
+            let blocked = is_wake_blocked_status(l.status.as_deref());
+            let active = !blocked && is_wake_active_status(l.status.as_deref());
+            (
+                if *exact { 0 } else { 1 },
+                if blocked { 1 } else { 0 },
+                if active { 0 } else { 1 },
+            )
+        });
 
         let lead_addrs: HashSet<&str> = matched_leads
             .iter()
             .map(|(l, _)| l.address.as_str())
             .collect();
 
-        let live_lead = matched_leads.first().map(|(l, _)| LeadCandidate {
-            address: l.address.clone(),
-            cli: l.cli.clone(),
-            active: lead_is_active(l),
+        let live_lead = matched_leads.first().map(|(l, _)| {
+            let blocked = is_wake_blocked_status(l.status.as_deref());
+            LeadCandidate {
+                address: l.address.clone(),
+                cli: l.cli.clone(),
+                active: !blocked && is_wake_active_status(l.status.as_deref()),
+                blocked,
+            }
         });
 
         // 하위 에이전트(리드 본인 제외)만 실행 중으로 센다 — 리드 혼자 작업 중(sub=0)인 상태를 감지하기 위함.
@@ -1609,52 +1620,122 @@ fn collect_wake_observations(
     out
 }
 
+enum HcWakeSendResult {
+    Sent(String),
+    SkippedBlocked(String),
+    Failed(String),
+    TimedOut,
+    ExecError(String),
+}
+
+/// `hc send` 직전 `hc get <addr> --json`으로 대화형 블록 상태를 재확인하고(TOCTOU 가드),
+/// 전송 응답·오류의 블록 거절 여부도 함께 판정한다.
+fn hc_send_wake_guarded(addr: &str, message: &str) -> HcWakeSendResult {
+    if let Ok((true, get_out)) = run_capture(LEAD_HC_BIN, &["get", addr, "--json"], 3_000) {
+        if let Some(status) = hc_get_blocked_reason(&get_out) {
+            return HcWakeSendResult::SkippedBlocked(format!(
+                "리드 터미널이 사용자 응답·권한 대기({status}) 상태라 깨우기 메시지를 보내지 않았습니다."
+            ));
+        }
+    }
+    match run_capture(LEAD_HC_BIN, &["send", addr, message, "--json"], 15_000) {
+        Ok((true, out)) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                if v.get("blocked").and_then(Value::as_bool) == Some(true) {
+                    let trimmed = out.trim().to_string();
+                    return HcWakeSendResult::SkippedBlocked(format!(
+                        "리드 터미널이 대화형 대기 상태라 전송이 거절되었습니다: {trimmed}"
+                    ));
+                }
+                if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                    let trimmed = out.trim().to_string();
+                    if is_hc_send_blocked_refusal(&trimmed) {
+                        return HcWakeSendResult::SkippedBlocked(format!(
+                            "리드 터미널이 대화형 대기 상태라 전송이 거절되었습니다: {trimmed}"
+                        ));
+                    }
+                    return HcWakeSendResult::Failed(trimmed);
+                }
+            }
+            HcWakeSendResult::Sent(out)
+        }
+        Ok((false, out)) => {
+            let trimmed = out.trim().to_string();
+            if is_hc_send_blocked_refusal(&trimmed) {
+                HcWakeSendResult::SkippedBlocked(format!(
+                    "리드 터미널이 대화형 대기 상태라 전송이 거절되었습니다: {trimmed}"
+                ))
+            } else {
+                HcWakeSendResult::Failed(trimmed)
+            }
+        }
+        Err(e) if e.starts_with("timeout") => HcWakeSendResult::TimedOut,
+        Err(e) => {
+            if is_hc_send_blocked_refusal(&e) {
+                HcWakeSendResult::SkippedBlocked(format!(
+                    "리드 터미널이 대화형 대기 상태라 전송이 거절되었습니다: {e}"
+                ))
+            } else {
+                HcWakeSendResult::ExecError(e)
+            }
+        }
+    }
+}
+
 fn dispatch_wake_async(
     wake_mgr: Arc<WakeManager>,
     pending: PendingWake,
     activity: Arc<PollActivity>,
 ) {
     std::thread::spawn(move || {
-        let outcome = run_capture(
-            LEAD_HC_BIN,
-            &["send", &pending.lead_address, &pending.message, "--json"],
-            15_000,
-        );
-        let (ok, err_msg) = match outcome {
-            Ok((true, _)) => (true, None),
-            Ok((false, out)) => (false, Some(out.trim().to_string())),
-            Err(e) if e.starts_with("timeout") => (
-                false,
+        let (outcome, err_msg) = match hc_send_wake_guarded(&pending.lead_address, &pending.message)
+        {
+            HcWakeSendResult::Sent(_) => (WakeOutcome::Sent, None),
+            HcWakeSendResult::SkippedBlocked(msg) => (WakeOutcome::SkippedBlocked, Some(msg)),
+            HcWakeSendResult::Failed(out) => (WakeOutcome::Failed, Some(out)),
+            HcWakeSendResult::TimedOut => (
+                WakeOutcome::Failed,
                 Some("리드 터미널이 입력 중(초안)이라 15초 안에 깨우지 못했습니다.".to_string()),
             ),
-            Err(e) => (false, Some(e)),
+            HcWakeSendResult::ExecError(e) => (WakeOutcome::Failed, Some(e)),
         };
         wake_mgr.finish_wake(
             &pending.repo_key,
             &pending.lead_address,
             pending.mode,
             pending.reason,
-            ok,
+            outcome,
             err_msg.clone(),
             now_ms(),
         );
-        if ok {
-            println!(
-                "[dg serve] auto-wake {} → {} (reason={}, remaining {}, attempt {}/{})",
-                pending.repo_name,
-                pending.lead_address,
-                pending.reason,
-                pending.remaining,
-                pending.attempt,
-                pending.max_consecutive
-            );
-        } else {
-            eprintln!(
-                "[dg serve] auto-wake failed {} → {}: {}",
-                pending.repo_name,
-                pending.lead_address,
-                err_msg.as_deref().unwrap_or("unknown")
-            );
+        match outcome {
+            WakeOutcome::Sent => {
+                println!(
+                    "[dg serve] auto-wake {} → {} (reason={}, remaining {}, attempt {}/{})",
+                    pending.repo_name,
+                    pending.lead_address,
+                    pending.reason,
+                    pending.remaining,
+                    pending.attempt,
+                    pending.max_consecutive
+                );
+            }
+            WakeOutcome::SkippedBlocked => {
+                eprintln!(
+                    "[dg serve] auto-wake skipped (blocked) {} → {}: {}",
+                    pending.repo_name,
+                    pending.lead_address,
+                    err_msg.as_deref().unwrap_or("blocked")
+                );
+            }
+            WakeOutcome::Failed => {
+                eprintln!(
+                    "[dg serve] auto-wake failed {} → {}: {}",
+                    pending.repo_name,
+                    pending.lead_address,
+                    err_msg.as_deref().unwrap_or("unknown")
+                );
+            }
         }
         activity.touch_http();
     });
@@ -2045,7 +2126,7 @@ fn handle_wake_now(
             &pending.lead_address,
             "manual",
             pending.reason,
-            false,
+            WakeOutcome::Failed,
             Some("대상 리드가 현재 활성 리드 목록에 없습니다.".to_string()),
             now_ms(),
         );
@@ -2056,18 +2137,14 @@ fn handle_wake_now(
         );
         return;
     }
-    match run_capture(
-        LEAD_HC_BIN,
-        &["send", &pending.lead_address, &pending.message, "--json"],
-        15_000,
-    ) {
-        Ok((true, out)) => {
+    match hc_send_wake_guarded(&pending.lead_address, &pending.message) {
+        HcWakeSendResult::Sent(out) => {
             wake_mgr.finish_wake(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
                 pending.reason,
-                true,
+                WakeOutcome::Sent,
                 None,
                 now_ms(),
             );
@@ -2085,14 +2162,31 @@ fn handle_wake_now(
                 .to_string(),
             );
         }
-        Ok((false, out)) => {
-            let err = out.trim().to_string();
+        HcWakeSendResult::SkippedBlocked(err) => {
             wake_mgr.finish_wake(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
                 pending.reason,
-                false,
+                WakeOutcome::SkippedBlocked,
+                Some(err.clone()),
+                now_ms(),
+            );
+            activity.touch_http();
+            write_json_response(
+                stream,
+                "200 OK",
+                json!({"ok": false, "code": "blocked", "addr": pending.lead_address, "error": err})
+                    .to_string(),
+            );
+        }
+        HcWakeSendResult::Failed(err) => {
+            wake_mgr.finish_wake(
+                &pending.repo_key,
+                &pending.lead_address,
+                "manual",
+                pending.reason,
+                WakeOutcome::Failed,
                 Some(err.clone()),
                 now_ms(),
             );
@@ -2103,14 +2197,14 @@ fn handle_wake_now(
                 json!({"ok": false, "addr": pending.lead_address, "error": err}).to_string(),
             );
         }
-        Err(e) if e.starts_with("timeout") => {
+        HcWakeSendResult::TimedOut => {
             let err = "리드 터미널이 입력 중(초안)이라 15초 안에 전송하지 못했습니다. 잠시 후 다시 시도하세요.".to_string();
             wake_mgr.finish_wake(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
                 pending.reason,
-                false,
+                WakeOutcome::Failed,
                 Some(err.clone()),
                 now_ms(),
             );
@@ -2121,13 +2215,13 @@ fn handle_wake_now(
                 json!({"ok": false, "addr": pending.lead_address, "error": err}).to_string(),
             );
         }
-        Err(e) => {
+        HcWakeSendResult::ExecError(e) => {
             wake_mgr.finish_wake(
                 &pending.repo_key,
                 &pending.lead_address,
                 "manual",
                 pending.reason,
-                false,
+                WakeOutcome::Failed,
                 Some(e.clone()),
                 now_ms(),
             );
@@ -3998,6 +4092,77 @@ mod tests {
         );
         assert_eq!(obs2[0].active_sub_agents, 3);
         assert_eq!(obs2[0].auto_wake_reason(), None);
+    }
+
+    #[test]
+    fn collect_wake_observations_marks_blocked_leads_inactive_and_skips_auto_wake() {
+        use dgate_core::live_sync::{HcExecRunner, LiveSyncOptions};
+
+        let (_d, root) = make_git_repo_with_todo("wake-blocked-lead", "- [ ] task 1\n- [ ] task 2\n");
+        let canon = root.canonicalize().unwrap();
+        let canon_str = canon.to_string_lossy().into_owned();
+
+        struct MockHc(String);
+        impl HcExecRunner for MockHc {
+            fn exec(&self, bin: &str, args: &[&str], _timeout_ms: u64) -> Result<String, String> {
+                if bin == "hc" && args.first().copied() == Some("ls") {
+                    return Ok(self.0.clone());
+                }
+                Err("not mocked".to_string())
+            }
+        }
+        let ls_json = json!({"terminals": []}).to_string();
+        let mut opts = LiveSyncOptions::new(canon.clone());
+        opts.exec_runner = Arc::new(MockHc(ls_json));
+        opts.proc_lister = Arc::new(|| Some(String::new()));
+        let mut snapshotter = LiveSyncSnapshotter::new(opts);
+        let _ = snapshotter.tick_now();
+
+        let local_repo = json!({
+            "name": "wake-blocked-lead",
+            "tasks": collect_tasks_json(&canon),
+        });
+        let mut cache = TaskRepoCache::default();
+
+        for status in ["blocked", "question", "permission", "auth", "waiting", "needs_input"] {
+            let lead = LiveWorkerInfo {
+                slot: LiveWorkerSlot::Lead,
+                badge: "lead".to_string(),
+                short_model: "agy".to_string(),
+                model_name: "agy".to_string(),
+                address: "t99".to_string(),
+                owner_address: None,
+                terminal_address: None,
+                name: "lead".to_string(),
+                cwd: Some(canon_str.clone()),
+                repo_tag: "wake-blocked-lead".to_string(),
+                activity: String::new(),
+                status: Some(status.to_string()),
+                turn: None,
+                cli: "agy".to_string(),
+                model: None,
+                effort: None,
+                subagent_warning: None,
+                recent_io: Vec::new(),
+                recent_output: Vec::new(),
+            };
+            let all_workers = vec![lead];
+            let leads = vec![&all_workers[0]];
+            let obs = collect_wake_observations(
+                &canon,
+                &local_repo,
+                &[],
+                &all_workers,
+                &leads,
+                &snapshotter,
+                &mut cache,
+            );
+            assert_eq!(obs.len(), 1);
+            let cand = obs[0].live_lead.as_ref().expect("lead present");
+            assert!(cand.blocked, "status {status} should set blocked=true");
+            assert!(!cand.active, "status {status} should set active=false");
+            assert_eq!(obs[0].auto_wake_reason(), None, "status {status} must skip auto_wake");
+        }
     }
 
     #[test]
