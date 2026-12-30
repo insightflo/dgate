@@ -2034,12 +2034,61 @@ pub fn find_wrap_processes(rows: &[PsRow]) -> Vec<WrapProc> {
 const STANDALONE_AI_CLIS: [&str; 5] = ["devin", "pi", "claude", "codex", "gemini"];
 
 /// 독립 프로세스 카드로 승격하면 안 되는 도움말·데몬·보조 서브커맨드 호출 판정.
+fn codex_first_subcommand(tokens: &[String]) -> Option<&str> {
+    let mut i = 1;
+    while let Some(tok) = tokens.get(i).map(String::as_str) {
+        if tok == "--" {
+            return None;
+        }
+        if matches!(
+            tok,
+            "-c" | "--config"
+                | "-m"
+                | "--model"
+                | "-p"
+                | "--profile"
+                | "-s"
+                | "--sandbox"
+                | "-a"
+                | "--ask-for-approval"
+                | "-C"
+                | "--cd"
+                | "-i"
+                | "--image"
+                | "--add-dir"
+                | "--enable"
+                | "--disable"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
 fn is_standalone_helper_invocation(cli: &str, tokens: &[String]) -> bool {
     let first_arg = tokens.get(1).map(String::as_str);
     if matches!(first_arg, Some("--help" | "-h" | "--version" | "-V")) {
         return true;
     }
-    cli == "devin" && matches!(first_arg, Some("acp" | "daemon"))
+    match cli {
+        "devin" => matches!(first_arg, Some("acp" | "daemon")),
+        "claude" => tokens
+            .iter()
+            .skip(1)
+            .take_while(|t| t.as_str() != "--")
+            .any(|t| t == "--chrome-native-host"),
+        "codex" => matches!(
+            codex_first_subcommand(tokens),
+            Some("app-server" | "exec-server")
+        ),
+        _ => false,
+    }
 }
 
 /// 대상 pid 자체 또는 조상 체인 중 하나라도 제외 집합에 있으면 true — hc/wrap 소유 프로세스의
@@ -3928,6 +3977,21 @@ mod tests {
         let workers = find_standalone_ai_processes(&rows, &direct_excluded);
         assert!(!workers.iter().any(|w| w.address == "os:901"));
         assert!(!workers.iter().any(|w| w.address == "os:902"));
+    }
+
+    #[test]
+    fn standalone_ai_processes_skip_claude_chrome_host_and_codex_daemons() {
+        let ps = "  52372 52048 /Users/kwak/.local/bin/claude --chrome-native-host\n\
+  17428     1 /Users/kwak/.codex/packages/app-server-daemon/bin/codex app-server --listen unix:// --managed-daemon\n\
+  32897     1 /Users/kwak/.codex/packages/app-server-daemon/bin/codex app-server daemon pid-update-loop\n\
+  61220 61210 /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.code_mode_host=true app-server --analytics-default-enabled\n\
+  64774 59713 /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.statsig_gates=true --enable respect_system_proxy exec-server --concurrent-requests 32\n\
+  90001     1 /usr/local/bin/codex --model gpt-5 exec -- fix app-server\n\
+  90002     1 /Users/kwak/.local/bin/claude --model sonnet\n";
+        let rows = parse_ps_rows(ps);
+        let workers = find_standalone_ai_processes(&rows, &HashSet::new());
+        let addresses: Vec<&str> = workers.iter().map(|w| w.address.as_str()).collect();
+        assert_eq!(addresses, vec!["os:90001", "os:90002"]);
     }
 
     #[test]
