@@ -351,6 +351,8 @@ struct RepoWakeState {
     last_blocked_skip_error: Option<String>,
     consecutive_wakes: u32,
     last_remaining: Option<usize>,
+    last_done: Option<usize>,
+    last_source_name: Option<String>,
     last_had_todo: Option<bool>,
     wake_count: u32,
     in_flight: bool,
@@ -512,6 +514,36 @@ impl WakeManager {
             let trigger_reason = obs.auto_wake_reason();
 
             let lead_blocked = obs.live_lead.as_ref().is_some_and(|l| l.blocked);
+            if !lead_blocked {
+                if has_todo {
+                    // 모든 비블록 상태(lead_working·lead_idle·lead_solo·no_lead 포함)에서
+                    // TODO 진전(remaining 감소·done 증가), 신규 추가(remaining 증가),
+                    // 또는 TODO 소스 파일/날짜 변경을 감지하면 연속 깨움 상한과 유예를 리셋한다.
+                    // (단순 주석 수정이나 mtime 변경만으로는 리셋하지 않아 오탐 폭주를 막는다.)
+                    let todo_changed = st
+                        .last_remaining
+                        .is_some_and(|prev| prev > 0 && remaining != prev)
+                        || st.last_done.is_some_and(|prev| obs.done > prev)
+                        || st.last_source_name.as_deref().is_some_and(|prev| {
+                            obs.source_name
+                                .as_deref()
+                                .is_some_and(|cur| !cur.trim().is_empty() && cur != prev)
+                        });
+                    if todo_changed {
+                        st.consecutive_wakes = 0;
+                        st.idle_since_ms = None;
+                    }
+                    st.last_remaining = Some(remaining);
+                    st.last_done = Some(obs.done);
+                    if let Some(cur) = obs.source_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        st.last_source_name = Some(cur.to_string());
+                    }
+                } else {
+                    st.last_remaining = None;
+                    st.last_done = None;
+                    st.last_source_name = None;
+                }
+            }
             let state_label = if lead_blocked {
                 // 대화형 블록 상태: 자동 깨우기 일시 중지, 유예 타이머 리셋, consecutive_wakes 보존.
                 st.idle_since_ms = None;
@@ -519,24 +551,14 @@ impl WakeManager {
             } else if has_todo && remaining == 0 && trigger_reason.is_none() {
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
-                st.last_remaining = Some(0);
                 "complete"
             } else if has_todo && remaining > 0 && obs.active_sub_agents > 0 {
                 // 미완료 TODO가 등록된 상태에서 하위 에이전트가 병렬·실제 작업 중 → 타이머·상한 즉시 리셋.
                 st.idle_since_ms = None;
                 st.consecutive_wakes = 0;
-                st.last_remaining = Some(remaining);
                 "working"
             } else if let Some(ref lead) = obs.live_lead {
                 if let Some(reason) = trigger_reason {
-                    // TODO 개수가 줄었으면 진전이 있었으므로 연속 깨움 카운터를 리셋한다.
-                    if has_todo
-                        && remaining > 0
-                        && st.last_remaining.is_some_and(|prev| prev > 0 && remaining < prev)
-                    {
-                        st.consecutive_wakes = 0;
-                    }
-                    st.last_remaining = if has_todo { Some(remaining) } else { None };
                     let idle_since = *st.idle_since_ms.get_or_insert(now_ms);
                     let idle_elapsed = now_ms.saturating_sub(idle_since);
                     let grace_ms = if reason == "lead_solo" {
@@ -597,7 +619,6 @@ impl WakeManager {
                 } else {
                     // 잔여 TODO 1건 + 리드가 직접 작업 중 (병렬 수행 조건 아님)
                     st.idle_since_ms = None;
-                    st.last_remaining = Some(remaining);
                     "lead_working"
                 }
             } else {
@@ -1697,5 +1718,147 @@ mod tests {
         let (_, due_retry) = mgr.evaluate(&[idle], 1_483_000);
         assert_eq!(due_retry.len(), 1);
         assert_eq!(due_retry[0].attempt, 2);
+    }
+
+    #[test]
+    fn cap_resets_when_progress_happens_during_lead_working() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 30,
+            solo_grace_secs: 30,
+            cooldown_secs: 60,
+            max_consecutive: 1,
+        });
+        // 1) remaining=5, lead_solo로 상한 1/1 도달 → capped
+        let solo5 = obs(5, 0, Some(("t1cz", true)));
+        let _ = mgr.evaluate(&[solo5.clone()], 100_000);
+        let (_, due) = mgr.evaluate(&[solo5.clone()], 131_000);
+        assert_eq!(due.len(), 1);
+        mgr.finish_wake("/tmp/sample-repo", "t1cz", "auto", "lead_solo", WakeOutcome::Sent, None, 132_000);
+        let (s_cap, due_cap) = mgr.evaluate(&[solo5], 300_000);
+        assert!(due_cap.is_empty());
+        assert_eq!(s_cap["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // 2) 리드가 작업하며 remaining 5 → 1(lead_working, trigger_reason=None)으로 감소
+        //    → consecutive_wakes가 반드시 리셋돼야 한다.
+        let mut working1 = obs(1, 0, Some(("t1cz", true)));
+        working1.done = 5;
+        working1.total = 6;
+        let (s_work, due_work) = mgr.evaluate(&[working1], 310_000);
+        assert!(due_work.is_empty());
+        assert_eq!(s_work["repos"]["/tmp/sample-repo"]["state"], "lead_working");
+        assert_eq!(s_work["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
+
+        // 3) 이후 리드가 done(lead_idle)이 되면 capped가 아닌 grace → 정상 재깨우기!
+        let mut idle1 = obs(1, 0, Some(("t1cz", false)));
+        idle1.done = 5;
+        idle1.total = 6;
+        let (s_grace, due_grace) = mgr.evaluate(&[idle1.clone()], 320_000);
+        assert!(due_grace.is_empty());
+        assert_eq!(s_grace["repos"]["/tmp/sample-repo"]["state"], "grace");
+        let (_, due_again) = mgr.evaluate(&[idle1], 350_000);
+        assert_eq!(due_again.len(), 1);
+        assert_eq!(due_again[0].reason, "lead_idle");
+    }
+
+    #[test]
+    fn cap_resets_on_added_todo_done_growth_or_source_change_but_not_unchanged_state() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 30,
+            solo_grace_secs: 30,
+            cooldown_secs: 60,
+            max_consecutive: 1,
+        });
+        let make_obs = |done: usize, total: usize, source: &str, active: bool| RepoWakeObservation {
+            repo_key: "/tmp/sample-repo".to_string(),
+            repo_name: "sample-repo".to_string(),
+            source_name: Some(source.to_string()),
+            done,
+            total,
+            open_samples: vec!["task".to_string()],
+            active_sub_agents: 0,
+            live_lead: Some(LeadCandidate {
+                address: "t4kw".to_string(),
+                cli: "antigravity".to_string(),
+                active,
+                blocked: false,
+            }),
+        };
+
+        // 1) 10/15 (remaining=5)로 capped 도달
+        let base = make_obs(10, 15, "todo/TODO.md (2026-12-30)", false);
+        let _ = mgr.evaluate(&[base.clone()], 100_000);
+        let (_, due1) = mgr.evaluate(&[base.clone()], 130_000);
+        assert_eq!(due1.len(), 1);
+        mgr.finish_wake("/tmp/sample-repo", "t4kw", "auto", "lead_idle", WakeOutcome::Sent, None, 131_000);
+        let (s_cap, _) = mgr.evaluate(&[base.clone()], 250_000);
+        assert_eq!(s_cap["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // 변화 없으면 계속 capped 유지 (폭주 방지)
+        let (s_still, due_still) = mgr.evaluate(&[base], 300_000);
+        assert!(due_still.is_empty());
+        assert_eq!(s_still["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // 2) 새 TODO 추가 (remaining 5 → 6): 리셋 + grace 진입
+        let added = make_obs(10, 16, "todo/TODO.md (2026-12-30)", false);
+        let (s_added, due_added) = mgr.evaluate(&[added.clone()], 310_000);
+        assert!(due_added.is_empty());
+        assert_eq!(s_added["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
+        assert_eq!(s_added["repos"]["/tmp/sample-repo"]["state"], "grace");
+        let (_, due2) = mgr.evaluate(&[added.clone()], 340_000);
+        assert_eq!(due2.len(), 1);
+        mgr.finish_wake("/tmp/sample-repo", "t4kw", "auto", "lead_idle", WakeOutcome::Sent, None, 341_000);
+        let (s_cap2, _) = mgr.evaluate(&[added], 420_000);
+        assert_eq!(s_cap2["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // 3) done 증가 + total 동시 증가 (remaining은 6 그대로): 리셋 + grace 진입
+        let net_zero = make_obs(11, 17, "todo/TODO.md (2026-12-30)", false);
+        let (s_nz, _) = mgr.evaluate(&[net_zero.clone()], 430_000);
+        assert_eq!(s_nz["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
+        assert_eq!(s_nz["repos"]["/tmp/sample-repo"]["state"], "grace");
+        let (_, due3) = mgr.evaluate(&[net_zero.clone()], 460_000);
+        assert_eq!(due3.len(), 1);
+        mgr.finish_wake("/tmp/sample-repo", "t4kw", "auto", "lead_idle", WakeOutcome::Sent, None, 461_000);
+        let (s_cap3, _) = mgr.evaluate(&[net_zero], 540_000);
+        assert_eq!(s_cap3["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // 4) TODO 소스/날짜 라벨 변경: 리셋 + grace 진입
+        let next_day = make_obs(11, 17, "todo/TODO.md (2026-12-31)", false);
+        let (s_day, _) = mgr.evaluate(&[next_day], 550_000);
+        assert_eq!(s_day["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
+        assert_eq!(s_day["repos"]["/tmp/sample-repo"]["state"], "grace");
+    }
+
+    #[test]
+    fn blocked_lead_does_not_reset_cap_or_overwrite_last_todo_snapshot() {
+        let mgr = WakeManager::new(WakeConfig {
+            default_enabled: true,
+            idle_grace_secs: 30,
+            solo_grace_secs: 30,
+            cooldown_secs: 60,
+            max_consecutive: 1,
+        });
+        let base = obs(5, 0, Some(("t10", false)));
+        let _ = mgr.evaluate(&[base.clone()], 100_000);
+        let (_, due) = mgr.evaluate(&[base.clone()], 130_000);
+        assert_eq!(due.len(), 1);
+        mgr.finish_wake("/tmp/sample-repo", "t10", "auto", "lead_idle", WakeOutcome::Sent, None, 131_000);
+        let (s_cap, _) = mgr.evaluate(&[base], 250_000);
+        assert_eq!(s_cap["repos"]["/tmp/sample-repo"]["state"], "capped");
+
+        // blocked 중에는 remaining 변화가 와도 상태를 보존(reset 안 함)
+        let mut blocked_changed = obs(2, 0, Some(("t10", false)));
+        blocked_changed.live_lead.as_mut().unwrap().blocked = true;
+        let (s_blk, due_blk) = mgr.evaluate(&[blocked_changed], 260_000);
+        assert!(due_blk.is_empty());
+        assert_eq!(s_blk["repos"]["/tmp/sample-repo"]["state"], "blocked");
+        assert_eq!(s_blk["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 1);
+
+        // 블록 해제 시 이전 스냅숏(5)과 현재(2)의 차이를 감지해 정상 리셋!
+        let unblocked = obs(2, 0, Some(("t10", false)));
+        let (s_unblk, _) = mgr.evaluate(&[unblocked], 270_000);
+        assert_eq!(s_unblk["repos"]["/tmp/sample-repo"]["consecutive_wakes"], 0);
+        assert_eq!(s_unblk["repos"]["/tmp/sample-repo"]["state"], "grace");
     }
 }
